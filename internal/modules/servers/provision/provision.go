@@ -759,7 +759,7 @@ func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, step, e
 	if err := store.MarkFailed(ctx, tx, id, step, errText); err != nil {
 		return err
 	}
-	if err := store.FailRunningDeployments(ctx, tx, id, errText, now); err != nil {
+	if err := store.FailRunningDeployments(ctx, tx, j.ID, errText, now); err != nil {
 		return err
 	}
 	payload := map[string]any{"step": step, "error": errText}

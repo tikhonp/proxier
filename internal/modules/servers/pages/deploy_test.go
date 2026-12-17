@@ -316,6 +316,23 @@ func TestServerActionsOnThePage(t *testing.T) {
 	body = page(t, h, base+"/stack")
 	mustContain(t, body, "Roll back…")
 
+	// Retry carries the upload over and resumes at compose up.
+	failed := h.LastJob("servers.deploy")
+	h.VPS.ComposeUpFails = ""
+	rec = h.Login.Post("/jobs/"+sid(failed)+"/retry", nil)
+	if rec.Code != 303 {
+		t.Fatalf("retry: %d", rec.Code)
+	}
+	h.Drain()
+	retry := h.LastJob("servers.deploy")
+	if retry == failed || h.Server(id).TemplateVersion != v2 {
+		t.Errorf("retry #%d left the server at v%d\n%s", retry, h.Server(id).TemplateVersion, h.Log(retry))
+	}
+	body = page(t, h, base)
+	mustNotContain(t, body, "The last change", "Roll back…", "is available")
+	mustContain(t, body, "bad image") // The original failure stays in recent events.
+	mustNotContain(t, page(t, h, base+"/stack"), "Roll back…")
+
 	// Only an active server can be changed.
 	if rec := h.Login.Get("/servers/9999/redeploy"); rec.Code != 404 {
 		t.Errorf("redeploy of nothing: %d", rec.Code)

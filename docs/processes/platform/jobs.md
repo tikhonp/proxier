@@ -22,7 +22,7 @@ Proxier runs long or remote operations as stored jobs, including provisioning, c
 ## Steps: restart
 
 1. On startup, every `running` job of another boot is marked `interrupted` in its log at once (one process owns the database, so it cannot still be running). Inside one boot a lease that expires means a stuck runner: the job is interrupted and `/healthz` fails until then.
-2. Interrupted jobs are queued again and resume from the first step that didn't succeed. Every step is written to be safe to run twice.
+2. Interrupted jobs resume at the first unfinished step. Queued jobs with the same resource key wait for them. Every step is written to be safe to run twice.
 3. A job whose type says it can't resume becomes `failed` with "interrupted by restart" (no job type says so).
 
 A step may also return `Defer(d)`: the job is queued again after `d` without counting the attempt (Telegram rate limits).

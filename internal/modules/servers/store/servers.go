@@ -400,10 +400,11 @@ func FinishDeployment(ctx context.Context, tx sqlx.ExtContext, id int64, state, 
 	return err
 }
 
-// FailRunningDeployments fails the server's running deployments of the job.
-func FailRunningDeployments(ctx context.Context, tx sqlx.ExtContext, serverID int64, errText string, at db.Time) error {
+// FailRunningDeployments only closes this job's deployments. A queued job
+// can be cancelled while another job is deploying to the same server.
+func FailRunningDeployments(ctx context.Context, tx sqlx.ExtContext, jobID int64, errText string, at db.Time) error {
 	_, err := tx.ExecContext(ctx, `UPDATE servers_deployments SET state = 'failed', finished_at = ?, error = ?
-		WHERE server_id = ? AND state = 'running'`, at, errText, serverID)
+		WHERE job_id = ? AND state = 'running'`, at, errText, jobID)
 	return err
 }
 

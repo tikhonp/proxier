@@ -202,6 +202,9 @@ func (s *Service) openDeployment(ctx context.Context, r *jobs.Run, c *computed, 
 	if dep, ok, err := store.RunningDeployment(ctx, s.DB.R, c.Srv.ID, kind); err != nil {
 		return 0, err
 	} else if ok {
+		if dep.JobID.Int64 != r.Info().ID {
+			return 0, jobs.Permanent(errors.New("another job has an unfinished deployment on this server"))
+		}
 		return dep.ID, nil
 	}
 	var id int64
@@ -291,8 +294,52 @@ func (s *Service) runSteps(ctx context.Context, r *jobs.Run, c *computed) error 
 	return nil
 }
 
-func (s *Service) deployRedeploy(ctx context.Context, r *jobs.Run) error {
+// Retry carries over a successful upload, so any later step can be the
+// first to run under the new job. Reopen its deployment only once the job
+// holds the server's resource key. A newer deployment supersedes the upload.
+func (s *Service) loadUploaded(ctx context.Context, r *jobs.Run) (*computed, deployPayload, store.Deployment, error) {
 	c, p, err := s.loadDeploy(ctx, r)
+	if err != nil || p.Noop {
+		return c, p, store.Deployment{}, err
+	}
+	d, ok, err := store.LatestDeployment(ctx, s.DB.R, p.ServerID)
+	if err != nil {
+		return nil, p, d, err
+	}
+	stale := jobs.Permanent(errors.New("the uploaded deployment is no longer current. Start a new deployment"))
+	if !ok || !d.Uploaded || d.Kind != p.Kind || d.TemplateVersion != p.ToVersion || !d.JobID.Valid {
+		return nil, p, d, stale
+	}
+	j := r.Info()
+	if d.JobID.Int64 == j.ID && (d.State == "running" || d.State == "succeeded") {
+		return c, p, d, nil
+	}
+	if d.State != "failed" {
+		return nil, p, d, stale
+	}
+
+	// A retry cancelled in the queue carries the upload without taking
+	// ownership. Follow its parents back to the job that owns the files.
+	parent := j.RetryOf
+	for parent > d.JobID.Int64 {
+		prev, err := s.Jobs.Job(ctx, parent)
+		if err != nil {
+			return nil, p, d, err
+		}
+		parent = prev.RetryOf
+	}
+	if parent != d.JobID.Int64 {
+		return nil, p, d, stale
+	}
+	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		return store.ReopenDeploymentByID(ctx, tx, d.ID, j.ID)
+	})
+	d.State = "running"
+	return c, p, d, err
+}
+
+func (s *Service) deployRedeploy(ctx context.Context, r *jobs.Run) error {
+	c, p, _, err := s.loadUploaded(ctx, r)
 	if err != nil || p.Noop {
 		return err
 	}
@@ -300,7 +347,7 @@ func (s *Service) deployRedeploy(ctx context.Context, r *jobs.Run) error {
 }
 
 func (s *Service) deployEndpoints(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadDeploy(ctx, r)
+	c, p, _, err := s.loadUploaded(ctx, r)
 	if err != nil || p.Noop {
 		return err
 	}
@@ -314,7 +361,7 @@ func (s *Service) deployEndpoints(ctx context.Context, r *jobs.Run) error {
 }
 
 func (s *Service) deploySelfCheck(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadDeploy(ctx, r)
+	c, p, _, err := s.loadUploaded(ctx, r)
 	if err != nil || p.Noop {
 		return err
 	}
@@ -350,7 +397,7 @@ func (s *Service) selfCheck(ctx context.Context, r *jobs.Run, c *computed, attem
 }
 
 func (s *Service) deployProxyTest(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadDeploy(ctx, r)
+	c, p, _, err := s.loadUploaded(ctx, r)
 	if err != nil || p.Noop {
 		return err
 	}
@@ -358,15 +405,11 @@ func (s *Service) deployProxyTest(ctx context.Context, r *jobs.Run) error {
 }
 
 func (s *Service) deployRecord(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadDeploy(ctx, r)
+	c, p, dep, err := s.loadUploaded(ctx, r)
 	if err != nil || p.Noop {
 		return err
 	}
-	dep, ok, err := store.RunningDeployment(ctx, s.DB.R, c.Srv.ID, p.Kind)
-	if err != nil {
-		return err
-	}
-	if !ok {
+	if dep.State == "succeeded" {
 		r.Log().Info("The deployment is recorded already")
 		return nil
 	}

@@ -277,6 +277,7 @@ func TestRotationResumesWithSamePending(t *testing.T) {
 	}
 	job := rotate(t, h, id)
 	<-reached
+	queued := rotate(t, h, id)
 	h.StopJobs()
 	if j, _ := h.App.Jobs.Job(bg, job); j.State != jobs.Interrupted {
 		t.Fatalf("job %s", j.State)
@@ -285,14 +286,31 @@ func TestRotationResumesWithSamePending(t *testing.T) {
 	if len(pending) != 2 {
 		t.Fatalf("pending: %v", pending)
 	}
+	// Pause the queued rotation after it generates its own values.
+	uploading, release := h.VPS.Hold(remote.OpComposeUp)
+	defer release()
 	h.StartJobs()
-	h.Drain()
+	h.WaitFor("queued rotation", func() bool {
+		select {
+		case <-uploading:
+			return true
+		default:
+			j, _ := h.App.Jobs.Job(bg, queued)
+			return j.State == jobs.Failed
+		}
+	})
 	mustState(t, h, job, jobs.Succeeded)
-	values, left := generated(t, h, id)
-	if len(left) != 0 || values["client_uuid"] != pending["client_uuid"] || values["xhttp_path"] != pending["xhttp_path"] {
-		t.Fatalf("after the resume: %v (pending %v), want %v", values, left, pending)
+	values, _ := generated(t, h, id)
+	if values["client_uuid"] != pending["client_uuid"] || values["xhttp_path"] != pending["xhttp_path"] {
+		t.Fatal("the queued rotation replaced the interrupted rotation's values")
 	}
-	if n := len(h.Events("server.credentials_rotated")); n != 1 {
+	release()
+	h.Drain()
+	mustState(t, h, queued, jobs.Succeeded)
+	if _, left := generated(t, h, id); len(left) != 0 {
+		t.Fatal("pending values after both rotations")
+	}
+	if n := len(h.Events("server.credentials_rotated")); n != 2 {
 		t.Errorf("%d rotation events", n)
 	}
 }
