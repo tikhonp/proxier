@@ -126,9 +126,9 @@ func (s *System) Kick() {
 	}
 }
 
-// claim takes the oldest due job of the queue whose resource key has no
-// running job, in one statement. An interrupted job is claimed without
-// counting another attempt.
+// claim takes the oldest due job with a free resource key. An interrupted
+// job keeps its place ahead of queued work on that key because it may have
+// already changed the resource. Resuming it costs no extra attempt.
 func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err error) {
 	now := s.now()
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
@@ -139,7 +139,8 @@ func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err err
 				SELECT j.id FROM jobs j
 				WHERE j.queue = ? AND j.state IN ('queued', 'interrupted') AND j.run_after <= ?
 				  AND (j.resource_key = '' OR NOT EXISTS (
-					SELECT 1 FROM jobs r WHERE r.resource_key = j.resource_key AND r.state = 'running'))
+					SELECT 1 FROM jobs r WHERE r.resource_key = j.resource_key
+					  AND (r.state = 'running' OR (r.state = 'interrupted' AND j.state = 'queued'))))
 				ORDER BY j.run_after, j.id LIMIT 1)
 			RETURNING id`, s.bootID, db.At(s.Now().Add(leaseFor)), now, string(q), now)
 		if errors.Is(e, sql.ErrNoRows) {

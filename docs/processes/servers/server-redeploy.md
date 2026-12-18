@@ -26,7 +26,8 @@ This flow also covers parameter changes, stack restarts, image updates, reboots 
    4. Store the new endpoints, then run the self-check, then run the proxy test through every endpoint.
    5. Record the deployment, the server's version and parameters. → `server.redeployed{kind, from_version, to_version, files_changed}`
 6. A failure stops the job. The server stays **active**, at whatever state the remote side reached, and the deployment is recorded as failed. Health checks report the actual effect. → `server.redeploy_failed{kind, step, error}` (notifies). A cancelled job fails its deployment the same way (`error: cancelled`) and records the event with `cancelled: true`, which does not notify.
-7. **Roll back** on the latest deployment, when it failed after putting files on the server, opens a forced redeploy of the version and parameters of the current files through the same plan screen. It is forced because the failed deployment may have changed the server in ways the stored current files do not show.
+7. **Retry** on the job page resumes at the first unfinished step. If the upload succeeded, the retry reopens that deployment only if it is still the latest one and belongs to a job in the retry chain. A successful retry records the version and clears the warning. The original job stays in history.
+8. **Roll back** on the latest deployment, when it failed after putting files on the server, opens a forced redeploy of the version and parameters of the current files through the same plan screen. It is forced because the failed deployment may have changed the server in ways the stored current files do not show.
 
 ## Steps: addresses
 
@@ -76,6 +77,10 @@ This flow also covers parameter changes, stack restarts, image updates, reboots 
 - Upgrade where v2 drops endpoint `main` → plan warning, and after apply the subscriptions no longer serve it.
 - The server is unreachable → the job fails at connect, and the server's files are unchanged.
 - `compose up` fails (bad image) → `server.redeploy_failed`. The page offers **Roll back**, and health reflects the broken stack on its next round.
+- An upgrade fails at `compose up` after the upload. If the retry fails again, the warning links to that retry. Once a retry succeeds, Overview shows the new version and no longer offers **Roll back**.
+- Cancelling a queued retry leaves the deployment of a running retry alone. Retrying a cancelled job can still use the original upload if no newer deployment has started.
+- After a restart, an interrupted upgrade finishes before the next upgrade on that server starts. Each job records its own template version.
+- A newer deployment has replaced the failed upload. Retrying the old job stops before it runs any commands on the server.
 - Edit parameters during a running health check round → the round finishes or is skipped. The redeploy runs after any other mutating job on the server.
 - A rolling upgrade of five servers where the third fails its proxy test → two upgraded, one failed, two not started. The rollout stops and reports it.
 - Update images where no image changed → the job succeeds and records `changed_images: []`.

@@ -139,9 +139,12 @@ func TestLockoutSettingsSave(t *testing.T) {
 
 func TestLastSeenShownInRelativeTime(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
+	// The page formats session times relative to the wall clock.
+	s.Now = time.Now().UTC().Add(-5 * time.Minute)
 	l := s.SignIn("")
 	s.Advance(5 * time.Minute)
-	if !strings.Contains(l.Get("/settings/security").Body.String(), "ago") && !strings.Contains(l.Get("/settings/security").Body.String(), "just now") {
+	body := l.Get("/settings/security").Body.String()
+	if !strings.Contains(body, "ago") && !strings.Contains(body, "just now") {
 		t.Error("relative times missing")
 	}
 }

@@ -378,3 +378,134 @@ func TestCancelledDeployFailsDeployment(t *testing.T) {
 		t.Errorf("server %s", srv.State)
 	}
 }
+
+func TestRetryUploadedUpgrade(t *testing.T) {
+	h, id := stubbed(t)
+	v2 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v2 --></body>"), true)
+	h.VPS.ComposeUpFails = "image download timed out"
+	first := apply(t, h, id, deploy.Target{Version: v2})
+	mustState(t, h, first, jobs.Failed)
+	uploaded := latest(t, h, id)
+
+	retry := func(job int64, want jobs.State) int64 {
+		t.Helper()
+		next, err := h.App.Jobs.Retry(bg, job, "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Drain()
+		mustState(t, h, next, want)
+		return next
+	}
+	h.VPS.ComposeUpFails = "another timeout"
+	second := retry(first, jobs.Failed)
+	if d := latest(t, h, id); d.ID != uploaded.ID || d.JobID.Int64 != second || d.State != "failed" || !strings.Contains(d.Error, "another timeout") {
+		t.Fatalf("failed retry: deployment %d, job %d, %s: %s", d.ID, d.JobID.Int64, d.State, d.Error)
+	}
+
+	h.VPS.ComposeUpFails = ""
+	last := retry(second, jobs.Succeeded)
+	d, ok, err := store.CurrentDeployment(bg, h.App.DB.R, id)
+	if err != nil || !ok || d.ID != uploaded.ID || d.JobID.Int64 != last || d.Error != "" || h.Server(id).TemplateVersion != v2 {
+		t.Fatalf("current deployment %d, job %d, v%d: %v", d.ID, d.JobID.Int64, d.TemplateVersion, err)
+	}
+	if ev := h.Events("server.redeployed"); len(ev) != 1 || ev[0].Payload["files_changed"] != float64(1) {
+		t.Fatalf("redeploy events: %+v", ev)
+	}
+	mustState(t, h, first, jobs.Failed)
+
+	// A retry of the old failure must not run compose against a newer stack.
+	v3 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v3 --></body>"), true)
+	mustState(t, h, apply(t, h, id, deploy.Target{Version: v3}), jobs.Succeeded)
+	before := len(h.VPS.Commands())
+	retry(first, jobs.Failed)
+	if len(h.VPS.Commands()) != before || h.Server(id).TemplateVersion != v3 || latest(t, h, id).State != "succeeded" {
+		t.Fatal("stale retry touched the newer stack")
+	}
+}
+
+func TestCancelQueuedRetryDuringUpgrade(t *testing.T) {
+	h, id := stubbed(t)
+	v2 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v2 --></body>"), true)
+	h.VPS.ComposeUpFails = "timeout"
+	first := apply(t, h, id, deploy.Target{Version: v2})
+	mustState(t, h, first, jobs.Failed)
+	h.VPS.ComposeUpFails = ""
+	reached, release := h.VPS.Hold(remote.OpComposeUp)
+	defer release()
+	running, err := h.App.Jobs.Retry(bg, first, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-reached
+	queued, err := h.App.Jobs.Retry(bg, first, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.App.Jobs.Cancel(bg, queued, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	h.Drain()
+	mustState(t, h, queued, jobs.Cancelled)
+	mustState(t, h, running, jobs.Succeeded)
+	if h.Server(id).TemplateVersion != v2 {
+		t.Fatal("cancelling a queued retry closed the running deployment")
+	}
+}
+
+func TestRetryAfterQueuedRetryCancelled(t *testing.T) {
+	h, id := stubbed(t)
+	v2 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v2 --></body>"), true)
+	h.VPS.ComposeUpFails = "timeout"
+	first := apply(t, h, id, deploy.Target{Version: v2})
+	mustState(t, h, first, jobs.Failed)
+	h.StopJobs()
+	queued, err := h.App.Jobs.Retry(bg, first, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.App.Jobs.Cancel(bg, queued, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := h.App.Jobs.Retry(bg, queued, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.VPS.ComposeUpFails = ""
+	h.StartJobs()
+	h.Drain()
+	mustState(t, h, retry, jobs.Succeeded)
+	if h.Server(id).TemplateVersion != v2 || latest(t, h, id).JobID.Int64 != retry {
+		t.Fatal("the retry did not record the uploaded version")
+	}
+}
+
+func TestInterruptedUpgradeResumesBeforeQueuedUpgrade(t *testing.T) {
+	h, id := stubbed(t)
+	v2 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v2 --></body>"), true)
+	v3 := h.PublishVersion(change("site/index.html", "</body>", "<!-- v3 --></body>"), true)
+	reached, release := h.VPS.Hold(remote.OpComposeUp)
+	defer release()
+	first, err := h.Mod.Deploy.Apply(bg, id, deploy.Target{Version: v2}, "", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-reached
+	second, err := h.Mod.Deploy.Apply(bg, id, deploy.Target{Version: v3}, "", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.StopJobs()
+	release()
+	mustState(t, h, first, jobs.Interrupted)
+	h.StartJobs()
+	h.Drain()
+	mustState(t, h, first, jobs.Succeeded)
+	mustState(t, h, second, jobs.Succeeded)
+	ds := deployments(t, h, id)
+	if len(ds) != 3 || ds[1].JobID.Int64 != first || ds[1].TemplateVersion != v2 ||
+		ds[0].JobID.Int64 != second || ds[0].TemplateVersion != v3 || h.Server(id).TemplateVersion != v3 {
+		t.Fatal("the jobs did not record separate upgrades in order")
+	}
+}

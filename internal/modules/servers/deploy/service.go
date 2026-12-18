@@ -308,13 +308,13 @@ func (s *Service) onCancelled(ctx context.Context, tx *sqlx.Tx, j jobs.Info, by 
 	return s.Jobs.LogLine(ctx, tx, j.ID, "info", fmt.Sprintf("The rotation was cancelled: restore queued as job #%d", e.ID))
 }
 
-// stopped fails the server's running deployments and records
+// stopped fails the job's running deployments and records
 // server.redeploy_failed. The server stays active.
 func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, b base, step, errText string, cancelled bool) error {
 	if len(errText) > maxFailedError {
 		errText = errText[:maxFailedError]
 	}
-	if err := store.FailRunningDeployments(ctx, tx, b.ServerID, errText, db.At(s.now())); err != nil {
+	if err := store.FailRunningDeployments(ctx, tx, j.ID, errText, db.At(s.now())); err != nil {
 		return err
 	}
 	payload := map[string]any{"kind": b.Kind, "step": step, "error": errText}
