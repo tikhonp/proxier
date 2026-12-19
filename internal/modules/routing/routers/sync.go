@@ -451,9 +451,10 @@ func (s *Service) syncRow(ctx context.Context, r *jobs.Run, rt routerRow, p sync
 	if id, ok, err := db.GetOpt[int64](ctx, s.d.DB.R, `SELECT id FROM routing_syncs WHERE job_id = ? AND kind = ? AND state = 'running' ORDER BY id DESC LIMIT 1`, r.Info().ID, kind); err != nil || ok {
 		return id, err
 	}
-	return id, store.Write(ctx, s.d.DB, func(w *store.Tx) {
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		id = w.Insert(`INSERT INTO routing_syncs (router_id, job_id, kind, "trigger", state, started_at) VALUES (?, ?, ?, ?, 'running', ?)`, rt.ID, db.Nullable(r.Info().ID), kind, p.Trigger, s.now())
 	})
+	return id, err
 }
 
 func (s *Service) connect(ctx context.Context, r *jobs.Run, rt routerRow) (*sshx.Client, error) {

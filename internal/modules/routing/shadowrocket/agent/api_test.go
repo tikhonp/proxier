@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -238,4 +239,37 @@ func TestAgentReadCheckSaveAndRefusals(t *testing.T) {
 	lf := strings.ReplaceAll(e.do("GET", "/base", op.Token, "", "").Body.String(), "\r\n", "\n")
 	sitetest.ExpectCode(t, e.do("PUT", "/base", op.Token, `"4"`, strings.Replace(lf, "bypass-system = true", "bypass-system = false", 1)), http.StatusOK)
 	e.Check(e.current().Content == strings.Replace(crlf, "bypass-system = true", "bypass-system = false", 1), "CRLF lost")
+}
+
+func TestStreamingBodyTooLargeSingleJSON(t *testing.T) {
+	e := newEnv(t)
+	op := e.open(agent.Open{})
+	big := strings.Repeat("x", 513<<10)
+
+	for _, tc := range []struct {
+		method, path, etag string
+	}{
+		{http.MethodPut, "/base", `"1"`},
+		{http.MethodPost, "/base/check", ""},
+	} {
+		// Wrap strings.Reader so httptest.NewRequest leaves ContentLength = -1
+		// (chunked/streaming body) and Auth does not short-circuit on ContentLength.
+		req := httptest.NewRequest(tc.method, agent.APIPrefix+tc.path, struct{ io.Reader }{strings.NewReader(big)})
+		req.ContentLength = -1
+		req.RemoteAddr = sitetest.DefaultAddr
+		req.Header.Set("Authorization", "Bearer "+op.Token)
+		req.Header.Set("Content-Type", "text/plain")
+		if tc.etag != "" {
+			req.Header.Set("If-Match", tc.etag)
+		}
+		rec := httptest.NewRecorder()
+		e.Handler.ServeHTTP(rec, req)
+
+		sitetest.ExpectCode(t, rec, http.StatusRequestEntityTooLarge)
+		var resp map[string]string
+		err := json.Unmarshal(rec.Body.Bytes(), &resp)
+		e.Check(err == nil && len(resp) == 1 && resp["error"] == "the request body is too large",
+			"%s %s: want single 413 JSON error, got err=%v body=%q", tc.method, tc.path, err, rec.Body.String())
+	}
+	e.Check(e.current().Number == 1 && e.current().Content == base, "413 changed base")
 }

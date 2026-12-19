@@ -130,7 +130,7 @@ func (s *Service) Refresh(ctx context.Context, serviceID int64, inRound bool, ac
 	if err != nil {
 		return out, err
 	}
-	return out, store.Write(ctx, s.d.DB, func(w *store.Tx) {
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		cur, err := store.GetService(ctx, w.Tx, it.ID, access.All)
 		if cur, err = store.NotFound(cur, err, services.ErrNotFound); w.Fail(err) {
 			return
@@ -147,6 +147,7 @@ func (s *Service) Refresh(ctx context.Context, serviceID int64, inRound bool, ac
 		}
 		s.decide(w, cur, res, inRound, int(minNames), int(maxPct), actor, &out)
 	})
+	return out, err
 }
 
 // Check evaluates the empty/shrink safety rule on old -> new.

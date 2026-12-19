@@ -142,7 +142,8 @@ func TestParseAndAnnotations(t *testing.T) {
 	s = params.Parse(block("# Wi-Fi password", "# @secret", "# @required", `:local pass "x"`, "# @choices US|RU", `:local cc "RU"`, "# @pattern [0-9]+", `:local n "8"`, "# @fill proxier-ssh-key", `:local key ""`))
 	pass, out := mustParam(t, s, "pass"), params.Parse([]byte("# @fil x\n# PARAMETERS\n:local a \"1\"\n# END PARAMETERS\n# @secret\n:local b \"2\"\n"))
 	check(t, pass.Description == "Wi-Fi password" && pass.Annotations.Secret && pass.Annotations.Required && slices.Equal(mustParam(t, s, "cc").Annotations.Choices, []string{"US", "RU"}) &&
-		mustParam(t, s, "n").Annotations.Pattern == "[0-9]+" && mustParam(t, s, "key").Annotations.Fill == params.FillKey && len(out.Findings) == 0 && len(out.Params) == 1, "annotations/outside")
+		mustParam(t, s, "n").Annotations.Pattern == "[0-9]+" && mustParam(t, s, "key").Annotations.Fill == params.FillKey && len(out.Findings) == 0 && len(out.Params) == 1 &&
+		slices.Equal(params.Annotations{Secret: true, Required: true, Pattern: "x", Fill: params.FillKey}.Strings(), []string{"@secret", "@required", "@pattern x", "@fill proxier-ssh-key"}), "annotations/outside")
 }
 
 func TestLiteralsCheckEvalAndFill(t *testing.T) {

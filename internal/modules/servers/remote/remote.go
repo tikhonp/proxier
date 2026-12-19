@@ -705,7 +705,8 @@ func RemoveStack(ctx context.Context, env Env, c Conn, dir string) error {
 
 func decodeComposeJSON[T any](out string) (items []T, err error) {
 	if out = strings.TrimSpace(out); strings.HasPrefix(out, "[") {
-		return items, json.Unmarshal([]byte(out), &items)
+		err = json.Unmarshal([]byte(out), &items)
+		return items, err
 	}
 	for line := range strings.SplitSeq(out, "\n") {
 		if line = strings.TrimSpace(line); line != "" {

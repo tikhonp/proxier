@@ -20,7 +20,9 @@ templ templatesPage(s ui.Shell, items []templates.Summary, archived bool, archiv
 		@ui.PageHead(ui.PageHeadView{Title: T(ctx, "templates.title"), Note: T(ctx, "templates.note")}) {
 			<div class="actions">@actBtns(act("tpl.import", "templates.import", "GET", "/templates/import"), ui.Action{ID: "tpl.new", Label: "templates.new", Method: "GET", Href: "/templates/new", Key: "n", Kind: ui.Primary})</div>
 		}
-		@ui.OptAlert("pine", "status", pick(saved != "", T(ctx, "templates.saved."+saved), ""))
+		if saved != "" {
+			@ui.OptAlert("pine", "status", T(ctx, "templates.saved."+saved))
+		}
 		@ui.FilterBar([]ui.Chip{{Label: T(ctx, "templates.filter.active"), Href: "/templates", On: !archived}, {Label: T(ctx, "templates.filter.archived", A{"n": archivedCount}), Href: "/templates?archived=1", On: archived}}, nil, "")
 		if len(items) == 0 {
 			@ui.EmptyState(T(ctx, pick(archived, "templates.empty_archived", "templates.empty")), pick(archived, "", T(ctx, "templates.empty_next")))

@@ -151,8 +151,10 @@ func (c *Client) call(ctx context.Context, timeout time.Duration, method string,
 	return nil
 }
 
-func (c *Client) GetMe(ctx context.Context) (u User, err error) {
-	return u, c.call(ctx, 0, "getMe", struct{}{}, &u)
+func (c *Client) GetMe(ctx context.Context) (User, error) {
+	var u User
+	err := c.call(ctx, 0, "getMe", struct{}{}, &u)
+	return u, err
 }
 
 type rawChat struct {

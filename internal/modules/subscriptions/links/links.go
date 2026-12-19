@@ -272,7 +272,8 @@ func (s *Service) sealToken(ctx context.Context, tx *sqlx.Tx, ep *error, id int6
 }
 
 func (s *Service) Create(ctx context.Context, w access.Who, n New, actor string) (id int64, err error) {
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, _, err = s.CreateTx(ctx, tx, w, n, actor); return err })
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, _, err = s.CreateTx(ctx, tx, w, n, actor); return err })
+	return id, err
 }
 func (s *Service) CreateTx(ctx context.Context, tx *sqlx.Tx, w access.Who, n New, actor string) (int64, string, error) {
 	n.Name, n.Note = strings.TrimSpace(n.Name), strings.TrimSpace(n.Note)
@@ -312,7 +313,8 @@ func (s *Service) Token(ctx context.Context, id int64, scope access.Scope) (stri
 	if err == nil && r.State == "deleted" {
 		return "", ErrDeleted
 	}
-	return grab(&err, func() (string, error) { return s.d.Vault.OpenString(r.Token, tokenAAD(id)) }), err
+	tok := grab(&err, func() (string, error) { return s.d.Vault.OpenString(r.Token, tokenAAD(id)) })
+	return tok, err
 }
 func toChange(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (Link, error) {
 	l, err := getLink(ctx, q, id, scope)
@@ -385,7 +387,7 @@ func (s *Service) MoveAll(ctx context.Context, fromSub, toSub int64, scope acces
 	if fromSub == toSub {
 		return 0, subs.ErrNotFound
 	}
-	return moved, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		w := scope.Writable()
 		from, err := subName(ctx, tx, fromSub, w)
 		to := grab(&err, func() (string, error) { return subName(ctx, tx, toSub, w) })
@@ -398,6 +400,7 @@ func (s *Service) MoveAll(ctx context.Context, fromSub, toSub int64, scope acces
 		}
 		return err
 	})
+	return moved, err
 }
 func (s *Service) SetExpiry(ctx context.Context, id int64, scope access.Scope, expires time.Time, actor string) error {
 	if !expires.IsZero() && !expires.After(s.d.Now()) {
@@ -581,7 +584,7 @@ func (s *Service) recordFetch(c *echo.Context, l Link, format string, resp outpu
 	if err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) (err error) {
 		exec(ctx, tx, &err, `INSERT INTO subs_fetches (link_id, at, ip, network, user_agent, app, format, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, l.ID, now, ip, network, TrimUA(ua), app, format, resp.Outcome)
 		exec(ctx, tx, &err, `UPDATE subs_links SET last_fetch_at = ?, last_fetch_app = ?, last_fetch_network = ? WHERE id = ?`, now, app, network, l.ID)
-		if network != "" && grab(&err, func() (string, error) { return s.d.Settings.Get(ctx, conf.NetworkCountryURL) }) != "" {
+		if s.d.Jobs != nil && network != "" && grab(&err, func() (string, error) { return s.d.Settings.Get(ctx, conf.NetworkCountryURL) }) != "" {
 			if !grab(&err, func() (bool, error) {
 				return db.Exists(ctx, tx, `SELECT count(*) FROM subs_network_countries WHERE network = ?`, network)
 			}) && err == nil {
@@ -795,8 +798,10 @@ func (s *Service) Schedules() []jobs.Schedule {
 }
 
 func (s *Service) rotRequest(ctx context.Context, serverID int64, actor string) (req jobs.Request, reason string, err error) {
-	if on, err := s.Rotates(ctx); err != nil || !on {
-		return req, ReasonRotationOff, err
+	if on, err := s.Rotates(ctx); err != nil {
+		return req, "", err
+	} else if !on {
+		return req, ReasonRotationOff, nil
 	}
 	if req, err = s.d.Rotator.RotationRequest(ctx, serverID, actor); errors.Is(err, servers.ErrNotActive) {
 		return req, ReasonNotInService, nil
@@ -851,7 +856,7 @@ func (s *Service) PlanCutOff(ctx context.Context, linkID int64, scope access.Sco
 	return p, err
 }
 func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, actor string) (id int64, err error) {
-	return id, s.cutOffWrite(ctx, linkID, scope, func(tx *sqlx.Tx, l Link) (err error) {
+	err = s.cutOffWrite(ctx, linkID, scope, func(tx *sqlx.Tx, l Link) (err error) {
 		now := db.At(s.d.Now())
 		if l.State == "active" {
 			exec(ctx, tx, &err, `UPDATE subs_links SET state = 'disabled', disabled_at = ?, deleted_at = NULL WHERE id = ?`, now, linkID)
@@ -880,6 +885,7 @@ func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, 
 		s.rec(ctx, tx, &err, now.Time, "link.cut_off", Subject(linkID), actor, map[string]any{"servers": strings.Join(rotate, ", "), "skipped": strings.Join(skipped, ", ")})
 		return
 	})
+	return id, err
 }
 func (s *Service) advance(ctx context.Context, tx *sqlx.Tx, cutoffID int64, actor string) error {
 	items, err := cutOffItems(ctx, tx, cutoffID)

@@ -330,7 +330,12 @@ func (s *Service) Add(ctx context.Context, raw, actor string) (id int64, err err
 	if err != nil {
 		return 0, err
 	}
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, err = s.CreateTx(ctx, tx, p, actor); return err })
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		id, err = s.CreateTx(ctx, tx, p, actor)
+		return err
+	})
+	return id, err
 }
 
 func (s *Service) tagFree(ctx context.Context, q sqlx.QueryerContext, tag string) error {
@@ -520,10 +525,12 @@ func replaceCustomDomains(w *store.Tx, id int64, rows []DomainRow) {
 }
 
 func (s *Service) CreateCustom(ctx context.Context, c Custom, actor string) (id int64, err error) {
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
 		id, err = s.CreateCustomTx(ctx, tx, c, snapshot.New(nil, nil, nil), actor)
 		return err
 	})
+	return id, err
 }
 
 func (s *Service) CreateCustomTx(ctx context.Context, tx *sqlx.Tx, c Custom, set snapshot.Set, actor string) (int64, error) {

@@ -188,11 +188,12 @@ func (h *Harness) FetchAt(linkID int64, at time.Time, ip, ua string) {
 
 func WithServers(t *testing.T) (*serverstest.Harness, *subscriptions.Module) {
 	var sm *subscriptions.Module
-	return serverstest.NewHarness(t, serverstest.StubProxy(), serverstest.WithModules(func(m *servers.Module) []module.Module {
+	h := serverstest.NewHarness(t, serverstest.StubProxy(), serverstest.WithModules(func(m *servers.Module) []module.Module {
 		sm = subscriptions.New(subscriptions.Ports{Catalog: m.EndpointCatalog(), Rotator: m.Rotator()})
 		m.SetUsage(sm.Usage())
 		return []module.Module{sm}
-	})), sm
+	}))
+	return h, sm
 }
 
 func (r *Rotator) Refuse(serverID int64, err error) {

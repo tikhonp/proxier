@@ -160,7 +160,8 @@ func errKey(err error, table ...errMap) string {
 }
 func fieldErrs(err error) (settings.FieldErrors, bool) {
 	var fe settings.FieldErrors
-	return fe, errors.As(err, &fe)
+	ok := errors.As(err, &fe)
+	return fe, ok
 }
 func withID(fn func(*echo.Context, int64) error) echo.HandlerFunc {
 	return func(c *echo.Context) error {

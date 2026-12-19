@@ -291,7 +291,7 @@ func TestAreaPartsAreSpaced(t *testing.T) {
 		t.Helper()
 		assert(t, regexp.MustCompile(pat).MatchString(sitetest.TightHTML(body)), "%s mismatch", what)
 	}
-	check("url area", p.get("/routing/shadowrocket/1"), `<section class="area" aria-label="URL">.*?<div class="area-body stacked"><div id="sr-url" class="urlfield"><code>(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Reveal</button><button [^>]*>Copy</button></div></div><div id="sr-qr" class="qrslot"><button [^>]*>Show QR</button></div><p class="sm subtle">In Shadowrocket:`)
+	check("url area", p.get("/routing/shadowrocket/1"), `<section class="area" aria-label="URL">.*?<div class="area-body stacked"><div id="sr-url" class="urlfield"><code class="masked">(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Reveal</button><button [^>]*>Copy</button></div></div><div id="sr-qr" class="qrslot"><button [^>]*>Show QR</button></div><p class="sm subtle">In Shadowrocket:`)
 	check("qr", p.get("/routing/shadowrocket/1/qr"), `^<div id="sr-qr" class="qrslot"><button [^>]*>Hide QR</button><svg class="qr"`)
 	check("revealed", p.get("/routing/shadowrocket/1/url"), `^<div id="sr-url" class="urlfield"><code>(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Hide</button><button [^>]*>Copy</button></div></div>$`)
 	key, _, _ := h.App.SSH.PublicKey(bg())
@@ -323,7 +323,7 @@ func TestConfigPageHoldsTogether(t *testing.T) {
 		assert(t, regexp.MustCompile(pat).MatchString(page), "config page layout mismatch: %s", pat)
 	}
 	assert(t, !regexp.MustCompile(`<span class="sr-acts">[^/]*current`).MatchString(page), "current sits against version buttons")
-	has(t, page, `<code>http://<wbr>proxier.test/<wbr>r/<wbr>••••••••••••••••/<wbr>iphone.conf</code>`)
+	has(t, page, `<code class="masked">http://<wbr>proxier.test/<wbr>r/<wbr>••••••••••••••••/<wbr>iphone.conf</code>`)
 	p.get("/routing/shadowrocket/1/url", "<code>http://<wbr>proxier.test/<wbr>r/<wbr>"+token+"/<wbr>iphone.conf</code>", `data-copy="http://proxier.test/r/`+token+`/iphone.conf"`)
 }
 

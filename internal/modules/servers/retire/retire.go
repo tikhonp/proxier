@@ -149,7 +149,7 @@ func (s *Service) Consequences(ctx context.Context, serverID int64) (c Consequen
 }
 
 func (s *Service) Retire(ctx context.Context, serverID int64, typedName string, removeStack bool, actor string) (jobID int64, err error) {
-	return jobID, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -177,10 +177,11 @@ func (s *Service) Retire(ctx context.Context, serverID int64, typedName string, 
 		}
 		return nil
 	})
+	return jobID, err
 }
 
 func (s *Service) RetryFailed(ctx context.Context, serverID int64, actor string, skipStack bool) (id int64, err error) {
-	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -202,6 +203,7 @@ func (s *Service) RetryFailed(ctx context.Context, serverID int64, actor string,
 		}
 		return nil
 	})
+	return id, err
 }
 
 func (s *Service) JobType() jobs.Type {
@@ -337,8 +339,11 @@ func (s *Service) deleteDNS(ctx context.Context, r *jobs.Run, p *payload) error 
 			p.DNSKept = append(p.DNSKept, Kept{Name: rec.Name, Reason: kept.Reason})
 			r.Log().Warn("Kept the DNS record %s: %s", rec.Name, kept.Reason)
 		}
-		if err != nil || r.SavePayload(ctx, *p) != nil {
-			return cmp.Or(err, errors.New("save payload failed"))
+		if err != nil {
+			return err
+		}
+		if err := r.SavePayload(ctx, *p); err != nil {
+			return err
 		}
 	}
 	return nil

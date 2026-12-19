@@ -416,3 +416,86 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 	re.DenyEndJobs()
 	sitetest.MustContain(t, he.JobLog(he.SyncNow(ide)), "Ending leftover commands failed: not enough permissions")
 }
+
+func TestRestartDuringImport(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("big1", routingtest.Lines("one", 0, 1500))
+	h.Up.V2fly("big2", routingtest.Lines("two", 0, 1000))
+	h.List("Main", h.Upstream("v2fly:big1"), h.Upstream("v2fly:big2"))
+	r, id := h.Router("Home", 0)
+	release := r.Hold(2)
+	h.StartJobs()
+	job, err := h.Mod.Routers.SyncNow(bg, id, access.All, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.WaitFor("the second import", func() bool { return len(r.Imports()) == 2 })
+	h.StopJobs()
+	if st, _ := h.Job(job); st != "interrupted" {
+		t.Fatalf("job: %s", st)
+	}
+	if len(r.Names("big1")) != 1500 || len(r.Names("big2")) != 0 {
+		t.Fatal("the first file landed, the second didn't")
+	}
+	h.StartJobs()
+	h.Settle()
+	if st, e := h.Job(job); st != "succeeded" {
+		t.Fatalf("resumed job: %s %s", st, e)
+	}
+	imp := r.Imports()
+	if len(imp) != 3 || imp[2] != routeros.FileName(strconv.FormatInt(job, 10), 1) {
+		t.Fatalf("imports: %v", imp)
+	}
+	ops, _ := routeros.ParseScript(r.Import(3))
+	if len(ops) != 1 || ops[0].Tag != "big2" {
+		t.Fatalf("re-planned: only big2 again: %+v", ops)
+	}
+	if len(r.Files()) != 0 {
+		t.Fatalf("the leftover file is removed: %v", r.Files())
+	}
+	if len(r.Names("big2")) != 1000 || len(r.Names("big1")) != 1500 {
+		t.Fatal("both tags end correct")
+	}
+	release()
+	syncs, _ := h.Mod.Routers.Syncs(bg, id, 0, 10)
+	if len(syncs) != 1 || syncs[0].State != "done" {
+		t.Fatalf("one row, reused: %+v", syncs)
+	}
+}
+
+func TestNextSyncEndsTheImportOfACancelledSync(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("openai", "openai.com\nchatgpt.com\n")
+	h.List("Main", h.Upstream("v2fly:openai"))
+	r, id := h.Router("Telepat", 0, routingtest.ViaJump())
+	r.Hold(1)
+	h.StartJobs()
+	job, err := h.Mod.Routers.SyncNow(bg, id, access.All, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.WaitFor("the import", func() bool { return len(r.Imports()) == 1 })
+	if err := h.App.Jobs.Cancel(bg, job, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	h.Settle()
+	if len(r.Ended()) != 0 {
+		t.Fatal("a cancel leaves the import running")
+	}
+
+	before := len(r.Commands())
+	next := h.SyncNow(id)
+	if st, e := h.Job(next); st != "succeeded" {
+		t.Fatalf("next sync: %s %s", st, e)
+	}
+	if e := r.Ended(); !slices.Equal(e, []int{1}) {
+		t.Fatalf("the next sync ends it: %v", e)
+	}
+	cmds := r.Commands()[before:]
+	if i, j := slices.Index(cmds, "end-jobs"), slices.Index(cmds, "read-dns"); i < 0 || i > j {
+		t.Fatalf("ended before the read: %v", cmds)
+	}
+	if dns, _ := r.Tag("openai"); len(r.Imports()) != 2 || len(dns) != 2 {
+		t.Fatalf("the next sync installs openai once: imports %v, dns %+v", r.Imports(), dns)
+	}
+}

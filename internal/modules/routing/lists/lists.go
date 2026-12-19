@@ -240,18 +240,19 @@ func fields(ctx context.Context, q sqlx.QueryerContext, id int64, name, desc str
 
 func (s *Service) Create(ctx context.Context, owner int64, name, desc, actor string) (id int64, err error) {
 	name, desc = strings.TrimSpace(name), strings.TrimSpace(desc)
-	return id, store.Write(ctx, s.d.DB, func(w *store.Tx) {
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		if w.Fail(fields(ctx, w.Tx, 0, name, desc)) {
 			return
 		}
 		id = w.Insert(`INSERT INTO routing_lists (owner_id, name, description, is_default, created_at) VALUES (?, ?, ?, 0, ?)`, owner, name, desc, db.At(s.d.Now()))
 		s.rec(w, "routing.list_created", Subject(id), actor, map[string]any{"name": name})
 	})
+	return id, err
 }
 
 func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name, desc, actor string) (changed bool, err error) {
 	name, desc = strings.TrimSpace(name), strings.TrimSpace(desc)
-	return changed, s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+	err = s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
 		if w.Fail(fields(ctx, w.Tx, id, name, desc)) {
 			return
 		}
@@ -270,6 +271,7 @@ func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name, 
 		payload["changes"] = strings.Join(changes, ", ")
 		s.rec(w, "routing.list_updated", Subject(id), actor, payload)
 	})
+	return changed, err
 }
 
 func (s *Service) MakeDefault(ctx context.Context, id int64, scope access.Scope, actor string) error {
@@ -485,7 +487,7 @@ func (s *Service) reorder(ctx context.Context, id int64, scope access.Scope, act
 	if err != nil {
 		return before, after, err
 	}
-	return before, after, s.writeList(ctx, id, scope, func(w *store.Tx, l store.List) {
+	err = s.writeList(ctx, id, scope, func(w *store.Tx, l store.List) {
 		_, ms, err := loadMembers(ctx, w.Tx, id)
 		if w.Fail(err) {
 			return
@@ -508,11 +510,15 @@ func (s *Service) reorder(ctx context.Context, id int64, scope access.Scope, act
 		w.Mark(s.d.Marker, change.Change{Lists: []int64{id}, Actor: actor, Why: l.Name + " reordered"})
 		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "order", "reordered": true})
 	})
+	return before, after, err
 }
 
 // ---- Server-hostname guard & warnings ---------------------------------------
 
 func guard(set snapshot.Set, srv []own.Server) *GuardError {
+	if len(srv) == 0 {
+		return nil
+	}
 	for _, g := range []struct {
 		names []string
 		exact bool
@@ -526,15 +532,12 @@ func guard(set snapshot.Set, srv []own.Server) *GuardError {
 	return nil
 }
 
-func (s *Service) checkGuard(ctx context.Context, tag string, set snapshot.Set, listName string, listIDs []int64) error {
+func (s *Service) guardSet(ctx context.Context, set snapshot.Set) (*GuardError, error) {
 	srv, err := s.servers(ctx)
-	if err == nil {
-		if ge := guard(set, srv); ge != nil {
-			ge.List, ge.Service, ge.ListIDs = listName, tag, listIDs
-			return ge
-		}
+	if err != nil {
+		return nil, err
 	}
-	return err
+	return guard(set, srv), nil
 }
 
 func (s *Service) CheckService(ctx context.Context, tx *sqlx.Tx, serviceID int64, set snapshot.Set) error {
@@ -542,22 +545,32 @@ func (s *Service) CheckService(ctx context.Context, tx *sqlx.Tx, serviceID int64
 	if err != nil || len(ms) == 0 {
 		return err
 	}
+	ge, err := s.guardSet(ctx, set)
+	if err != nil || ge == nil {
+		return err
+	}
 	svc, err := store.GetService(ctx, tx, serviceID, access.All)
 	if err != nil {
 		return err
 	}
-	return s.checkGuard(ctx, svc.Tag, set, ms[0].Name, store.Map(ms, func(m membershipRow) int64 { return m.ListID }))
+	ge.List, ge.Service, ge.ListIDs = ms[0].Name, svc.Tag, store.Map(ms, func(m membershipRow) int64 { return m.ListID })
+	return ge
 }
 
 func (s *Service) CheckSet(ctx context.Context, tag string, set snapshot.Set, listIDs []int64) error {
 	if len(listIDs) == 0 {
 		return nil
 	}
+	ge, err := s.guardSet(ctx, set)
+	if err != nil || ge == nil {
+		return err
+	}
 	l, err := s.Get(ctx, listIDs[0], access.All)
 	if err != nil {
 		return err
 	}
-	return s.checkGuard(ctx, tag, set, l.Name, listIDs)
+	ge.List, ge.Service, ge.ListIDs = l.Name, tag, listIDs
+	return ge
 }
 
 func (s *Service) addCreated(ctx context.Context, tag string, set snapshot.Set, listIDs []int64, scope access.Scope, actor string, create func(*sqlx.Tx) (int64, error)) (id int64, err error) {

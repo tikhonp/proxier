@@ -332,7 +332,8 @@ type passkeyAnswer struct {
 
 func readPasskeyAnswer(c *echo.Context) (passkeyAnswer, error) {
 	var a passkeyAnswer
-	return a, json.NewDecoder(io.LimitReader(c.Request().Body, maxPasskeyBody)).Decode(&a)
+	err := json.NewDecoder(io.LimitReader(c.Request().Body, maxPasskeyBody)).Decode(&a)
+	return a, err
 }
 
 func (h *handler) loginPasskeyOptions(c *echo.Context) error {

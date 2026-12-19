@@ -427,7 +427,7 @@ func syncStatus(ctx context.Context, s routers.Sync) (string, string, string) {
 	loc := i18n.From(ctx)
 	switch s.State {
 	case "done":
-		return "ok", tr(ctx, "routers.result.done"), joinDot(pick(s.Kind == "preview", tr(ctx, "routers.result.previewed"), syncSummary(ctx, s)), cond(!s.FinishedAt.IsZero(), loc.Duration(s.FinishedAt.Sub(s.StartedAt).Round(time.Second))), cond(s.Trigger != "", tr(ctx, "routers.trigger."+s.Trigger)))
+		return "ok", tr(ctx, "routers.result.done"), joinDot(pick(s.Kind == "preview", tr(ctx, "routers.result.previewed"), syncSummary(ctx, s)), cond(!s.FinishedAt.IsZero(), loc.Duration(s.FinishedAt.Sub(s.StartedAt).Round(time.Second))), trIf(ctx, s.Trigger != "", "routers.trigger."+s.Trigger))
 	case "failed":
 		return "broken", tr(ctx, "routers.result.failed", A{"step": s.Step}), s.Error
 	case "cancelled":
@@ -629,9 +629,15 @@ func (h *handler) lifeOf(ctx context.Context, v *routerView) error {
 		}
 	case routers.StateRemoving:
 		v.RemovingJob = ok1(&err, h.Routers.RemovalJob, ctx, r.ID)
-		if err == nil {
-			j, jerr := h.Jobs.Job(ctx, v.RemovingJob)
-			v.RemovingFailed = v.RemovingJob == 0 || (jerr == nil && (j.State == jobs.Failed || j.State == jobs.Cancelled))
+		if err != nil {
+			return err
+		}
+		if v.RemovingJob == 0 {
+			v.RemovingFailed = true
+		} else if j, jerr := h.Jobs.Job(ctx, v.RemovingJob); jerr == nil {
+			v.RemovingFailed = j.State == jobs.Failed || j.State == jobs.Cancelled
+		} else if !errors.Is(jerr, jobs.ErrNotFound) {
+			return jerr
 		}
 	}
 	var repair bool
@@ -751,9 +757,13 @@ func Dashboard(ctx context.Context, d Deps, w access.Who) (*DashView, error) {
 	var attention, rest []dashRouter
 	for _, r := range rs {
 		row := dashRouter{ID: r.ID, Name: r.Name}
-		watch, watched, werr := h.watchOf(ctx, r)
-		if werr != nil {
-			return nil, werr
+		var watch string
+		var watched bool
+		if err == nil {
+			watch, watched, err = h.watchOf(ctx, r)
+		}
+		if err != nil {
+			return nil, err
 		}
 		switch {
 		case r.State == routers.StateActive && r.LastResult == "failed":

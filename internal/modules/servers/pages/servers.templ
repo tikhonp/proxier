@@ -314,7 +314,9 @@ templ serverOverviewPage(s ui.Shell, v serverView) {
 			}
 		}
 		@jobPanel(v.RetireJob, T(ctx, "servers.retire.steps"))
-		@optBandText("love", pick(v.S.State == "failed" && !v.S.Retiring(), T(ctx, "servers.failed.at", A{"step": T(ctx, "job.servers.provision.step."+v.S.FailedStep)}), ""), v.S.FailedError)
+		if v.S.State == "failed" && !v.S.Retiring() {
+			@ui.BandText("love", T(ctx, "servers.failed.at", A{"step": T(ctx, "job.servers.provision.step."+v.S.FailedStep)}), v.S.FailedError)
+		}
 		if v.Rollback != nil {
 			@ui.BandText("gold", T(ctx, "servers.rollback.band", A{"kind": v.Rollback.Kind}), v.Rollback.Error) {
 				<a class="pc-btn pc-sm" href={ templ.SafeURL(v.Rollback.JobHref) }>{ T(ctx, "servers.provision.open_job") }</a>
@@ -596,7 +598,16 @@ templ rolloutPlanPage(s ui.Shell, v rolloutPlanView) {
 				}
 				@ui.Area(T(ctx, "servers.rollout.servers"), T(ctx, "servers.rollout.servers.note")) {
 					for i, it := range v.Items {
-						<div class="row rollout-plan"><span class="subtle">{ itoa(i + 1) }</span><span class="bold">{ it.Flag } { it.Name }</span><span>{ vlabel(it.From) } → { vlabel(it.To) }</span><span class={ pick(it.Skip == "" && it.Problem != "", "err", "subtle") }>{ pick(it.Skip != "", T(ctx, "servers.rollout.skipped")+": "+T(ctx, it.Skip), pick(it.Problem != "", it.Problem, TN(ctx, "servers.plan.sum.files", int64(it.FilesChanged)))) }</span></div>
+						<div class="row rollout-plan">
+							<span class="subtle">{ itoa(i + 1) }</span><span class="bold">{ it.Flag } { it.Name }</span><span>{ vlabel(it.From) } → { vlabel(it.To) }</span>
+							if it.Skip != "" {
+								<span class="subtle">{ T(ctx, "servers.rollout.skipped") + ": " + T(ctx, it.Skip) }</span>
+							} else if it.Problem != "" {
+								<span class="err">{ it.Problem }</span>
+							} else {
+								<span class="subtle">{ TN(ctx, "servers.plan.sum.files", int64(it.FilesChanged)) }</span>
+							}
+						</div>
 						if len(it.Fields) > 0 {
 							<div class="area-body rollout-params"><p class="sm subtle">{ T(ctx, "servers.rollout.needs", A{"name": it.Name}) }</p>@paramInputs(it.Fields)</div>
 						}
@@ -714,8 +725,12 @@ templ healthPage(s ui.Shell, v healthView) {
 	{{ hk, reason := healthKind(v.HR.Health), reasonText(ctx, v.HR.Reason) }}
 	@ui.Layout(s) {
 		@serverHead(v.S, false, "health")
-		@ui.OptAlert(pick(v.Msg == "queued", "pine", "gold"), "status", pick(v.Msg == "busy" || v.Msg == "over_budget" || v.Msg == "queued", T(ctx, "health.run."+v.Msg), ""))
-		@optBandText("gold", pick(v.Home != store.HomeOnline, T(ctx, "health.frozen."+v.Home), ""), pick(v.HomeSince != "", T(ctx, "servers.since", A{"ago": v.HomeSince}), ""))
+		if v.Msg == "busy" || v.Msg == "over_budget" || v.Msg == "queued" {
+			@ui.OptAlert(pick(v.Msg == "queued", "pine", "gold"), "status", T(ctx, "health.run."+v.Msg))
+		}
+		if v.Home != store.HomeOnline {
+			@ui.BandText("gold", T(ctx, "health.frozen."+v.Home), tIf(ctx, v.HomeSince != "", "servers.since", A{"ago": v.HomeSince}))
+		}
 		<section class={ "verdict", "v-" + hk } aria-labelledby="verdict-h">
 			<div class="verdict-head">
 				<h2 id="verdict-h">@ui.Status(hk, T(ctx, "servers.health."+v.HR.Health))</h2>
@@ -1002,7 +1017,9 @@ templ patternWarningAlert(warning string, zoneLink bool) {
 templ cloudflarePage(s ui.Shell, pages []ui.SettingsPage, v cfView) {
 	@ui.SettingsLayout(s, pages, "integrations") {
 		@ui.SetHead("Cloudflare", T(ctx, "servers.cloudflare.note"))
-		@ui.SavedAlert(v.Saved == "token" || v.Saved == "zones", T(ctx, "servers.cloudflare.saved."+v.Saved))
+		if v.Saved == "token" || v.Saved == "zones" {
+			@ui.SavedAlert(true, T(ctx, "servers.cloudflare.saved."+v.Saved))
+		}
 		@ui.PostForm("/settings/integrations/cloudflare/token", "form") {
 			<div class="field"><label for="cf-token" class="lbl">{ T(ctx, "servers.cloudflare.token") }</label><input id="cf-token" name="token" type="password" class="pc-inp" autocomplete="off" aria-invalid?={ v.TokenErr != "" }/>@fieldHelp(v.TokenErr, T(ctx, pick(v.TokenSet, "servers.cloudflare.token_set", "servers.cloudflare.token_help")))<div class="help"><a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer">{ T(ctx, "servers.cloudflare.token_link") }</a></div></div>
 			@ui.FormActions(T(ctx, "servers.cloudflare.token_save"), "", "", ui.Primary)

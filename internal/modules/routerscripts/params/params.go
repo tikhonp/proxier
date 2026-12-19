@@ -123,8 +123,9 @@ func (a Annotations) Strings() (out []string) {
 		on bool
 		s  string
 	}{
-		{a.Fill != "", "@fill " + a.Fill}, {a.Secret, "@secret"}, {a.Required, "@required"},
-		{len(a.Choices) > 0, "@choices " + strings.Join(a.Choices, "|")}, {a.Pattern != "", "@pattern " + a.Pattern},
+		{a.Secret, "@secret"}, {a.Required, "@required"},
+		{len(a.Choices) > 0, "@choices " + strings.Join(a.Choices, "|")},
+		{a.Pattern != "", "@pattern " + a.Pattern}, {a.Fill != "", "@fill " + a.Fill},
 	} {
 		if x.on {
 			out = append(out, x.s)

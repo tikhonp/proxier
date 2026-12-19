@@ -432,11 +432,9 @@ type TreeRow struct {
 
 // TreeRows turns sorted relative file paths into indented TreeRows with directory headings.
 func TreeRows(paths []string) []TreeRow {
-	sorted := append([]string(nil), paths...)
-	sort.Strings(sorted)
 	var rows []TreeRow
 	var prev []string
-	for _, p := range sorted {
+	for _, p := range paths {
 		dir := path.Dir(p)
 		var dirs []string
 		if dir != "." {

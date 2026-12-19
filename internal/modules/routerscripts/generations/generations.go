@@ -389,7 +389,8 @@ func (s *Service) rows(ctx context.Context, gens []genRow) ([]Row, error) {
 }
 func (s *Service) OfScript(ctx context.Context, scriptID int64, scope access.Scope) ([]Row, error) {
 	gens, err := db.Select[genRow](ctx, s.d.DB.R, genSelect+` WHERE script_id = ? AND ? IN (0, owner_id) ORDER BY id DESC`, scriptID, scope)
-	return grab(&err, func() ([]Row, error) { return s.rows(ctx, gens) }), err
+	rows := grab(&err, func() ([]Row, error) { return s.rows(ctx, gens) })
+	return rows, err
 }
 func (s *Service) AwaitingCount(ctx context.Context, scriptID int64, scope access.Scope) (n int, err error) {
 	rows, err := s.OfScript(ctx, scriptID, scope)
@@ -409,7 +410,8 @@ func (s *Service) Search(ctx context.Context, scope access.Scope, q string, limi
 			keep = append(keep, g)
 		}
 	}
-	return grab(&err, func() ([]Row, error) { return s.rows(ctx, keep) }), err
+	rows := grab(&err, func() ([]Row, error) { return s.rows(ctx, keep) })
+	return rows, err
 }
 func (s *Service) file(ctx context.Context, id int64, scope access.Scope) (body string, file []byte, parsed params.Script, g genRow, err error) {
 	g = grab(&err, func() (genRow, error) { return s.row(ctx, id, scope) })
@@ -548,7 +550,8 @@ func (s *Service) script(ctx context.Context, scriptID int64, version int) (scri
 	} else if err == nil && sc.Current == 0 {
 		err = ErrCantGenerate
 	}
-	return sc, grab(&err, func() (scripts.Version, error) { return s.d.Scripts.Version(ctx, scriptID, version) }), err
+	ver := grab(&err, func() (scripts.Version, error) { return s.d.Scripts.Version(ctx, scriptID, version) })
+	return sc, ver, err
 }
 func (s *Service) loadPrev(ctx context.Context, w access.Who, scriptID, from int64, strict bool) (*genRow, map[string]string, map[string]string, error) {
 	if from == 0 {

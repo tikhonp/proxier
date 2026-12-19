@@ -114,9 +114,10 @@ type (
 	EndpointRow struct {
 		ServerID        int64 `db:"server_id"`
 		Key, Type, Host string
-		Port, Position  int
+		Port            int
 		Secret          []byte
-		DisplayName     string  `db:"display_name"`
+		DisplayName     string `db:"display_name"`
+		Position        int
 		UpdatedAt       db.Time `db:"updated_at"`
 	}
 	DNSRecord struct {

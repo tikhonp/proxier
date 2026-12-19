@@ -140,7 +140,8 @@ func (c *CSV) Scan(src any) error {
 // Get reads one row, mapping sql.ErrNoRows to ErrNotFound.
 func Get[T any](ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (T, error) {
 	var out T
-	return out, NotFound(sqlx.GetContext(ctx, q, &out, query, args...))
+	err := sqlx.GetContext(ctx, q, &out, query, args...)
+	return out, NotFound(err)
 }
 
 // GetOpt reads one row, returning ok=false when no row matches.
@@ -156,7 +157,8 @@ func GetOpt[T any](ctx context.Context, q sqlx.QueryerContext, query string, arg
 // Select reads all matching rows.
 func Select[T any](ctx context.Context, q sqlx.QueryerContext, query string, args ...any) ([]T, error) {
 	var out []T
-	return out, sqlx.SelectContext(ctx, q, &out, query, args...)
+	err := sqlx.SelectContext(ctx, q, &out, query, args...)
+	return out, err
 }
 
 // SelectIn expands IN (?) clauses with sqlx.In and reads all matching rows.
@@ -189,7 +191,8 @@ func SelectMap[K comparable, V any](ctx context.Context, q sqlx.QueryerContext, 
 // Count runs a single-int query (such as SELECT count(*)).
 func Count(ctx context.Context, q sqlx.QueryerContext, query string, args ...any) (int, error) {
 	var n int
-	return n, sqlx.GetContext(ctx, q, &n, query, args...)
+	err := sqlx.GetContext(ctx, q, &n, query, args...)
+	return n, err
 }
 
 // Exists reports whether a single-int count query returns more than zero.

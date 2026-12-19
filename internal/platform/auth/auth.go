@@ -356,11 +356,23 @@ func (s *Service) withHashSlot(ctx context.Context, fn func() error) error {
 		return ctx.Err()
 	}
 }
-func (s *Service) hash(ctx context.Context, pw string) (h string, err error) {
-	return h, s.withHashSlot(ctx, func() error { h, err = Hash(s.Params, pw); return err })
+func (s *Service) hash(ctx context.Context, pw string) (string, error) {
+	var h string
+	err := s.withHashSlot(ctx, func() error {
+		var err error
+		h, err = Hash(s.Params, pw)
+		return err
+	})
+	return h, err
 }
-func (s *Service) verify(ctx context.Context, phc, pw string) (ok bool, err error) {
-	return ok, s.withHashSlot(ctx, func() error { ok, err = Verify(phc, pw); return err })
+func (s *Service) verify(ctx context.Context, phc, pw string) (bool, error) {
+	var ok bool
+	err := s.withHashSlot(ctx, func() error {
+		var err error
+		ok, err = Verify(phc, pw)
+		return err
+	})
+	return ok, err
 }
 func (s *Service) dummyHash(ctx context.Context) (string, error) {
 	s.dummyMu.Lock()
@@ -553,7 +565,8 @@ func (s *Service) SignIn(ctx context.Context, username, password, ip, userAgent 
 	} else if on {
 		return SignInResult{Pending: s.pending.put(s.Now(), pendingSignIn{member: cred.ID, ip: ip})}, nil
 	}
-	return res, s.write(ctx, func(x *txRun) { res = s.createSessionTx(x, cred.ID, ip, userAgent, MethodPassword) })
+	err = s.write(ctx, func(x *txRun) { res = s.createSessionTx(x, cred.ID, ip, userAgent, MethodPassword) })
+	return res, err
 }
 func (s *Service) SignInCode(ctx context.Context, pending, code, ip, userAgent string) (res SignInResult, err error) {
 	start := s.Now()
@@ -684,12 +697,14 @@ func (s *Service) endLive(x *txRun, memberID int64, reason string, keep int64) (
 	x.err = err
 	return int(n), err
 }
-func (s *Service) SignOutEverywhere(ctx context.Context, memberID int64) (n int, err error) {
-	return n, s.write(ctx, func(x *txRun) {
+func (s *Service) SignOutEverywhere(ctx context.Context, memberID int64) (int, error) {
+	var n int
+	err := s.write(ctx, func(x *txRun) {
 		if n, _ = s.endLive(x, memberID, EndSignedOutEverywhere, 0); n > 0 {
 			x.record("auth.signed_out_everywhere", events.MemberActor(memberID), MemberSubject(memberID), map[string]any{"sessions": n})
 		}
 	})
+	return n, err
 }
 
 func (s *Service) HasMembers(ctx context.Context) (bool, error) {
@@ -749,7 +764,7 @@ func (s *Service) CreateFirstMember(ctx context.Context, username, password stri
 		x.record("member.added", events.ActorCLI, MemberSubject(id), map[string]any{"username": username, "access": grantLabel(owner)})
 	})
 }
-func (s *Service) updatePassword(ctx context.Context, memberID int64, password, endReason string, keepSession int64, actor, via string) (ended int, err error) {
+func (s *Service) updatePassword(ctx context.Context, memberID int64, password, endReason string, keepSession int64, actor, via string) (int, error) {
 	if err := checkPassword(password); err != nil {
 		return 0, err
 	}
@@ -757,11 +772,13 @@ func (s *Service) updatePassword(ctx context.Context, memberID int64, password, 
 	if err != nil {
 		return 0, err
 	}
-	return ended, s.write(ctx, func(x *txRun) {
+	var ended int
+	err = s.write(ctx, func(x *txRun) {
 		x.exec(`UPDATE members SET password_hash = ?, password_changed_at = ? WHERE id = ?`, phc, s.now(), memberID)
 		ended, _ = s.endLive(x, memberID, endReason, keepSession)
 		x.record("auth.password_changed", actor, MemberSubject(memberID), map[string]any{"via": via})
 	})
+	return ended, err
 }
 func (s *Service) ResetPassword(ctx context.Context, memberID int64, password string) (int, error) {
 	if _, err := s.Member(ctx, memberID); err != nil {
@@ -776,24 +793,27 @@ func (s *Service) ChangePassword(ctx context.Context, sess Session, old, new str
 	_, err := s.updatePassword(ctx, sess.MemberID, new, EndPasswordChanged, sess.ID, events.MemberActor(sess.MemberID), "ui")
 	return err
 }
-func (s *Service) ResetSecondFactor(ctx context.Context, memberID int64) (r SecondFactorReset, err error) {
+func (s *Service) ResetSecondFactor(ctx context.Context, memberID int64) (SecondFactorReset, error) {
+	var r SecondFactorReset
 	if _, err := s.Member(ctx, memberID); err != nil {
 		return r, err
 	}
-	return r, s.write(ctx, func(x *txRun) {
+	err := s.write(ctx, func(x *txRun) {
 		x.do(func() error {
+			var err error
 			r.TOTP, err = db.ExecChanged(ctx, x.tx, `DELETE FROM totp WHERE member_id = ?`, memberID)
 			return err
 		})
 		x.do(func() error {
-			n, e := db.ExecAffected(ctx, x.tx, `DELETE FROM passkeys WHERE member_id = ?`, memberID)
+			n, err := db.ExecAffected(ctx, x.tx, `DELETE FROM passkeys WHERE member_id = ?`, memberID)
 			r.Passkeys = int(n)
-			return e
+			return err
 		})
 		if r.Sessions, _ = s.endLive(x, memberID, EndSecondFactorReset, 0); r != (SecondFactorReset{}) {
 			x.record("auth.second_factor_reset", events.ActorCLI, MemberSubject(memberID), map[string]any{"via": "cli", "totp": r.TOTP, "passkeys": r.Passkeys, "sessions": r.Sessions})
 		}
 	})
+	return r, err
 }
 func (s *Service) SetLanguage(ctx context.Context, memberID int64, l i18n.Lang) error {
 	if !l.Valid() {
@@ -893,7 +913,8 @@ func (s *Service) asSettingsManager(ctx context.Context, by int64, fn func(x *tx
 		}
 	})
 }
-func (s *Service) AddMember(ctx context.Context, by Session, password, username string, g access.Grant) (id int64, token string, err error) {
+func (s *Service) AddMember(ctx context.Context, by Session, password, username string, g access.Grant) (int64, string, error) {
+	var err error
 	if username, err = checkUsername(username); err != nil {
 		return 0, "", err
 	}
@@ -904,7 +925,9 @@ func (s *Service) AddMember(ctx context.Context, by Session, password, username 
 	if err != nil {
 		return 0, "", err
 	}
-	return id, token, s.asSettingsManager(ctx, by.MemberID, func(x *txRun, mine access.Grant) {
+	var id int64
+	var token string
+	err = s.asSettingsManager(ctx, by.MemberID, func(x *txRun, mine access.Grant) {
 		if over := access.Overreach(mine, access.Grant{}, g); len(over) > 0 {
 			x.err = &OverreachError{Areas: over}
 			return
@@ -916,12 +939,14 @@ func (s *Service) AddMember(ctx context.Context, by Session, password, username 
 		x.record("member.added", actor, MemberSubject(id), map[string]any{"username": username, "access": grantLabel(g)})
 		token = s.newSetupLink(x, id, username, actor)
 	})
+	return id, token, err
 }
-func (s *Service) NewSetupLink(ctx context.Context, by Session, password string, memberID int64) (token string, err error) {
-	if err = s.checkCurrentPassword(ctx, by.MemberID, password); err != nil {
+func (s *Service) NewSetupLink(ctx context.Context, by Session, password string, memberID int64) (string, error) {
+	if err := s.checkCurrentPassword(ctx, by.MemberID, password); err != nil {
 		return "", err
 	}
-	return token, s.asSettingsManager(ctx, by.MemberID, func(x *txRun, _ access.Grant) {
+	var token string
+	err := s.asSettingsManager(ctx, by.MemberID, func(x *txRun, _ access.Grant) {
 		m := txGet[Member](x, ErrNoMember, `SELECT `+memberCols+` FROM members WHERE id = ? AND removed_at IS NULL`, memberID)
 		if x.err == nil && m.SetUp() {
 			x.err = ErrAlreadySetUp
@@ -929,17 +954,27 @@ func (s *Service) NewSetupLink(ctx context.Context, by Session, password string,
 		x.exec(`UPDATE member_setup_links SET ended_at = ?, end_reason = 'replaced', token = NULL WHERE member_id = ? AND ended_at IS NULL`, s.now(), memberID)
 		token = s.newSetupLink(x, memberID, m.Username, events.MemberActor(by.MemberID))
 	})
+	return token, err
 }
 
 func setupLookup(v *vault.Vault, token string) []byte { return v.Lookup("setup\x00" + token) }
 func setupLinkAAD(id int64) string                    { return "setup_link:" + strconv.FormatInt(id, 10) + ":token" }
 func (s *Service) newSetupLink(x *txRun, memberID int64, username, actor string) string {
+	if x.err != nil {
+		return ""
+	}
 	token, now := vault.NewToken(), s.Now()
 	expires := db.At(now.Add(SetupLinkTTL))
 	id := x.insert(`INSERT INTO member_setup_links (member_id, token_lookup, created_at, created_by, expires_at) VALUES (?, ?, ?, ?, ?)`,
 		memberID, setupLookup(s.vault, token), db.At(now), actor, expires)
+	if x.err != nil {
+		return ""
+	}
 	x.exec(`UPDATE member_setup_links SET token = ? WHERE id = ?`, s.vault.SealString(token, setupLinkAAD(id)), id)
 	x.record("member.setup_link_created", actor, MemberSubject(memberID), map[string]any{"username": username, "expires": expires.Format(db.TimeLayout)})
+	if x.err != nil {
+		return ""
+	}
 	return token
 }
 func (s *Service) SetupLinkToken(ctx context.Context, memberID int64) (token string, expires db.Time, ok bool, err error) {
@@ -986,7 +1021,7 @@ func (s *Service) CompleteSetup(ctx context.Context, token, password string, lan
 	if err != nil {
 		return res, err
 	}
-	return res, s.write(ctx, func(x *txRun) {
+	err = s.write(ctx, func(x *txRun) {
 		inv, linkID, err := s.setupLinkTx(ctx, x.tx, token)
 		x.err = err
 		x.exec(`UPDATE members SET password_hash = ?, password_changed_at = ?, language = ? WHERE id = ?`, phc, s.now(), string(lang), inv.MemberID)
@@ -994,6 +1029,7 @@ func (s *Service) CompleteSetup(ctx context.Context, token, password string, lan
 		x.record("member.setup_completed", events.MemberActor(inv.MemberID), MemberSubject(inv.MemberID), map[string]any{"username": inv.Username})
 		res = s.createSessionTx(x, inv.MemberID, ip, userAgent, MethodPassword)
 	})
+	return res, err
 }
 func (s *Service) SetAccess(ctx context.Context, by, memberID int64, g access.Grant) error {
 	if by == memberID {
@@ -1017,8 +1053,9 @@ func (s *Service) SetAccess(ctx context.Context, by, memberID int64, g access.Gr
 			map[string]any{"username": m.Username, "changes": strings.Join(access.Changes(from, g), ", "), "access": grantLabel(g)})
 	})
 }
-func (s *Service) RemoveMember(ctx context.Context, by, memberID int64) (r Removal, err error) {
-	return r, s.asSettingsManager(ctx, by, func(x *txRun, _ access.Grant) {
+func (s *Service) RemoveMember(ctx context.Context, by, memberID int64) (Removal, error) {
+	var r Removal
+	err := s.asSettingsManager(ctx, by, func(x *txRun, _ access.Grant) {
 		m := txGet[Member](x, ErrNoMember, `SELECT `+memberCols+` FROM members WHERE id = ? AND removed_at IS NULL`, memberID)
 		r.Username = m.Username
 		if g := x.grant(memberID); x.err == nil && m.SetUp() && g.Can(access.Settings, access.LevelManage) {
@@ -1039,6 +1076,7 @@ func (s *Service) RemoveMember(ctx context.Context, by, memberID int64) (r Remov
 		x.record("member.removed", actor, MemberSubject(memberID),
 			map[string]any{"username": m.Username, "heir": r.Heir, "heir_username": heir.Username, "sessions": r.Sessions})
 	})
+	return r, err
 }
 
 func hotp(secret []byte, counter uint64, digits int) string {

@@ -310,11 +310,12 @@ func (s *Service) Start(ctx context.Context, st Start, actor string) (id int64, 
 	if err = store.FieldErr(fe, err); err != nil {
 		return 0, err
 	}
-	return id, store.Write(ctx, s.d.DB, func(w *store.Tx) {
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		id = w.Insert(`INSERT INTO routing_discovery_runs (owner_id, input, url, host, registrable, via, server_id, server_name, depth, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`,
 			st.Owner, strings.TrimSpace(st.Website), t.URL, t.Host, t.Registrable, st.Via, srvID, srvName, st.Depth, db.At(s.d.Now()))
 		w.SetCol("routing_discovery_runs", "job_id", w.Enq(s.d.Jobs, jobs.Request{Type: JobDiscover, Payload: payload{RunID: id}, Subject: Subject(id), CreatedBy: actor}).ID, id)
 	})
+	return id, err
 }
 
 func (s *Service) Again(ctx context.Context, id int64, w access.Who, via string, serverID int64, actor string) (int64, error) {
@@ -351,7 +352,8 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Run, e
 		}
 		return out
 	})
-	return run, s.groupAndCover(ctx, &run, scope)
+	err = s.groupAndCover(ctx, &run, scope)
+	return run, err
 }
 
 func (s *Service) groupAndCover(ctx context.Context, run *Run, scope access.Scope) error {
@@ -701,8 +703,11 @@ func (s *Service) AddTo(ctx context.Context, id int64, scope access.Scope, servi
 }
 
 func (s *Service) Screenshot(id int64, file string) (string, error) {
+	if !shotName.MatchString(file) {
+		return "", ErrNotFound
+	}
 	p := filepath.Join(s.runDir(id), file)
-	if _, err := os.Stat(p); !shotName.MatchString(file) || err != nil {
+	if _, err := os.Stat(p); err != nil {
 		return "", ErrNotFound
 	}
 	return p, nil

@@ -716,10 +716,12 @@ func (h *handler) linkForm(kind string, post bool) func(*echo.Context, links.Lin
 			if kind == "new" || kind == "edit" {
 				v.Name, v.Note, v.Lang = c.FormValue("name"), c.FormValue("note"), c.FormValue("language")
 			}
+			if kind == "new" {
+				v.SubID = subID
+			}
 			switch {
 			case err != nil:
 			case kind == "new":
-				v.SubID = subID
 				l.ID, err = h.Links.Create(ctx, web.Who(ctx), links.New{Name: v.Name, Note: v.Note, SubscriptionID: subID, Expires: expires, Lang: i18n.Lang(v.Lang)}, actor)
 			case kind == "subscription":
 				if err = h.Links.ChangeSubscription(ctx, l.ID, scope(ctx), subID, actor); errors.Is(err, subs.ErrNotFound) {

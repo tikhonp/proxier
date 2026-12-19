@@ -315,8 +315,14 @@ func (r *txRun) setStep(jobID int64, name, state, msg string) {
 func (s *System) exec(ctx context.Context, q string, args ...any) error {
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error { return db.Exec(ctx, tx, q, args...) })
 }
-func (s *System) execAffected(ctx context.Context, q string, args ...any) (n int64, err error) {
-	return n, s.d.Write(ctx, func(tx *sqlx.Tx) error { n, err = db.ExecAffected(ctx, tx, q, args...); return err })
+func (s *System) execAffected(ctx context.Context, q string, args ...any) (int64, error) {
+	var n int64
+	err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		n, err = db.ExecAffected(ctx, tx, q, args...)
+		return err
+	})
+	return n, err
 }
 func sendNonBlock(c chan struct{}) {
 	select {
@@ -428,7 +434,13 @@ func (s *System) openSecrets(id int64, blob []byte) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("jobs: open secrets of job %d: %w", id, err)
 	}
-	return m, json.Unmarshal(b, &m)
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]string{}
+	}
+	return m, nil
 }
 func cut(s string, n int) string {
 	if r := []rune(s); len(r) > n {
@@ -804,7 +816,11 @@ func (s *System) SetScheduleEnabled(ctx context.Context, name string, enabled bo
 	})
 }
 func (s *System) PlatformTypes() ([]Type, []Schedule) {
-	decode := func(r *Run) (p DemoPayload, err error) { return p, Permanent(r.Payload(&p)) }
+	decode := func(r *Run) (DemoPayload, error) {
+		var p DemoPayload
+		err := r.Payload(&p)
+		return p, Permanent(err)
+	}
 	return []Type{
 		{Name: "platform.retention", Queue: Maintenance, MaxAttempts: 1, Steps: []Step{
 			{Name: "jobs", Run: func(ctx context.Context, r *Run) error {
@@ -865,14 +881,17 @@ func (s *System) PruneJobs(ctx context.Context) (int64, error) {
 func (s *System) PruneNotifications(ctx context.Context) (int64, error) {
 	return s.execAffected(ctx, `DELETE FROM notifications WHERE created_at < ?`, db.At(s.Now().Add(-NotificationRetention)))
 }
-func (s *System) PruneSignIn(ctx context.Context) (attempts, sessions int64, err error) {
+func (s *System) PruneSignIn(ctx context.Context) (int64, int64, error) {
 	cutoff := db.At(s.Now().Add(-SignInRetention))
-	return attempts, sessions, s.d.Write(ctx, func(tx *sqlx.Tx) error {
+	var attempts, sessions int64
+	err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
 		if attempts, err = db.ExecAffected(ctx, tx, `DELETE FROM sign_in_attempts WHERE time < ?`, cutoff); err == nil {
 			sessions, err = db.ExecAffected(ctx, tx, `DELETE FROM sessions WHERE (ended_at IS NOT NULL AND ended_at < ?) OR expires_at < ?`, cutoff, cutoff)
 		}
 		return err
 	})
+	return attempts, sessions, err
 }
 
 type Run struct {
@@ -886,7 +905,11 @@ type Run struct {
 	secrets   map[string]string
 }
 
-func (r *Run) Info() Info                  { return r.info }
+func (r *Run) Info() Info {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.info
+}
 func (r *Run) Log() *Logger                { return r.log }
 func (r *Run) Cancelling() <-chan struct{} { return r.cancelCtx.Done() }
 func (r *Run) Payload(v any) error {
@@ -1169,15 +1192,19 @@ func (s *System) poolLoop(ctx, jobCtx context.Context, work *sync.WaitGroup, q Q
 		}
 	}
 }
-func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err error) {
+func (s *System) claim(ctx context.Context, q Queue) (int64, bool, error) {
 	now := s.now()
-	return id, ok, s.d.Write(ctx, func(tx *sqlx.Tx) error {
+	var id int64
+	var ok bool
+	err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
 		id, ok, err = db.GetOpt[int64](ctx, tx, `UPDATE jobs SET state = 'running', attempt = attempt + (state = 'queued'), boot_id = ?, lease_until = ?, started_at = COALESCE(started_at, ?)
 			WHERE id = (SELECT j.id FROM jobs j WHERE j.queue = ? AND j.state IN ('queued', 'interrupted') AND j.run_after <= ?
 				AND (j.resource_key = '' OR NOT EXISTS (SELECT 1 FROM jobs r WHERE r.resource_key = j.resource_key AND (r.state = 'running' OR (r.state = 'interrupted' AND j.state = 'queued'))))
 				ORDER BY j.run_after, j.id LIMIT 1) RETURNING id`, s.bootID, db.At(s.Now().Add(leaseFor)), now, string(q), now)
 		return err
 	})
+	return id, ok, err
 }
 
 func (s *System) runJob(jobCtx context.Context, id int64) {
@@ -1188,6 +1215,7 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 		return
 	}
 	cctx, cfn := context.WithCancel(context.Background())
+	defer cfn()
 	run := &Run{s: s, info: row.job().Info, payload: []byte(row.PayloadText), cancelCtx: cctx, cancelFn: cfn, log: &Logger{s: s, jobID: id, kick: make(chan struct{}, 1)}}
 	if run.secrets, err = s.openSecrets(id, row.Secrets); err != nil {
 		s.log.Error("jobs: open secrets", "id", id, "error", err)
@@ -1275,12 +1303,13 @@ func (s *System) ensureSteps(ctx context.Context, id int64, t Type) (map[string]
 	if len(missing) == 0 {
 		return have, nil
 	}
-	return have, s.write(ctx, func(tr *txRun) {
+	err = s.write(ctx, func(tr *txRun) {
 		for _, name := range missing {
 			tr.exec(`INSERT INTO job_steps (job_id, idx, name, state) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, 'pending' FROM job_steps WHERE job_id = ?`, id, name, id)
 			have[name] = "pending"
 		}
 	})
+	return have, err
 }
 func (s *System) cancelRequested(ctx context.Context, id int64) (string, bool, error) {
 	var at, by sql.NullString

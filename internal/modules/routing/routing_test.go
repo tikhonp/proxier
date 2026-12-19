@@ -285,9 +285,37 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 
 	annaList, scope := h2.ListOf(anna, "Anna list"), anna.Scope(access.Routing).Writable()
 	ls, _ := port.Lists(ctx, scope)
+	rsAnna, errAnna := port.Routers(ctx, scope)
 	_, errCross := port.Router(ctx, parents.ID, scope)
 	errDef := h2.Mod.Lists.MakeDefault(ctx, annaList, anna.Scope(access.Routing), "member:2")
-	h2.Check(len(ls) == 1 && ls[0].ID == annaList && errors.Is(errCross, routing.ErrRouterNotFound) && errors.As(errDef, new(*access.ForbiddenError)), "scope: %+v %v %v", ls, errCross, errDef)
+	h2.Check(len(ls) == 1 && ls[0].ID == annaList && errAnna == nil && len(rsAnna) == 0 && errors.Is(errCross, routing.ErrRouterNotFound) && errors.As(errDef, new(*access.ForbiddenError)), "scope: %+v %+v %v %v %v", ls, rsAnna, errAnna, errCross, errDef)
+
+	ac := routingtest.Conn(routerostest.New(t, h2.Key()), nil)
+	annaReg := routing.RouterRegistration{Name: "anna-dacha", Host: ac.Host, Port: ac.Port}
+	err = h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		_, err := port.Register(ctx, tx, anna, annaReg, "member:2")
+		return err
+	})
+	var regFE routing.FieldErrors
+	h2.Check(errors.As(err, &regFE) && regFE["list"] != "", "anna registers on member 1's default list: %v", err)
+	annaReg.ListID = annaList
+	var annaGot routing.RegisteredRouter
+	sitetest.Must(t, h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		annaGot, err = port.Register(ctx, tx, anna, annaReg, "member:2")
+		return err
+	}))
+	rsAnna, errAnna = port.Routers(ctx, scope)
+	h2.Check(errAnna == nil && len(rsAnna) == 1 && rsAnna[0].ID == annaGot.ID, "anna's routers after: %+v %v", rsAnna, errAnna)
+	none := access.Who{Member: 3}
+	err = h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		_, err := port.Register(ctx, tx, none, routing.RouterRegistration{Name: "x", Host: "10.0.0.9"}, "member:3")
+		return err
+	})
+	h2.Check(errors.As(err, new(*access.ForbiddenError)), "member without routing registers: %v", err)
+	_, err = h2.Mod.Routers.Remove(ctx, annaGot.ID, access.All, false, "admin")
+	sitetest.Must(t, err)
+
 	sitetest.Must(t, h2.Mod.Lists.MakeDefault(ctx, annaList, access.All, "member:1"))
 	def, _ := store.DefaultList(ctx, h2.App.DB.R)
 	h2.Check(def.ID == annaList, "default: %+v", def)

@@ -319,7 +319,7 @@ func OpenDeployment(ctx context.Context, d *db.DB, v *vault.Vault, now time.Time
 		return dep.ID, err
 	}
 	var id int64
-	return id, d.Write(ctx, func(tx *sqlx.Tx) error {
+	err := d.Write(ctx, func(tx *sqlx.Tx) error {
 		var err error
 		if id, err = store.InsertDeployment(ctx, tx, store.Deployment{
 			ServerID: serverID, Kind: kind, TemplateVersion: version, Params: params, JobID: sql.NullInt64{Int64: jobID, Valid: true},
@@ -331,6 +331,7 @@ func OpenDeployment(ctx context.Context, d *db.DB, v *vault.Vault, now time.Time
 		}
 		return nil
 	})
+	return id, err
 }
 
 func SaveDeployedFiles(ctx context.Context, d *db.DB, v *vault.Vault, depID int64, files []remote.File, changed int) error {
@@ -702,7 +703,7 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (id int64, e
 	if len(errs) > 0 {
 		return 0, errs
 	}
-	return id, WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		number, err := store.NextNumber(ctx, tx, c.prefix)
 		if err != nil {
 			return err
@@ -763,6 +764,7 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (id int64, e
 			Payload: map[string]any{"ip": c.form.IP, "ssh_ip": c.form.SSHIP, "country": c.form.Country, "hostname": host, "manual_dns": c.manualDNS, "template_version": c.version, "access": c.form.AccessMode, "setup": c.form.Setup}})
 		return err
 	})
+	return id, err
 }
 
 // --- addresses
@@ -1207,7 +1209,7 @@ func (s *Service) Retry(ctx context.Context, serverID int64, rootPassword string
 		}
 		opts.Secrets = map[string]string{rootPasswordSecret: rootPassword}
 	}
-	return newID, WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		if newID, err = s.Jobs.RetryWithTx(ctx, tx, srv.ProvisionJobID.Int64, actor, opts); err != nil {
 			return err
 		}
@@ -1216,6 +1218,7 @@ func (s *Service) Retry(ctx context.Context, serverID int64, rootPassword string
 		}
 		return store.ReopenDeployment(ctx, tx, serverID, newID, "provision")
 	})
+	return newID, err
 }
 
 func (s *Service) ActivateAnyway(ctx context.Context, serverID int64, actor string) error {

@@ -2362,7 +2362,7 @@ func planTable(rows []routers.TagPlan, empty string) templ.Component {
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
-				templ_7745c5c3_Err = optSpan("sm subtle wrap", cond(p.Why != "", tr(ctx, "routers.why."+p.Why))).Render(ctx, templ_7745c5c3_Buffer)
+				templ_7745c5c3_Err = optSpan("sm subtle wrap", trIf(ctx, p.Why != "", "routers.why."+p.Why)).Render(ctx, templ_7745c5c3_Buffer)
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}

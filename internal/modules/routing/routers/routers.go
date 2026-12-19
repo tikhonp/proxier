@@ -285,7 +285,12 @@ func (s *Service) Create(ctx context.Context, w access.Who, name string, listID 
 }
 
 func (s *Service) Register(ctx context.Context, w access.Who, r Registration, by string) (out Registered, err error) {
-	return out, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { out, err = s.RegisterTx(ctx, tx, w, r, by, by); return err })
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		out, err = s.RegisterTx(ctx, tx, w, r, by, by)
+		return err
+	})
+	return out, err
 }
 
 func (s *Service) RegisterTx(ctx context.Context, tx *sqlx.Tx, w access.Who, r Registration, by, actor string) (Registered, error) {
@@ -297,7 +302,7 @@ func (s *Service) RegisterTx(ctx context.Context, tx *sqlx.Tx, w access.Who, r R
 }
 
 func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name string, c Connection, actor string) (changed bool, err error) {
-	return changed, s.writeRouter(ctx, id, scope, func(w *store.Tx, cur routerRow) {
+	err = s.writeRouter(ctx, id, scope, func(w *store.Tx, cur routerRow) {
 		name, c, fe, err := validateRouter(ctx, w.Tx, name, id, c)
 		if w.Fail(store.FieldErr(fe, err)) {
 			return
@@ -329,6 +334,7 @@ func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name s
 			w.Mark(s.Marker(), markChange([]int64{id}, actor, name+" names changed"))
 		}
 	})
+	return changed, err
 }
 
 func (s *Service) SetList(ctx context.Context, id int64, scope access.Scope, listID int64, actor string) error {

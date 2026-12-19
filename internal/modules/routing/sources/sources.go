@@ -365,10 +365,13 @@ func (r *Resolver) resolveRemote(ctx context.Context, root string, urlFor func(s
 
 func (r *Resolver) v2fly(ctx context.Context, name string) (Resolved, error) {
 	entries, skipped, err := r.resolveRemote(ctx, name, func(n string) string { return r.Endpoints.V2flyRaw + n })
-	if he, ok := errors.AsType[*HTTPError](err); ok && he.Status == http.StatusNotFound && !errors.As(err, new(*IncludeError)) {
-		return Resolved{}, fmt.Errorf("%w: v2fly has no list '%s'", ErrNotFound, name)
+	if err != nil {
+		if he, ok := errors.AsType[*HTTPError](err); ok && he.Status == http.StatusNotFound && !errors.As(err, new(*IncludeError)) {
+			return Resolved{}, fmt.Errorf("%w: v2fly has no list '%s'", ErrNotFound, name)
+		}
+		return Resolved{}, err
 	}
-	return Resolved{Set: set(entries, skipped)}, err
+	return Resolved{Set: set(entries, skipped)}, nil
 }
 
 func (r *Resolver) url(ctx context.Context, raw string) (Resolved, error) {
@@ -388,7 +391,10 @@ func (r *Resolver) url(ctx context.Context, raw string) (Resolved, error) {
 		}
 		return base + url.PathEscape(name)
 	})
-	return Resolved{Set: set(entries, skipped)}, err
+	if err != nil {
+		return Resolved{}, err
+	}
+	return Resolved{Set: set(entries, skipped)}, nil
 }
 
 func (l *Local) Resolve(name string) ([]Entry, error) {

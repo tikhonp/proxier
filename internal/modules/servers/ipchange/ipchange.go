@@ -120,7 +120,7 @@ func (s *Service) Check(ctx context.Context, srv store.Server, f Form) (string, 
 }
 
 func (s *Service) Change(ctx context.Context, serverID int64, f Form, actor string) (id int64, err error) {
-	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -136,6 +136,7 @@ func (s *Service) Change(ctx context.Context, serverID int64, f Form, actor stri
 		id = e.ID
 		return err
 	})
+	return id, err
 }
 
 func (s *Service) JobType() jobs.Type {

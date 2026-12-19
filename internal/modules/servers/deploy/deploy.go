@@ -1084,10 +1084,11 @@ func (s *Service) Apply(ctx context.Context, serverID int64, t Target, planHash,
 		return 0, ErrNothingToChange
 	}
 	pub, sec := splitParams(c.Man, c.Target.Params)
-	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		id, err = s.enqueueDeployJob(ctx, tx, c.Srv.ID, c.Plan.Kind, 0, c.Plan.ToVersion, c.Target.Force, planHash, pub, sec, actor)
 		return err
 	})
+	return id, err
 }
 
 func (s *Service) enqueueDeployJob(ctx context.Context, tx *sqlx.Tx, serverID int64, kind string, rollout int64, toVersion int, force bool, planHash string, pub, sec map[string]string, actor string) (int64, error) {
@@ -1111,6 +1112,9 @@ func (s *Service) deployStep(name string, uploaded bool, fn func(context.Context
 		if err := r.Payload(&p); err != nil {
 			return err
 		}
+		if p.Noop {
+			return nil
+		}
 		t := Target{Kind: p.Kind, Version: p.ToVersion, Params: maps.Clone(p.Params), Force: p.Force}
 		if t.Params == nil {
 			t.Params = map[string]string{}
@@ -1122,7 +1126,7 @@ func (s *Service) deployStep(name string, uploaded bool, fn func(context.Context
 			}
 		}
 		c, err := s.computeForJob(ctx, r, p.ServerID, t, nil)
-		if err != nil || p.Noop {
+		if err != nil {
 			return err
 		}
 		var dep store.Deployment
@@ -1748,7 +1752,7 @@ func (s *Service) StartRollout(ctx context.Context, serverIDs []int64, params ma
 	if len(errs) > 0 {
 		return 0, errs
 	}
-	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		if id, err = store.InsertRollout(ctx, tx, tpl, ver, actor, db.At(s.Now())); err != nil {
 			return err
 		}
@@ -1776,6 +1780,7 @@ func (s *Service) StartRollout(ctx context.Context, serverIDs []int64, params ma
 		}
 		return s.advance(ctx, tx, ro, actor)
 	})
+	return id, err
 }
 
 func (s *Service) advance(ctx context.Context, tx *sqlx.Tx, ro store.Rollout, actor string) error {

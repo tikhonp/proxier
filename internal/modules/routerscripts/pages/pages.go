@@ -122,7 +122,7 @@ type (
 
 var (
 	routerKinds = map[string]string{"awaiting": "unknown", "active": "ok", "paused": "paused", "removing": "gone", "removed": "gone"}
-	bandKeys    = map[string]string{"created": "scripts.band.created", "saved": "scripts.band.saved", "discarded": "scripts.band.discarded", "revoked": "rscripts.agent.band.revoked"}
+	bandKeys    = [][2]string{{"created", "scripts.band.created"}, {"saved", "scripts.band.saved"}, {"published", "scripts.band.published"}, {"current", "scripts.band.current"}, {"discarded", "scripts.band.discarded"}, {"revoked", "rscripts.agent.band.revoked"}}
 	scriptNF    = []error{scripts.ErrNotFound, scripts.ErrNoVersion, scripts.ErrNoDraft}
 )
 
@@ -171,12 +171,6 @@ func find[T any](xs []T, ok func(T) bool) *T {
 		return &xs[i]
 	}
 	return nil
-}
-func renderOr(c *echo.Context, err error, code int, comp templ.Component) error {
-	if err != nil {
-		return err
-	}
-	return web.Render(c, code, comp)
 }
 func redirOr(c *echo.Context, err error, href string) error {
 	if err != nil {
@@ -364,7 +358,10 @@ func (h *handler) list(c *echo.Context) error {
 		}
 		out = append(out, row)
 	}
-	return renderOr(c, err, 200, listPage(h.shT(c, "rscripts.title"), out, archived, nArch))
+	if err != nil {
+		return err
+	}
+	return web.Render(c, 200, listPage(h.shT(c, "rscripts.title"), out, archived, nArch))
 }
 func (h *handler) create(c *echo.Context) error {
 	ctx, err, m := c.Request().Context(), error(nil), readMeta(c)
@@ -390,11 +387,14 @@ func (h *handler) details(c *echo.Context, s scripts.Script) error {
 func (h *handler) renderDelete(c *echo.Context, code int, s scripts.Script, typed, errMsg string) error {
 	ctx := c.Request().Context()
 	gens, err := h.Scripts.Generations(ctx, s.ID)
+	if err != nil {
+		return err
+	}
 	sh := h.shT(c, "scripts.delete.title", i18n.Args{"name": s.Name})
 	if gens > 0 {
-		return renderOr(c, err, code, deleteBlockedPage(sh, s, gens))
+		return web.Render(c, code, deleteBlockedPage(sh, s, gens))
 	}
-	return renderOr(c, err, code, ui.DeletePage(sh, ui.DeletePageView{
+	return web.Render(c, code, ui.DeletePage(sh, ui.DeletePageView{
 		Crumbs: rsCrumbs(ctx, s.ID, s.Name, tr(ctx, "scripts.delete")), Title: sh.Title, Body: tr(ctx, "scripts.delete.body"),
 		Action: ScriptHref(s.ID) + "/delete", SubmitLabel: tr(ctx, "scripts.delete.go", i18n.Args{"name": s.Name}), SubmitAction: "rs.delete_confirm",
 		CancelHref: ScriptHref(s.ID), TypeName: s.Slug, TypeNameLabel: tr(ctx, "ui.type_name", i18n.Args{"name": s.Slug}), Typed: typed, Err: errMsg,
@@ -419,18 +419,23 @@ func (h *handler) panel(c *echo.Context, s scripts.Script) error {
 		return err
 	}
 	p, fs, err := h.Scripts.ReportFor(ctx, s.ID, c.FormValue("body"), basedOn)
-	return renderOr(c, err, 200, paramsPanel(panelView{true, p, params.Eval(p, nil), fs}))
+	if err != nil {
+		return err
+	}
+	return web.Render(c, 200, paramsPanel(panelView{true, p, params.Eval(p, nil), fs}))
 }
 func (h *handler) page(c *echo.Context, s scripts.Script) error {
 	ctx, v := c.Request().Context(), scriptView{S: s}
-	for q, k := range bandKeys {
-		if c.QueryParam(q) == "1" {
-			v.Band = tr(ctx, k)
-		}
-	}
-	for _, q := range []string{"published", "current"} {
-		if val := c.QueryParam(q); val != "" {
-			v.Band = tr(ctx, "scripts.band."+q, i18n.Args{"version": val})
+	for _, b := range bandKeys {
+		val := c.QueryParam(b[0])
+		if b[0] == "published" || b[0] == "current" {
+			if val != "" {
+				v.Band = tr(ctx, b[1], i18n.Args{"version": val})
+				break
+			}
+		} else if val == "1" {
+			v.Band = tr(ctx, b[1])
+			break
 		}
 	}
 	if d, err := h.Scripts.Draft(ctx, s.ID); err == nil {
@@ -507,7 +512,10 @@ func (h *handler) renderPublish(c *echo.Context, code int, v publishView) error 
 			v.Errors, v.Warnings = params.SplitFindings(fs)
 		}
 	}
-	return renderOr(c, err, code, publishPage(h.shT(c, "scripts.publish.title", i18n.Args{"version": itoa(v.Next)}), v))
+	if err != nil {
+		return err
+	}
+	return web.Render(c, code, publishPage(h.shT(c, "scripts.publish.title", i18n.Args{"version": itoa(v.Next)}), v))
 }
 func (h *handler) publish(c *echo.Context, s scripts.Script) error {
 	ctx, rev := c.Request().Context(), formInt(c, "revision")
@@ -615,10 +623,12 @@ func (h *handler) renderAgentForm(c *echo.Context, status int, s scripts.Script,
 	}, d.BasedOn, strings.Join(hidden, ", "), diff))
 }
 func (h *handler) agentOpen(c *echo.Context, s scripts.Script) error {
-	ctx, sh := c.Request().Context(), h.shT(c, "agent.title")
-	crumbs := rsCrumbs(ctx, s.ID, s.Name, tr(ctx, "agent.handoff.short"))
+	ctx := c.Request().Context()
 	if fid := c.FormValue("form_id"); fid != "" && !h.forms.Take(fid) {
-		return web.Render(c, 200, ui.AgentResultPage(sh, ui.AgentResultView{Crumbs: crumbs, Title: sh.Title, Repeated: true, AgainHref: agentHref(s.ID), AgainAction: "rs.agent_again"}))
+		sh := h.shT(c, "agent.title")
+		return web.Render(c, 200, ui.AgentResultPage(sh, ui.AgentResultView{
+			Crumbs: rsCrumbs(ctx, s.ID, s.Name, tr(ctx, "agent.handoff.short")), Title: sh.Title, Repeated: true, AgainHref: agentHref(s.ID), AgainAction: "rs.agent_again",
+		}))
 	}
 	problem, ag, dur, diff := c.FormValue("problem"), c.FormValue("agent"), c.FormValue("for"), c.FormValue("diff") == "1"
 	opened, err := h.Agent.OpenSession(ctx, agent.Open{ScriptID: s.ID, Problem: problem, Agent: ag, For: agentapi.FormDuration(dur), IncludeDiff: diff}, web.ActorOf(c))
@@ -630,8 +640,13 @@ func (h *handler) agentOpen(c *echo.Context, s scripts.Script) error {
 	if errors.Is(err, agent.ErrNoDraft) {
 		return web.Redirect(c, ScriptHref(s.ID))
 	}
-	return renderOr(c, web.NotFound(err, scriptNF...), 200, ui.AgentResultPage(sh, ui.AgentResultView{
-		Crumbs: crumbs, Title: sh.Title, Masked: agentapi.Mask(opened.Prompt, opened.Token), Prompt: opened.Prompt, Size: agentapi.PromptSize(opened.Prompt),
+	if err != nil {
+		return web.NotFound(err, scriptNF...)
+	}
+	sh := h.shT(c, "agent.title")
+	return web.Render(c, 200, ui.AgentResultPage(sh, ui.AgentResultView{
+		Crumbs: rsCrumbs(ctx, s.ID, s.Name, tr(ctx, "agent.handoff.short")), Title: sh.Title,
+		Masked: agentapi.Mask(opened.Prompt, opened.Token), Prompt: opened.Prompt, Size: agentapi.PromptSize(opened.Prompt),
 		ExpiresKey: "agent.secret.expires", RevokeKey: "rscripts.agent.secret.revoke", CopyAction: "rs.agent_copy", ExpiresAt: opened.ExpiresAt,
 		Links: []ui.AgentResultLink{{Href: ScriptHref(s.ID) + "#draft", Label: tr(ctx, "rscripts.agent.to_editor"), Action: "rs.agent_to_draft"}},
 	}))
@@ -650,7 +665,10 @@ func (h *handler) draftRevision(c *echo.Context, s scripts.Script) error {
 		return web.Render(c, 200, templ.NopComponent)
 	}
 	_, sessErr := h.Agent.Current(ctx, s.ID)
-	return renderOr(c, pick(errors.Is(sessErr, agent.ErrNotFound), nil, sessErr), 200, agentapi.PollResponse(
+	if sessErr != nil && !errors.Is(sessErr, agent.ErrNotFound) {
+		return sessErr
+	}
+	return web.Render(c, 200, agentapi.PollResponse(
 		d.Revision, web.QueryInt(c, "revision"), sessErr == nil, ui.DraftPoller(ScriptHref(s.ID)+"/draft/revision"),
 		ui.DraftStaleBand(tr(ctx, "rscripts.agent.stale.title"), tr(ctx, "scripts.stale.body"), ScriptHref(s.ID)+"#draft", "rs.reload", tr(ctx, "scripts.stale.reload"), "", false),
 	))
@@ -844,7 +862,10 @@ func (h *handler) generationPage(c *echo.Context, g generations.Generation) erro
 func (h *handler) generationChanges(c *echo.Context, g generations.Generation) error {
 	ctx, split := c.Request().Context(), c.QueryParam("view") == "split"
 	unified, err := h.Generations.Changes(ctx, g.ID, scope(ctx))
-	return renderOr(c, err, 200, changesPage(h.shT(c, "generations.changes.title", i18n.Args{"file": g.FileName}), g, changesText(ctx, g.Version, g.Changed), split, unified == "", ui.SingleFileDiff(g.FileName, unified, split)))
+	if err != nil {
+		return err
+	}
+	return web.Render(c, 200, changesPage(h.shT(c, "generations.changes.title", i18n.Args{"file": g.FileName}), g, changesText(ctx, g.Version, g.Changed), split, unified == "", ui.SingleFileDiff(g.FileName, unified, split)))
 }
 func (h *handler) fetchState(ctx context.Context, g generations.Generation, revealed bool) (fetchView, []generations.FetchURL, error) {
 	loc, v := i18n.From(ctx), fetchView{GID: g.ID, Revealed: revealed, Masked: h.Generations.MaskedURL(), CanChange: scope(ctx).Writes(g.OwnerID)}
@@ -881,7 +902,7 @@ func (h *handler) after(ctx context.Context, g generations.Generation, state fet
 	ki := afterItem{Title: gt("after.key"), Class: "subtle", Text: gt("after.key.none")}
 	if k := find(g.Values, func(v generations.Value) bool { return v.Source == "key" }); k != nil {
 		ki.Class, ki.Text = "foam", gt("after.key.script", i18n.Args{"name": k.Name})
-	} else if g.Router != nil {
+	} else if g.Router != nil && g.Router.KeyCommands != "" {
 		ki.Title, ki.Code = gt("after.key.add"), g.Router.KeyCommands
 	}
 	ri := afterItem{Title: gt("after.router"), Class: "subtle", Text: pick(g.RouterGone, gt("after.router.removed"), gt("after.router.none"))}

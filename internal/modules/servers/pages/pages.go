@@ -383,7 +383,10 @@ func (h *handler) srvJob(mode srvMode, run func(cx, int64, string) (int64, error
 func (h *handler) tplAct(fn func(cx, int64, string) error, redir string) echo.HandlerFunc {
 	return h.tpl(func(c ec, id int64) error {
 		chk(notFound(fn(c.Request().Context(), id, web.ActorOf(c))))
-		return web.Redirect(c, pick(strings.Contains(redir, "%d"), fmt.Sprintf(redir, id), redir))
+		if strings.Contains(redir, "%d") {
+			return web.Redirect(c, fmt.Sprintf(redir, id))
+		}
+		return web.Redirect(c, redir)
 	})
 }
 func (h *handler) tplVer(fn func(ec, int64, int) error) echo.HandlerFunc {
@@ -392,7 +395,10 @@ func (h *handler) tplVer(fn func(ec, int64, int) error) echo.HandlerFunc {
 func (h *handler) verAct(fn func(cx, int64, int, string) error, redir string) echo.HandlerFunc {
 	return h.tplVer(func(c ec, id int64, n int) error {
 		chk(notFound(fn(c.Request().Context(), id, n, web.ActorOf(c))))
-		return web.Redirect(c, pick(strings.Count(redir, "%d") == 2, fmt.Sprintf(redir, id, n), fmt.Sprintf(redir, id)))
+		if strings.Count(redir, "%d") == 2 {
+			return web.Redirect(c, fmt.Sprintf(redir, id, n))
+		}
+		return web.Redirect(c, fmt.Sprintf(redir, id))
 	})
 }
 
@@ -402,8 +408,17 @@ func pick[T any](cond bool, a, b T) T {
 	}
 	return b
 }
+func tIf(x cx, cond bool, key string, args ...A) string {
+	if !cond {
+		return ""
+	}
+	return T(x, key, args...)
+}
 func at(s []string, i int) string {
-	return pick(i < len(s), func() string { return s[i] }, func() string { return "" })()
+	if i < len(s) {
+		return s[i]
+	}
+	return ""
 }
 func matchErrKey(err error, pairs []errKeyPair) string {
 	for _, p := range pairs {
@@ -712,7 +727,10 @@ func (h *handler) slugOrFieldErrs(c ec, err error) (map[string]string, bool) {
 	return storeFieldErrors(c, err)
 }
 func redirectGone(c ec, id int64, err error) error {
-	return pick(errors.Is(err, templates.ErrNoDraft), func() error { return web.Redirect(c, tplHref(id)) }, func() error { return notFound(err) })()
+	if errors.Is(err, templates.ErrNoDraft) {
+		return web.Redirect(c, tplHref(id))
+	}
+	return notFound(err)
 }
 func (h *handler) templatesList(c ec) error {
 	x, archived, archivedCount := c.Request().Context(), c.QueryParam("archived") == "1", 0
@@ -770,8 +788,14 @@ func versionRowActions(x cx, t templates.Info, vers []templates.VersionInfo, i i
 func (h *handler) renderTemplate(c ec, status int, id int64, v *templateView) error {
 	x := c.Request().Context()
 	if v == nil {
-		sv := c.QueryParam("saved")
-		v = &templateView{Saved: pick(sv == "", "", pick(sv == "published" || sv == "default", T(x, "templates.saved."+sv, A{"v": web.QueryInt(c, "v")}), T(x, "templates.saved."+sv)))}
+		v = &templateView{}
+		if sv := c.QueryParam("saved"); sv != "" {
+			if sv == "published" || sv == "default" {
+				v.Saved = T(x, "templates.saved."+sv, A{"v": web.QueryInt(c, "v")})
+			} else {
+				v.Saved = T(x, "templates.saved."+sv)
+			}
+		}
 	}
 	info := okNF(h.Templates.Get(x, id))
 	v.T, v.Versions = info, ok1(h.Templates.Versions(x, id))
@@ -931,8 +955,10 @@ func (h *handler) importDo(c ec) error {
 		}
 		f, commit, err := h.Templates.FetchGit(x, templates.GitSource{URL: v.URL, Ref: v.Ref, Path: v.Path})
 		if err != nil {
-			k := matchErrKey(err, importErrs)
-			return fail(pick(k != "", 422, 502), "url", pick(k != "", T(x, k), T(x, "templates.err.git_fetch")+" "+err.Error()))
+			if k := matchErrKey(err, importErrs); k != "" {
+				return fail(422, "url", T(x, k))
+			}
+			return fail(502, "url", T(x, "templates.err.git_fetch")+" "+err.Error())
 		}
 		files, src = f, templates.Source{Kind: "git", URL: v.URL, Ref: v.Ref, Commit: commit, Path: strings.Trim(v.Path, "/")}
 	} else {
@@ -970,7 +996,13 @@ func newEditorFiles(files map[string][]byte) ([]edFile, []ui.TreeRow) {
 	out := make([]edFile, len(paths))
 	for i, p := range paths {
 		b, bin := files[p], isBinary(files[p])
-		out[i] = edFile{Path: p, Size: len(b), Binary: bin, B64: pick(bin, base64.StdEncoding.EncodeToString(b), ""), Text: pick(bin, "", string(b))}
+		ef := edFile{Path: p, Size: len(b), Binary: bin}
+		if bin {
+			ef.B64 = base64.StdEncoding.EncodeToString(b)
+		} else {
+			ef.Text = string(b)
+		}
+		out[i] = ef
 	}
 	return out, ui.TreeRows(paths)
 }
@@ -998,7 +1030,7 @@ func readPosted(c ec) (files map[string][]byte, rev int, active, errKey string) 
 		} else {
 			continue
 		}
-		if !templates.ValidPath(name) || files[name] != nil {
+		if _, dup := files[name]; !templates.ValidPath(name) || dup {
 			return nil, 0, "", "templates.err.bad_path"
 		}
 		files[name] = content
@@ -1010,7 +1042,11 @@ func (h *handler) renderEditor(c ec, status int, id int64, files map[string][]by
 	v.T, v.Servers, v.Agent = info, ok1(store.ActiveServersOf(x, h.Store.DB.R, id)), h.agentBand(c, id)
 	v.EdFiles, v.Rows = newEditorFiles(files)
 	if _, ok := files[v.Active]; !ok {
-		v.Active = pick(files[manifest.Name] != nil, manifest.Name, firstFile(v.Rows))
+		if _, hasManifest := files[manifest.Name]; hasManifest {
+			v.Active = manifest.Name
+		} else {
+			v.Active = firstFile(v.Rows)
+		}
 	}
 	s := h.tShell(c, info.Name)
 	s.Scripts, s.PageKeys, s.Keys = []string{"js/editor.bundle.js"}, "templates.hints.editor", append(s.Keys, ui.CodeKeys)

@@ -117,15 +117,21 @@ func Register(r web.Routes, d Deps) {
 
 func tr(ctx context.Context, k string, a ...A) string         { return i18n.T(ctx, k, a...) }
 func trN(ctx context.Context, k string, n int, a ...A) string { return i18n.N(ctx, k, int64(n), a...) }
-func svcHref(id int64) string                                 { return listPath + "/" + i64(id) }
-func runHref(id int64) string                                 { return discoverPath + "/" + i64(id) }
-func previewURL(sel string) string                            { return searchPath + "/preview?selector=" + url.QueryEscape(sel) }
-func i64(n int64) string                                      { return strconv.FormatInt(n, 10) }
-func scope(ctx context.Context) access.Scope                  { return web.Scope(ctx, access.Routing) }
-func writesAll(ctx context.Context) bool                      { return lists.WritesAll(scope(ctx)) }
-func pageOf(c *echo.Context) int                              { return max(web.QueryInt(c, "page"), 1) }
-func oneOf(v string, allowed ...string) string                { return cond(slices.Contains(allowed, v), v) }
-func cond(ok bool, s string) string                           { return pick(ok, s, "") }
+func trIf(ctx context.Context, ok bool, k string, a ...A) string {
+	if !ok {
+		return ""
+	}
+	return tr(ctx, k, a...)
+}
+func svcHref(id int64) string                  { return listPath + "/" + i64(id) }
+func runHref(id int64) string                  { return discoverPath + "/" + i64(id) }
+func previewURL(sel string) string             { return searchPath + "/preview?selector=" + url.QueryEscape(sel) }
+func i64(n int64) string                       { return strconv.FormatInt(n, 10) }
+func scope(ctx context.Context) access.Scope   { return web.Scope(ctx, access.Routing) }
+func writesAll(ctx context.Context) bool       { return lists.WritesAll(scope(ctx)) }
+func pageOf(c *echo.Context) int               { return max(web.QueryInt(c, "page"), 1) }
+func oneOf(v string, allowed ...string) string { return cond(slices.Contains(allowed, v), v) }
+func cond(ok bool, s string) string            { return pick(ok, s, "") }
 func attrIf(ok bool, k, v string) templ.Attributes {
 	return pick(ok, templ.Attributes{k: v}, templ.Attributes{})
 }
@@ -1211,7 +1217,10 @@ func runState(ctx context.Context, state string) (string, string) {
 	return cmp.Or(runStateKinds[state], "ok"), tr(ctx, "discovery.state."+cmp.Or(state, discovery.Done))
 }
 func viaWord(ctx context.Context, r discovery.Run) string {
-	return pick(r.Via == discovery.ViaServer, r.ServerName, tr(ctx, "discovery.via."+r.Via))
+	if r.Via == discovery.ViaServer {
+		return r.ServerName
+	}
+	return tr(ctx, "discovery.via."+r.Via)
 }
 func recentRunLine(ctx context.Context, r discovery.Run) string {
 	return tr(ctx, "discovery.recent.line", A{"id": r.ID, "via": viaWord(ctx, r), "when": i18n.From(ctx).Ago(r.CreatedAt)})

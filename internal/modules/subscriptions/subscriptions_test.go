@@ -198,13 +198,14 @@ func TestModuleWiringSearchUsageAndPorts(t *testing.T) {
 	subsList, err := port.Subscriptions(bg, access.All)
 	mchk(t, err == nil && slices.Equal(subsList, []subscriptions.IssuerSubscription{{ID: fm2, Name: "Family", Servers: 1}, {ID: me, Name: "Me", Servers: 2}}), "subs")
 	issue := func(name string, sub int64, rb error) (got subscriptions.IssuedLink, err error) {
-		return got, h2.App.DB.Write(bg, func(tx *sqlx.Tx) error {
+		err = h2.App.DB.Write(bg, func(tx *sqlx.Tx) error {
 			got, err = port.Issue(bg, tx, substest.Owner, name, sub, "admin")
 			if err == nil && rb != nil {
 				return rb
 			}
 			return err
 		})
+		return got, err
 	}
 	errRB := errors.New("rollback")
 	rbL, err := issue("Router — Dacha", fm2, errRB)

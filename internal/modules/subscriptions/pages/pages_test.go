@@ -243,7 +243,7 @@ func TestLinkListFiltersNewFormAndDetail(t *testing.T) {
 	h2.SetSetting("subscriptions", "subscriptions.link_language", "en")
 	has(t, g2("/links/new"), `<option value="en" selected>`)
 	has(t, p2("/links", vals("name", "", "subscription", "1", "language", "en", "expiry", "never"), 422), "Give it a name.")
-	has(t, p2("/links", vals("name", "Mom", "subscription", "1", "language", "en", "expiry", "on", "expiry_date", "2026-10-01"), 422), "The expiry must be in the future.", `value="Mom"`)
+	has(t, p2("/links", vals("name", "Mom", "subscription", strconv.FormatInt(fr2, 10), "language", "en", "expiry", "on", "expiry_date", "2026-10-01"), 422), "The expiry must be in the future.", `value="Mom"`, `<option value="`+strconv.FormatInt(fr2, 10)+`" selected>Friends`)
 	list, _ := h2.Mod.Links.List(t.Context(), access.All, links.Filter{State: "all"})
 	mchk(t, len(list) == 0, "created")
 	r2("/links", vals("name", "Mom", "subscription", strconv.FormatInt(fam2, 10), "language", "ru", "expiry", "on", "expiry_date", "2026-12-01", "note", "her iPhone"), "/links/1?created=1")
@@ -271,7 +271,7 @@ func TestLinkListFiltersNewFormAndDetail(t *testing.T) {
 	rec, qr := h2.Login.Get(href+"/url", sitetest.HX), h2.Login.Get(href+"/qr", sitetest.HX)
 	tight := strings.TrimSpace(sitetest.TightHTML(rec.Body.String()))
 	chk(t, strings.Count(body, `class="row fetch"`) == 50 && strings.Count(g2(older), `class="row fetch"`) == 2 &&
-		regexp.MustCompile(`<section class="area" aria-label="URL">.*?<div class="area-body stacked"><div id="link-url" class="urlfield"><code>(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Reveal</button><button [^>]*>Copy</button></div></div><div id="link-qr" class="qrslot"><button [^>]*>Show QR</button></div><p class="sm subtle">The token is shown only here.*?In the app: add subscription → scan QR\.</p></div>`).MatchString(sitetest.TightHTML(body)) &&
+		regexp.MustCompile(`<section class="area" aria-label="URL">.*?<div class="area-body stacked"><div id="link-url" class="urlfield"><code class="masked">(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Reveal</button><button [^>]*>Copy</button></div></div><div id="link-qr" class="qrslot"><button [^>]*>Show QR</button></div><p class="sm subtle">The token is shown only here.*?In the app: add subscription → scan QR\.</p></div>`).MatchString(sitetest.TightHTML(body)) &&
 		rec.Code == 200 && rec.Header().Get("Cache-Control") == "no-store" &&
 		regexp.MustCompile(`^<div id="link-url" class="urlfield"><code>(?:[^<]|<wbr>)+</code><div class="url-btns"><button [^>]*>Hide</button><button [^>]*>Copy</button></div></div>$`).MatchString(tight) &&
 		strings.Contains(tight, "<code>http://<wbr>proxier.test/<wbr>s/<wbr>"+token+"</code>") && qr.Code == 200 && qr.Header().Get("Cache-Control") == "no-store" &&

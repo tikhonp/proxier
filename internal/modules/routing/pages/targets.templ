@@ -247,7 +247,7 @@ templ planTable(rows []routers.TagPlan, empty string) {
 			@ui.ColHead("tagplan", cols(ctx, "routers.plan.col.", "tag", "service", "want", "have", "plan")...)
 			for _, p := range rows {
 				{{ svc := pick(p.Service != "", p.Service, "—") }}
-				<div class="row tagplan"><span class="bold">{ p.Tag }</span><span class="sm subtle" title={ svc }>{ svc }</span><span>{ pick(p.Want >= 0, loc.Number(int64(p.Want)), "—") }</span><span>{ loc.Number(int64(p.Have)) }</span><span class="col">@ui.Status(planKind(p.Action), tr(ctx, "routers.plan."+p.Action))@optSpan("sm subtle wrap", cond(p.Why != "", tr(ctx, "routers.why."+p.Why)))</span></div>
+				<div class="row tagplan"><span class="bold">{ p.Tag }</span><span class="sm subtle" title={ svc }>{ svc }</span><span>{ pick(p.Want >= 0, loc.Number(int64(p.Want)), "—") }</span><span>{ loc.Number(int64(p.Have)) }</span><span class="col">@ui.Status(planKind(p.Action), tr(ctx, "routers.plan."+p.Action))@optSpan("sm subtle wrap", trIf(ctx, p.Why != "", "routers.why."+p.Why))</span></div>
 			}
 		</div>
 	}

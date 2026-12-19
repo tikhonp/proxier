@@ -36,7 +36,8 @@ func openJSON[T any](v *vault.Vault, aad, what string, blob []byte) (out T, err 
 	if err != nil {
 		return out, fmt.Errorf("open %s: %w", what, err)
 	}
-	return out, json.Unmarshal(b, &out)
+	err = json.Unmarshal(b, &out)
+	return out, err
 }
 func sealMap(v *vault.Vault, aad string, m map[string]string) []byte {
 	if len(m) == 0 {
@@ -124,7 +125,8 @@ func OpenDeploymentSecrets(v *vault.Vault, depID int64, blob []byte) (Deployment
 		maps.Copy(out.Gen, cur.Gen)
 		return out, nil
 	}
-	return out, json.Unmarshal(b, &out.Params)
+	err = json.Unmarshal(b, &out.Params)
+	return out, err
 }
 func OpenEndpoint(v *vault.Vault, r store.EndpointRow) (endpoint.Endpoint, error) {
 	s, err := openJSON[endpointSecret](v, fmt.Sprintf("server:%d:endpoint:%s", r.ServerID, r.Key), fmt.Sprintf("endpoint %q of server %d", r.Key, r.ServerID), r.Secret)

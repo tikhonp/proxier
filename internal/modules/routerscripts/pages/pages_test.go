@@ -288,6 +288,10 @@ func TestGenerateFormGenerationPageAndFetchFlow(t *testing.T) {
 	plainID := h2.Script("plain", paramstest.WithEnd(paramstest.Today()))
 	h2.Generate(plainID, "Office2", func(f *generations.Form) { f.Link.Mode = generations.LinkType })
 	has(html.UnescapeString(h2.Login.MustGet("/router-scripts/generations/4/after")), "Add Proxier's key to the router", rscriptstest.FakeKeyCommands)
+	h2.Routers().Update(3, func(r *routing.RegisteredRouter) { r.KeyCommands = "" })
+	noKey := html.UnescapeString(h2.Login.MustGet("/router-scripts/generations/4/after"))
+	lacks(noKey, "Add Proxier's key to the router")
+	has(noKey, "Not needed: the router isn't registered for routing.")
 	h2.Generate(plainID, "Nobody", func(f *generations.Form) { f.Link.Mode, f.Router.Mode = generations.LinkType, generations.RouterNone })
 	has(html.UnescapeString(h2.Login.MustGet("/router-scripts/generations/5/after")), "Not needed: the router isn't registered for routing.", "not registered for routing")
 }

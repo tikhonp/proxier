@@ -421,8 +421,9 @@ func (s *Service) writeFile(c *echo.Context, remove bool) error {
 	}
 	var body []byte
 	if !remove {
+		var ok bool
 		var err error
-		if body, err = agentapi.ReadBody(c, "the file is over 1 MiB"); err != nil {
+		if body, ok, err = agentapi.ReadBody(c, "the file is over 1 MiB"); !ok {
 			return err
 		}
 	}

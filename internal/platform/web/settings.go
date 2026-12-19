@@ -43,7 +43,7 @@ func LoadSectionValues(ctx context.Context, st *settings.Store, sec settings.Sec
 		if err != nil {
 			return nil, err
 		}
-		if submitted != nil {
+		if submitted != nil && f.Kind != settings.Secret {
 			if raw, ok := submitted[f.Key]; ok {
 				v.Value = raw
 			}

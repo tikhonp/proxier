@@ -217,8 +217,8 @@ func (s *Service) getOutput(c *echo.Context, _ shadowrocket.Config, v shadowrock
 }
 
 func readBody(c *echo.Context, stored string) (string, bool, error) {
-	raw, err := agentapi.ReadBody(c, "the request body is too large")
-	if err != nil {
+	raw, ok, err := agentapi.ReadBody(c, "the request body is too large")
+	if !ok {
 		return "", false, err
 	}
 	s := string(raw)

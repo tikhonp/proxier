@@ -567,7 +567,9 @@ func (h *handler) buildServer(x cx, s srv, jobParam int64) serverView {
 		v.RetireJob, j = h.jobSide(x, s.RetireJobID.Int64)
 		if j.State == jobs.Failed || j.State == jobs.Cancelled {
 			v.RetireFailed, v.RetireErr = true, pick(j.State == jobs.Cancelled, T(x, "servers.retire.cancelled"), j.Error)
-			v.RetireStep = pick(j.ErrorStep != "", T(x, "job.servers.retire.step."+j.ErrorStep), "")
+			if j.ErrorStep != "" {
+				v.RetireStep = T(x, "job.servers.retire.step."+j.ErrorStep)
+			}
 		}
 	} else if (s.State == "provisioning" || s.State == "failed") && s.ProvisionJobID.Valid && h.Jobs != nil {
 		v.Job, _ = h.jobSide(x, s.ProvisionJobID.Int64)
@@ -604,7 +606,11 @@ func (h *handler) endpointFrag(c ec, s srv, qr bool) error {
 			return fmt.Errorf("unknown endpoint type %q", e.Type)
 		}
 		web.NoStore(c)
-		return web.Render(c, 200, pick(qr, qrDialog(e.DisplayName, t.URI(e)), uriRevealed(e.Key, t.URI(e), serverHref(s.ID)+"/endpoints/"+e.Key+"/qr")))
+		uri := t.URI(e)
+		if qr {
+			return web.Render(c, 200, qrDialog(e.DisplayName, uri))
+		}
+		return web.Render(c, 200, uriRevealed(e.Key, uri, serverHref(s.ID)+"/endpoints/"+e.Key+"/qr"))
 	}
 	return echo.ErrNotFound
 }
@@ -653,7 +659,10 @@ func (h *handler) renderRetire(c ec, st int, s srv, typed, errMsg string, remove
 	return web.Render(c, st, retirePageView(h.sShell(c, T(x, "servers.retire.title", A{"name": s.Name})), cons, typed, errMsg, rm))
 }
 func (h *handler) retirePage(c ec, s srv) error {
-	return pick(s.State == "retired" || s.Retiring(), func() error { return web.Redirect(c, serverHref(s.ID)) }, func() error { return h.renderRetire(c, 200, s, "", "", nil) })()
+	if s.State == "retired" || s.Retiring() {
+		return web.Redirect(c, serverHref(s.ID))
+	}
+	return h.renderRetire(c, 200, s, "", "", nil)
 }
 func (h *handler) retirePost(c ec, s srv) error {
 	x, remove := c.Request().Context(), c.FormValue("remove_stack") == "1"
@@ -993,9 +1002,11 @@ func (h *handler) renderRolloutPlan(c ec, status int, refused deploy.FieldErrors
 	byID, pDefs := h.serverMap(x), map[string]manifest.Parameter{}
 	if len(items) > 0 {
 		v.To = items[0].To
-		if man := h.loadManifest(x, byID[items[0].ServerID].TemplateID, items[0].To); man != nil {
-			for _, p := range man.Parameters {
-				pDefs[p.Key] = p
+		if ver, err := h.Templates.Version(x, byID[items[0].ServerID].TemplateID, items[0].To); err == nil {
+			if man, _ := manifest.Parse(ver.Files[manifest.Name]); man != nil {
+				for _, p := range man.Parameters {
+					pDefs[p.Key] = p
+				}
 			}
 		}
 	}
@@ -1108,6 +1119,7 @@ func (h *handler) stackTab(c ec, s srv) error {
 		for p, b := range contents {
 			v.Secrets[p], paths = string(mask.Apply(b)) != string(b), append(paths, p)
 		}
+		slices.Sort(paths)
 		v.Files, v.Selected = ui.TreeRows(paths), c.QueryParam("file")
 		if _, exists := contents[v.Selected]; !exists {
 			v.Selected = firstFile(v.Files)
@@ -1182,7 +1194,8 @@ func (h *handler) buildHealth(x cx, s srv, rangeParam string) (healthView, strin
 		v.Pending = T(x, "health.pending", A{"state": T(x, "servers.health."+detail.Candidate), "reason": health.RenderReason(loc, detail.Reason), "n": hr.CandidateCount})
 	}
 	h.buildMatrix(x, s, now, &v)
-	return v, h.buildTimeline(x, s, hr, now, rangeParam, &v)
+	rng := h.buildTimeline(x, s, hr, now, rangeParam, &v)
+	return v, rng
 }
 func (h *handler) buildMatrix(x cx, s srv, now time.Time, v *healthView) {
 	type (
@@ -1231,7 +1244,13 @@ func (h *handler) buildMatrix(x cx, s srv, now time.Time, v *healthView) {
 	}
 	for _, r := range selfs {
 		d, cls := unmarshalJSON[selfD](r.Detail), cmp.Or(r.Class, pick(r.OK, "ok", ""))
-		add(mkRow(T(x, "health.m.self_check"), "", r, cfg.SelfEvery, pick(loc.Has("health.self."+cls), T(x, "health.self."+cls), pick(r.OK, T(x, "health.m.ok"), cls)), d.Error, selfHist, "", ""))
+		res := cls
+		if loc.Has("health.self." + cls) {
+			res = T(x, "health.self."+cls)
+		} else if r.OK {
+			res = T(x, "health.m.ok")
+		}
+		add(mkRow(T(x, "health.m.self_check"), "", r, cfg.SelfEvery, res, d.Error, selfHist, "", ""))
 		for _, ch := range d.Checks {
 			k := pick(ch.Pass, "ok", "broken")
 			add(matrixRow{Label: ch.Kind, Kind: k, Result: T(x, "health.m.check_"+k), Detail: ch.Message, Indent: true})
@@ -1399,7 +1418,10 @@ func (h *handler) renderPause(c ec, status int, s srv, errMsg string, dialog boo
 	if d, err := h.Settings.GetDuration(x, conf.SelfcheckEvery); err == nil {
 		every = i18n.From(x).Duration(d)
 	}
-	return web.Render(c, status, pick(dialog, pauseDialog(s, every, errMsg), pausePage(h.sShell(c, T(x, "health.pause.title", A{"name": s.Name})), s, every, errMsg)))
+	if dialog {
+		return web.Render(c, status, pauseDialog(s, every, errMsg))
+	}
+	return web.Render(c, status, pausePage(h.sShell(c, T(x, "health.pause.title", A{"name": s.Name})), s, every, errMsg))
 }
 func (h *handler) pause(c ec, s srv) error {
 	x := c.Request().Context()

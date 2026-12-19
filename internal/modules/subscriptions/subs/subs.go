@@ -202,7 +202,7 @@ func (s *Service) rec(ctx context.Context, tx *sqlx.Tx, ep *error, typ string, i
 func (s *Service) Create(ctx context.Context, owner int64, name, title, description, actor string) (id int64, err error) {
 	fe := db.FieldErrors{}
 	name, title, description = prepNames(fe, name, title, description)
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		err := checkFields(ctx, tx, fe, name, 0)
 		id = grab(&err, func() (int64, error) {
 			return db.Insert(ctx, tx, `INSERT INTO subs_subscriptions (owner_id, name, title, description, created_at) VALUES (?, ?, ?, ?, ?)`, owner, name, title, description, db.At(s.d.Now()))
@@ -210,6 +210,7 @@ func (s *Service) Create(ctx context.Context, owner int64, name, title, descript
 		s.rec(ctx, tx, &err, "subscription.created", id, actor, map[string]any{"name": name})
 		return err
 	})
+	return id, err
 }
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Subscription, error) {
 	r, err := getSub(ctx, s.d.DB.R, id, scope)
@@ -264,7 +265,8 @@ func (s *Service) loadMembers(ctx context.Context, id int64) ([]Member, error) {
 }
 func (s *Service) Members(ctx context.Context, id int64, scope access.Scope) ([]Member, error) {
 	_, err := s.Get(ctx, id, scope)
-	return grab(&err, func() ([]Member, error) { return s.loadMembers(ctx, id) }), err
+	ms := grab(&err, func() ([]Member, error) { return s.loadMembers(ctx, id) })
+	return ms, err
 }
 
 func (s *Service) Update(ctx context.Context, id int64, scope access.Scope, st Settings, actor string) (bool, error) {
@@ -283,7 +285,7 @@ func (s *Service) Update(ctx context.Context, id int64, scope access.Scope, st S
 	bad(st.HideOn && len(states) == 0, "hide_states", "subs.err.hide_states")
 	bad(st.GraceMinutes < 0 || st.GraceMinutes > MaxGraceMin, "grace", "subs.err.grace")
 	ch := false
-	return ch, s.write(ctx, id, scope, func(tx *sqlx.Tx, old subRow) error {
+	err := s.write(ctx, id, scope, func(tx *sqlx.Tx, old subRow) error {
 		if err := checkFields(ctx, tx, fe, st.Name, id); err != nil {
 			return err
 		}
@@ -316,12 +318,14 @@ func (s *Service) Update(ctx context.Context, id int64, scope access.Scope, st S
 		}
 		return err
 	})
+	return ch, err
 }
 func (s *Service) Holders(ctx context.Context, id int64, scope access.Scope) ([]Holder, error) {
 	_, err := s.Get(ctx, id, scope)
-	return grab(&err, func() ([]Holder, error) {
+	hs := grab(&err, func() ([]Holder, error) {
 		return db.Select[Holder](ctx, s.d.DB.R, `SELECT name, state FROM subs_links WHERE subscription_id = ? AND state <> 'deleted' ORDER BY name, id`, id)
-	}), err
+	})
+	return hs, err
 }
 func (s *Service) Delete(ctx context.Context, id int64, scope access.Scope, actor string) error {
 	return s.write(ctx, id, scope, func(tx *sqlx.Tx, sub subRow) (err error) {

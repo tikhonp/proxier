@@ -984,8 +984,11 @@ func (s *Service) Pause(ctx context.Context, ids []int64, d time.Duration, until
 			} else {
 				err = store.SetHealthState(ctx, tx, id, Paused, h.Since, reason.String())
 			}
-			if err != nil || s.recordEvent(ctx, tx, store.ServerSubject(id), "server.checks_paused", actor, ev) != nil {
-				return cmp.Or(err, errors.New("record checks_paused failed"))
+			if err != nil {
+				return err
+			}
+			if err := s.recordEvent(ctx, tx, store.ServerSubject(id), "server.checks_paused", actor, ev); err != nil {
+				return err
 			}
 			if !untilResumed {
 				if _, err := s.enqueue(ctx, tx, JobResume, id, "", "", d, actor, false); err != nil {
@@ -1044,7 +1047,7 @@ func (s *Service) RunNow(ctx context.Context, id int64, actor string) (res RunRe
 	if err != nil {
 		return res, err
 	}
-	return res, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err = provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		h, err := store.GetHealth(ctx, tx, id)
 		if err != nil {
 			return err
@@ -1062,6 +1065,7 @@ func (s *Service) RunNow(ctx context.Context, id int64, actor string) (res RunRe
 		_, err = s.enqueue(ctx, tx, JobExternal, id, "external", ExternalOnDemand, 0, actor, false)
 		return err
 	})
+	return res, err
 }
 
 func (s *Service) probe(ctx context.Context, urls []string) []RefProbe {

@@ -580,7 +580,7 @@ func (s *Service) Queue(ctx context.Context, id int64, actor string) (int64, err
 		return 0, err
 	}
 	var job jobs.Enqueued
-	return job.ID, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
+	err := provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		if _, err := s.activeServer(ctx, tx, id); err != nil {
 			return err
 		}
@@ -588,6 +588,7 @@ func (s *Service) Queue(ctx context.Context, id int64, actor string) (int64, err
 		job, err = s.Jobs.Enqueue(ctx, tx, request(id, actor))
 		return err
 	})
+	return job.ID, err
 }
 
 func (s *Service) JobTypes() []jobs.Type {

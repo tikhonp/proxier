@@ -224,8 +224,10 @@ func (s *Service) SetRule(ctx context.Context, member int64, g access.Grant, eve
 	})
 }
 
-func (s *Service) Get(ctx context.Context, id int64) (n Notification, err error) {
-	return n, s.d.R.GetContext(ctx, &n, `SELECT `+notificationColumns+` FROM notifications WHERE id = ?`, id)
+func (s *Service) Get(ctx context.Context, id int64) (Notification, error) {
+	var n Notification
+	err := s.d.R.GetContext(ctx, &n, `SELECT `+notificationColumns+` FROM notifications WHERE id = ?`, id)
+	return n, err
 }
 func (s *Service) Failed(ctx context.Context, member int64, since time.Time, limit int) ([]Notification, error) {
 	return db.Select[Notification](ctx, s.d.R, `SELECT `+notificationColumns+` FROM notifications WHERE member_id = ? AND state = 'failed' AND created_at >= ? ORDER BY id DESC LIMIT ?`, member, db.At(since), limit)

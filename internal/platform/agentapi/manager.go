@@ -290,16 +290,23 @@ func (m *Manager) Expire(ctx context.Context, actor string) (int, error) {
 	}
 	n := 0
 	for _, sess := range list {
+		var closed bool
 		err := m.DB.Write(ctx, func(tx *sqlx.Tx) error {
 			cur, err := m.ByID(ctx, tx, sess.ID)
 			if err != nil || !cur.Open() {
 				return err
 			}
-			n++
-			return m.Close(ctx, tx, cur, "expired", actor)
+			if err := m.Close(ctx, tx, cur, "expired", actor); err != nil {
+				return err
+			}
+			closed = true
+			return nil
 		})
 		if err != nil {
 			return n, err
+		}
+		if closed {
+			n++
 		}
 	}
 	return n, nil
@@ -400,16 +407,17 @@ func (m *Manager) StillOpen(ctx context.Context, tx *sqlx.Tx, sess Session) erro
 func ETag(v int) string { return `"` + strconv.Itoa(v) + `"` }
 
 // ReadBody reads the request body, reporting tooBig when MaxBytesReader trips.
-func ReadBody(c *echo.Context, tooBigMsg string) ([]byte, error) {
+// Returns (body, true, nil) on success, or (nil, false, responseErr) after writing the error.
+func ReadBody(c *echo.Context, tooBigMsg string) ([]byte, bool, error) {
 	body, err := io.ReadAll(c.Request().Body)
 	if err != nil {
 		var big *http.MaxBytesError
 		if errors.As(err, &big) {
-			return nil, Fail(c, http.StatusRequestEntityTooLarge, tooBigMsg)
+			return nil, false, Fail(c, http.StatusRequestEntityTooLarge, tooBigMsg)
 		}
-		return nil, Fail(c, http.StatusBadRequest, "could not read the request body")
+		return nil, false, Fail(c, http.StatusBadRequest, "could not read the request body")
 	}
-	return body, nil
+	return body, true, nil
 }
 
 // RequireIfMatch checks If-Match against wantETag, answering 428/412 on mismatch.

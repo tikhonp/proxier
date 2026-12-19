@@ -49,7 +49,7 @@ func QueryInt(c *echo.Context, name string) int {
 
 // FormID parses an optional int64 form value (0 when missing or invalid).
 func FormID(c *echo.Context, name string) int64 {
-	n, _ := strconv.ParseInt(c.FormValue(name), 10, 64)
+	n, _ := strconv.ParseInt(strings.TrimSpace(c.FormValue(name)), 10, 64)
 	return n
 }
 

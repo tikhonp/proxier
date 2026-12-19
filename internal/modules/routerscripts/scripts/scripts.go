@@ -436,7 +436,8 @@ func (s *Service) Versions(ctx context.Context, id int64) ([]Version, error) {
 }
 func (s *Service) Version(ctx context.Context, id int64, n int) (Version, error) {
 	sc, err := s.Get(ctx, id)
-	return grab(&err, func() (Version, error) { return versionRow(ctx, s.d.DB.R, id, pick(n == 0, sc.Current, n)) }), err
+	v := grab(&err, func() (Version, error) { return versionRow(ctx, s.d.DB.R, id, pick(n == 0, sc.Current, n)) })
+	return v, err
 }
 func (s *Service) MakeCurrent(ctx context.Context, id int64, n int, actor string) error {
 	return s.writeScript(ctx, id, func(tx *sqlx.Tx, sc Script) error {
@@ -462,5 +463,8 @@ func (s *Service) Diff(ctx context.Context, id int64, from, to string) (string, 
 	sc := grab(&err, func() (Script, error) { return s.Get(ctx, id) })
 	a := grab(&err, func() (string, error) { return s.Body(ctx, id, from) })
 	b := grab(&err, func() (string, error) { return s.Body(ctx, id, to) })
-	return pick(err != nil || a == b, "", Unified(sc.Slug, from, to, a, b)), err
+	if err != nil || a == b {
+		return "", err
+	}
+	return Unified(sc.Slug, from, to, a, b), nil
 }

@@ -71,8 +71,8 @@ func setupManager(t *testing.T) (*agentapi.Manager, *dbtest.Clock, *echo.Echo, *
 		if ok, err := agentapi.RequireIfMatch(c, agentapi.ETag(2), "need if-match", "stale"); !ok {
 			return err
 		}
-		b, err := agentapi.ReadBody(c, "too big")
-		if err != nil {
+		b, ok, err := agentapi.ReadBody(c, "too big")
+		if !ok {
 			return err
 		}
 		sess := agentapi.SessionFrom(c)
@@ -202,5 +202,190 @@ func TestManagerLifecycleAndAuth(t *testing.T) {
 	}
 	if dbtest.Count(t, d, `SELECT count(*) FROM events`) < 6 {
 		t.Fatalf("expected opened+closed events")
+	}
+}
+
+func TestValidateOpenProblemLength(t *testing.T) {
+	exact := strings.Repeat("a", agentapi.MaxProblemRunes)
+	if p, _, err := agentapi.ValidateOpen(exact, "claude-code", 0); err != nil || p != exact {
+		t.Fatalf("4000 ASCII runes: p len=%d err=%v", len(p), err)
+	}
+	if _, _, err := agentapi.ValidateOpen(strings.Repeat("a", agentapi.MaxProblemRunes+1), "claude-code", 0); !errors.Is(err, agentapi.ErrNoProblem) {
+		t.Fatalf("4001 ASCII runes = %v, want ErrNoProblem", err)
+	}
+	exactMulti := strings.Repeat("ж", agentapi.MaxProblemRunes)
+	if p, _, err := agentapi.ValidateOpen(exactMulti, "codex", 0); err != nil || p != exactMulti {
+		t.Fatalf("4000 multibyte runes: err=%v", err)
+	}
+	if _, _, err := agentapi.ValidateOpen(strings.Repeat("ж", agentapi.MaxProblemRunes+1), "codex", 0); !errors.Is(err, agentapi.ErrNoProblem) {
+		t.Fatalf("4001 multibyte runes = %v, want ErrNoProblem", err)
+	}
+}
+
+func TestReadBodyStreamingMaxBytes(t *testing.T) {
+	ctx := context.Background()
+	m, _, e, d := setupManager(t)
+
+	var readOK bool
+	var readCalled bool
+	e.Group("/stream", m.Auth).PUT("/upload", func(c *echo.Context) error {
+		readCalled = true
+		_, ok, err := agentapi.ReadBody(c, "too big")
+		readOK = ok
+		if !ok {
+			return err
+		}
+		return c.String(http.StatusOK, "should not happen")
+	})
+
+	id, tok, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 10, Problem: "stream", Agent: "claude-code", For: time.Hour}, "member:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Streaming/chunked body without Content-Length (io.Reader wrapper keeps ContentLength == -1).
+	streamBody := func(s string) io.Reader { return struct{ io.Reader }{strings.NewReader(s)} }
+
+	req := httptest.NewRequest(http.MethodPut, "/stream/upload", streamBody(strings.Repeat("x", 2048)))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if req.ContentLength != -1 {
+		t.Fatalf("expected unknown ContentLength (-1), got %d", req.ContentLength)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if !readCalled || readOK {
+		t.Fatalf("readCalled=%v readOK=%v, want true/false", readCalled, readOK)
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	// Verify 413 JSON response was written exactly once (single JSON object, no trailing writes).
+	dec := json.NewDecoder(bytes.NewReader(rec.Body.Bytes()))
+	var got map[string]string
+	if err := dec.Decode(&got); err != nil || got["error"] != "too big" {
+		t.Fatalf("body = %q, got = %v, err = %v", rec.Body.String(), got, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected single JSON response, got trailing data: %q (err=%v)", rec.Body.String(), err)
+	}
+
+	// Same streaming oversize through /agent/put must not increment saves or write a second status/body.
+	req2 := httptest.NewRequest(http.MethodPut, "/agent/put", streamBody(strings.Repeat("y", 2048)))
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	req2.Header.Set("If-Match", `"2"`)
+	rec2 := httptest.NewRecorder()
+	e.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("/agent/put streaming status = %d, want 413", rec2.Code)
+	}
+	sess, err := m.ByID(ctx, d.R, id)
+	if err != nil || sess.Saves != 0 {
+		t.Fatalf("saves = %d (err=%v), want 0", sess.Saves, err)
+	}
+}
+
+func TestMaxRequestsCap(t *testing.T) {
+	ctx := context.Background()
+	m, clk, e, _ := setupManager(t)
+
+	_, tok, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 11, Problem: "cap", Agent: "codex", For: 2 * time.Hour}, "member:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range agentapi.MaxRequests {
+		if i > 0 && i%agentapi.MaxPerMinute == 0 {
+			clk.Advance(time.Minute)
+		}
+		if rec := doReq(e, http.MethodGet, "/agent/ping", tok, "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("req %d = %d: %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	// Advance past the current minute window so per-minute limit cannot trip.
+	clk.Advance(time.Minute)
+	rec := doReq(e, http.MethodGet, "/agent/ping", tok, "", "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("req %d = %d, want 429: %s", agentapi.MaxRequests+1, rec.Code, rec.Body.String())
+	}
+	if ra := rec.Header().Get("Retry-After"); ra == "" {
+		t.Fatalf("missing Retry-After on 429")
+	}
+}
+
+func TestOpenClosesExpiredSessionAsExpired(t *testing.T) {
+	ctx := context.Background()
+	m, clk, _, d := setupManager(t)
+
+	id1, _, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 12, Problem: "old", Agent: "claude-code", For: time.Hour}, "member:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance past expiry without calling Expire(), leaving session 1 open in DB.
+	clk.Advance(2 * time.Hour)
+
+	id2, _, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 12, Problem: "new", Agent: "codex", For: time.Hour}, "member:1")
+	if err != nil || id2 == id1 {
+		t.Fatalf("Open 2: id=%d err=%v", id2, err)
+	}
+	s1, err := m.ByID(ctx, d.R, id1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Open() || s1.CloseReason != "expired" {
+		t.Fatalf("expired prior session = open:%v close_reason:%q, want closed with close_reason=\"expired\"", s1.Open(), s1.CloseReason)
+	}
+}
+
+func TestMalformedAuthorizationHeaders(t *testing.T) {
+	ctx := context.Background()
+	m, _, e, _ := setupManager(t)
+
+	var tok string
+	for range 10 {
+		var err error
+		_, tok, _, err = m.Open(ctx, agentapi.OpenInput{TargetID: 13, Problem: "auth", Agent: "other", For: time.Hour}, "member:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.ToLower(tok) != tok {
+			break
+		}
+	}
+	if strings.ToLower(tok) == tok {
+		t.Fatal("generated token had no uppercase characters")
+	}
+
+	unknown := doReq(e, http.MethodGet, "/agent/ping", agentapi.NewToken(), "", "")
+	if unknown.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown token = %d", unknown.Code)
+	}
+
+	headers := []struct {
+		name string
+		val  string
+	}{
+		{"empty", ""},
+		{"bearer_only", "Bearer"},
+		{"bearer_nope", "Bearer nope"},
+		{"basic_scheme", "Basic " + tok},
+		{"raw_tok_suffix", tok + "x"},
+		{"bearer_tok_suffix", "Bearer " + tok + "x"},
+		{"raw_lower_tok", strings.ToLower(tok)},
+		{"bearer_lower_tok", "Bearer " + strings.ToLower(tok)},
+	}
+	for _, tc := range headers {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/agent/ping", nil)
+			if tc.val != "" {
+				req.Header.Set("Authorization", tc.val)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("Authorization=%q: status %d, want 401", tc.val, rec.Code)
+			}
+			if rec.Body.String() != unknown.Body.String() || rec.Header().Get("WWW-Authenticate") != unknown.Header().Get("WWW-Authenticate") {
+				t.Fatalf("Authorization=%q: response differs from unknown token: body=%q hdr=%q", tc.val, rec.Body.String(), rec.Header().Get("WWW-Authenticate"))
+			}
+		})
 	}
 }

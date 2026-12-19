@@ -176,7 +176,12 @@ func checkNote(note string, fe store.FieldErrors) string {
 
 func (s *Service) Create(ctx context.Context, w access.Who, n New, actor string) (id int64, err error) {
 	n.Owner = w.Member
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, err = s.CreateTx(ctx, tx, w.Scope(access.Routing), n, actor); return err })
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		id, err = s.CreateTx(ctx, tx, w.Scope(access.Routing), n, actor)
+		return err
+	})
+	return id, err
 }
 
 func (s *Service) CreateTx(ctx context.Context, tx *sqlx.Tx, scope access.Scope, n New, actor string) (int64, error) {
@@ -263,7 +268,7 @@ func (s *Service) change(ctx context.Context, id int64, scope access.Scope, fn f
 }
 
 func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, listID int64, policy, actor string) (changed bool, err error) {
-	return changed, s.change(ctx, id, scope, func(w *store.Tx, c configRow) {
+	err = s.change(ctx, id, scope, func(w *store.Tx, c configRow) {
 		fe := store.FieldErrors{}
 		policy = checkPolicy(policy, fe)
 		l, err := store.CheckList(ctx, w.Tx, listID, scope, fe, "list", "shadowrocket.err.list")
@@ -285,6 +290,7 @@ func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, listID
 		payload["changes"] = strings.Join(changes, ", ")
 		s.rec(w, "routing.shadowrocket_updated", id, actor, payload)
 	})
+	return changed, err
 }
 
 func (s *Service) RegenerateToken(ctx context.Context, id int64, scope access.Scope, actor string) error {

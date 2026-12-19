@@ -391,11 +391,12 @@ func (s *Service) Applied(ctx context.Context, id int64) (map[string]Applied, er
 
 func (s *Service) Prune(ctx context.Context) (syncs, tests int64, err error) {
 	now := s.d.Now()
-	return syncs, tests, store.Write(ctx, s.d.DB, func(w *store.Tx) {
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		syncs, w.Err = db.ExecAffected(ctx, w.Tx, `DELETE FROM routing_syncs WHERE state <> 'running' AND started_at < ? AND id NOT IN (
 			SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY router_id ORDER BY id DESC) AS n FROM routing_syncs) WHERE n <= ?)`, db.At(now.Add(-syncRetention)), syncKeep)
 		tests = store.Load(&w.Err, func() (int64, error) {
 			return db.ExecAffected(ctx, w.Tx, `DELETE FROM routing_tests WHERE state <> 'running' AND created_at < ?`, db.At(now.Add(-testRetention)))
 		})
 	})
+	return syncs, tests, err
 }

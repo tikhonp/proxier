@@ -1066,12 +1066,13 @@ func treeFiles(c *object.Commit, dir string) (map[string][]byte, error) {
 		}
 	}
 	bag := &fileBag{files: map[string][]byte{}, left: MaxDraftBytes}
-	return bag.files, tree.Files().ForEach(func(f *object.File) error {
+	err = tree.Files().ForEach(func(f *object.File) error {
 		return bag.add(f.Name, f.Mode == filemode.Symlink, false, f.Size, func(int64) ([]byte, error) {
 			s, err := f.Contents()
 			return []byte(s), err
 		})
 	})
+	return bag.files, err
 }
 
 func installGitTransport() {

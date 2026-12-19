@@ -374,9 +374,10 @@ func (s *SSH) touch(ctx context.Context, address string) {
 		s.log.Warn("sshx: known host last use", "address", address, "error", err)
 	}
 }
-func (s *SSH) recordChange(ctx context.Context, address string, key ssh.PublicKey) (old string, err error) {
+func (s *SSH) recordChange(ctx context.Context, address string, key ssh.PublicKey) (string, error) {
 	fp := ssh.FingerprintSHA256(key)
-	return old, s.write(ctx, func(x *txRun) {
+	var old string
+	err := s.write(ctx, func(x *txRun) {
 		r := txGet[hostRow](x, nil, selHost+`WHERE address = ?`, address)
 		if x.err != nil {
 			return
@@ -387,6 +388,7 @@ func (s *SSH) recordChange(ctx context.Context, address string, key ssh.PublicKe
 		x.exec(`UPDATE known_hosts SET pending_key_type = ?, pending_public_key = ?, pending_fingerprint = ?, pending_seen_at = ? WHERE id = ?`, key.Type(), key.Marshal(), fp, s.now(), r.ID)
 		x.hostEvent("ssh.host_key_changed", address, events.ActorSystem, map[string]any{"address": address, "old": r.Fingerprint, "new": fp})
 	})
+	return old, err
 }
 
 func hostKeyAlgorithms(keyType string) []string {

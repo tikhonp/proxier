@@ -235,8 +235,8 @@ func (s *Service) getContext(c *echo.Context, sess Session, d scripts.Draft) err
 	})
 }
 func readBody(c *echo.Context, stored string) (string, bool, error) {
-	raw, err := agentapi.ReadBody(c, "the request body is too large")
-	if err != nil || raw == nil {
+	raw, ok, err := agentapi.ReadBody(c, "the request body is too large")
+	if !ok {
 		return "", false, err
 	}
 	body, err := unmask(scripts.Normalize(string(raw), stored), stored)
