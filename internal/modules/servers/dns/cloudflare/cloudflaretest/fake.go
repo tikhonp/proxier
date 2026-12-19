@@ -1,9 +1,9 @@
-// Package cloudflaretest is an in-memory Cloudflare API on an httptest
-// server: zones, A records, a token, and scripted failures. Tests point a
-// cloudflare.Client's BaseURL at it.
+// Package cloudflaretest is an in-memory Cloudflare API on an httptest server.
 package cloudflaretest
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,13 +13,29 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tikhonp/proxier/internal/modules/servers/dns"
+	"github.com/tikhonp/proxier/internal/modules/servers/dns/cloudflare"
+	"github.com/tikhonp/proxier/internal/platform/db/dbtest"
+	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/settings"
+	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
 // Record is a stored A record.
 type Record struct {
-	ID, Zone, Name, Content, Comment string
-	TTL                              int
-	Proxied                          bool
+	ID      string `json:"id"`
+	Zone    string `json:"-"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Comment string `json:"comment"`
+	TTL     int    `json:"ttl"`
+	Proxied bool   `json:"proxied"`
+}
+
+type wireRecord struct {
+	Type string `json:"type"`
+	Record
 }
 
 type step struct {
@@ -29,31 +45,29 @@ type step struct {
 
 // Fake is the API.
 type Fake struct {
-	t     *testing.T
-	srv   *httptest.Server
-	token string
-
+	t        *testing.T
+	srv      *httptest.Server
+	token    string
 	mu       sync.Mutex
-	zones    []string // zone names; the id is "zone-<n>" (1-based)
+	zones    []string
 	records  []Record
 	next     int
 	calls    []string
 	script   map[string][]step
 	slept    []time.Duration
 	rejected bool
-	// EchoAuth makes error answers repeat the Authorization header, to prove
-	// the client never lets the token out.
 	EchoAuth bool
-	// PerPage is the page size of the zone list (default 50).
-	PerPage int
+	PerPage  int
 }
 
-// New starts the fake for token with the named zones ("zone-1", "zone-2", …).
+// New starts the fake for token with the named zones ("zone-1", "zone-2", ...).
 func New(t *testing.T, token string, zones ...string) *Fake {
 	t.Helper()
 	f := &Fake{t: t, token: token, zones: zones, script: map[string][]step{}, PerPage: 50}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /user/tokens/verify", f.handle(f.verify))
+	mux.HandleFunc("GET /user/tokens/verify", f.handle(func(w http.ResponseWriter, _ *http.Request) {
+		ok(w, map[string]any{"id": "tok", "status": "active"}, nil)
+	}))
 	mux.HandleFunc("GET /zones", f.handle(f.listZones))
 	mux.HandleFunc("GET /zones/{zone}/dns_records", f.handle(f.findRecords))
 	mux.HandleFunc("POST /zones/{zone}/dns_records", f.handle(f.create))
@@ -65,10 +79,8 @@ func New(t *testing.T, token string, zones ...string) *Fake {
 	return f
 }
 
-// URL is the base URL for cloudflare.Client.BaseURL.
 func (f *Fake) URL() string { return f.srv.URL }
 
-// ZoneID is the id of the named zone.
 func (f *Fake) ZoneID(name string) string {
 	i := slices.Index(f.zones, name)
 	if i < 0 {
@@ -77,7 +89,6 @@ func (f *Fake) ZoneID(name string) string {
 	return "zone-" + strconv.Itoa(i+1)
 }
 
-// AddRecord stores a record as if someone else made it; it returns the id.
 func (f *Fake) AddRecord(zone, name, content, comment string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -87,7 +98,6 @@ func (f *Fake) AddRecord(zone, name, content, comment string) string {
 	return r.ID
 }
 
-// Records are the stored records of a zone (all zones for "").
 func (f *Fake) Records(zone string) []Record {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -100,7 +110,6 @@ func (f *Fake) Records(zone string) []Record {
 	return out
 }
 
-// Change edits a stored record, as the admin would in Cloudflare's dashboard.
 func (f *Fake) Change(id string, fn func(*Record)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -113,21 +122,18 @@ func (f *Fake) Change(id string, fn func(*Record)) {
 	f.t.Fatalf("cloudflaretest: no record %s", id)
 }
 
-// Drop deletes a record behind the client's back.
 func (f *Fake) Drop(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.records = slices.DeleteFunc(f.records, func(r Record) bool { return r.ID == id })
 }
 
-// Calls are the requests so far, as "METHOD /route/{pattern}".
 func (f *Fake) Calls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.calls)
 }
 
-// Count is how many requests matched the route pattern.
 func (f *Fake) Count(route string) int {
 	n := 0
 	for _, c := range f.Calls() {
@@ -138,9 +144,6 @@ func (f *Fake) Count(route string) int {
 	return n
 }
 
-// Fail makes the next calls to route (a mux pattern such as
-// "POST /zones/{zone}/dns_records") answer with the given statuses, in order,
-// before behaving normally again.
 func (f *Fake) Fail(route string, statuses ...int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -149,7 +152,6 @@ func (f *Fake) Fail(route string, statuses ...int) {
 	}
 }
 
-// RateLimit makes the next n calls to route answer 429 with Retry-After.
 func (f *Fake) RateLimit(route, retryAfter string, n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -158,14 +160,52 @@ func (f *Fake) RateLimit(route, retryAfter string, n int) {
 	}
 }
 
-// RejectToken makes every call answer 403.
-func (f *Fake) RejectToken() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.rejected = true
+func (f *Fake) RejectToken() { f.mu.Lock(); f.rejected = true; f.mu.Unlock() }
+
+func (f *Fake) Client() *cloudflare.Client { return f.ClientFor(f.token) }
+
+func (f *Fake) ClientFor(token string) *cloudflare.Client {
+	c := cloudflare.New(token)
+	c.BaseURL = f.srv.URL
+	c.Sleep = func(ctx context.Context, d time.Duration) error {
+		f.mu.Lock()
+		f.slept = append(f.slept, d)
+		f.mu.Unlock()
+		return ctx.Err()
+	}
+	return c
 }
 
-func (f *Fake) handle(fn func(w http.ResponseWriter, r *http.Request)) http.HandlerFunc {
+func (f *Fake) Slept() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.slept)
+}
+
+func (f *Fake) Driver(t *testing.T, allowed ...string) (dns.Driver, *settings.Store) {
+	t.Helper()
+	d := dbtest.Open(t)
+	v, err := vault.New(bytes.Repeat([]byte{3}, vault.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := events.NewCatalog()
+	if err := cat.Declare(settings.ChangedEvent); err != nil {
+		t.Fatal(err)
+	}
+	st := settings.New(d, v, cat)
+	if err := st.Register(cloudflare.Section); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(context.Background(), "admin", "cloudflare", map[string]string{
+		cloudflare.TokenKey: f.token, cloudflare.ZonesKey: strings.Join(allowed, ","),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return cloudflare.NewDriver(st, func(string) *cloudflare.Client { return f.Client() }), st
+}
+
+func (f *Fake) handle(fn func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.calls = append(f.calls, r.Pattern)
@@ -213,27 +253,21 @@ func ok(w http.ResponseWriter, result any, info map[string]any) {
 	write(w, 200, body)
 }
 
-func (f *Fake) verify(w http.ResponseWriter, _ *http.Request) {
-	ok(w, map[string]any{"id": "tok", "status": "active"}, nil)
-}
-
 func (f *Fake) listZones(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	if page < 1 {
-		page = 1
-	}
+	page = max(page, 1)
 	per := f.PerPage
 	if n, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && n > 0 && n < per {
 		per = n
 	}
-	var all []map[string]any
+	all := make([]map[string]any, len(f.zones))
 	for i, name := range f.zones {
-		all = append(all, map[string]any{"id": "zone-" + strconv.Itoa(i+1), "name": name, "status": "active"})
+		all[i] = map[string]any{"id": "zone-" + strconv.Itoa(i+1), "name": name, "status": "active"}
 	}
-	pages := (len(all) + per - 1) / per
+	pages := max((len(all)+per-1)/per, 1)
 	lo := min((page-1)*per, len(all))
 	hi := min(lo+per, len(all))
-	ok(w, all[lo:hi], map[string]any{"page": page, "per_page": per, "total_pages": max(pages, 1), "count": hi - lo, "total_count": len(all)})
+	ok(w, all[lo:hi], map[string]any{"page": page, "per_page": per, "total_pages": pages, "count": hi - lo, "total_count": len(all)})
 }
 
 func (f *Fake) zoneName(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -246,8 +280,20 @@ func (f *Fake) zoneName(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return f.zones[n-1], true
 }
 
-func wireOf(r Record) map[string]any {
-	return map[string]any{"id": r.ID, "type": "A", "name": r.Name, "content": r.Content, "ttl": r.TTL, "proxied": r.Proxied, "comment": r.Comment}
+func (f *Fake) withRecord(w http.ResponseWriter, r *http.Request, fn func(idx int)) {
+	zone, good := f.zoneName(w, r)
+	if !good {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := r.PathValue("id")
+	i := slices.IndexFunc(f.records, func(rec Record) bool { return rec.Zone == zone && rec.ID == id })
+	if i < 0 {
+		f.fail(w, r, 404, 81044, "Record does not exist.")
+		return
+	}
+	fn(i)
 }
 
 func (f *Fake) findRecords(w http.ResponseWriter, r *http.Request) {
@@ -258,22 +304,13 @@ func (f *Fake) findRecords(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := []map[string]any{}
+	out := []wireRecord{}
 	for _, rec := range f.records {
 		if rec.Zone == zone && (name == "" || strings.EqualFold(rec.Name, name)) {
-			out = append(out, wireOf(rec))
+			out = append(out, wireRecord{Type: "A", Record: rec})
 		}
 	}
 	ok(w, out, map[string]any{"page": 1, "total_pages": 1})
-}
-
-type input struct {
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	TTL     int    `json:"ttl"`
-	Proxied bool   `json:"proxied"`
-	Comment string `json:"comment"`
 }
 
 func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +318,7 @@ func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 	if !good {
 		return
 	}
-	var in input
+	var in wireRecord
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Type != "A" || in.Name == "" || in.Content == "" {
 		f.fail(w, r, 400, 9005, "Content for A record is invalid.")
 		return
@@ -289,65 +326,32 @@ func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.next++
-	rec := Record{ID: "rec-" + strconv.Itoa(f.next), Zone: zone, Name: in.Name, Content: in.Content, Comment: in.Comment, TTL: in.TTL, Proxied: in.Proxied}
-	f.records = append(f.records, rec)
-	ok(w, wireOf(rec), nil)
-}
-
-func (f *Fake) index(zone, id string) int {
-	return slices.IndexFunc(f.records, func(r Record) bool { return r.Zone == zone && r.ID == id })
+	in.ID, in.Zone = "rec-"+strconv.Itoa(f.next), zone
+	f.records = append(f.records, in.Record)
+	ok(w, wireRecord{Type: "A", Record: in.Record}, nil)
 }
 
 func (f *Fake) get(w http.ResponseWriter, r *http.Request) {
-	zone, good := f.zoneName(w, r)
-	if !good {
-		return
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	i := f.index(zone, r.PathValue("id"))
-	if i < 0 {
-		f.fail(w, r, 404, 81044, "Record does not exist.")
-		return
-	}
-	ok(w, wireOf(f.records[i]), nil)
+	f.withRecord(w, r, func(i int) { ok(w, wireRecord{Type: "A", Record: f.records[i]}, nil) })
 }
 
 func (f *Fake) update(w http.ResponseWriter, r *http.Request) {
-	zone, good := f.zoneName(w, r)
-	if !good {
-		return
-	}
-	var in input
+	var in wireRecord
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		f.fail(w, r, 400, 9005, "bad body")
 		return
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	i := f.index(zone, r.PathValue("id"))
-	if i < 0 {
-		f.fail(w, r, 404, 81044, "Record does not exist.")
-		return
-	}
-	rec := &f.records[i]
-	rec.Name, rec.Content, rec.TTL, rec.Proxied, rec.Comment = in.Name, in.Content, in.TTL, in.Proxied, in.Comment
-	ok(w, wireOf(*rec), nil)
+	f.withRecord(w, r, func(i int) {
+		in.ID, in.Zone = f.records[i].ID, f.records[i].Zone
+		f.records[i] = in.Record
+		ok(w, wireRecord{Type: "A", Record: f.records[i]}, nil)
+	})
 }
 
 func (f *Fake) remove(w http.ResponseWriter, r *http.Request) {
-	zone, good := f.zoneName(w, r)
-	if !good {
-		return
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	i := f.index(zone, r.PathValue("id"))
-	if i < 0 {
-		f.fail(w, r, 404, 81044, "Record does not exist.")
-		return
-	}
-	id := f.records[i].ID
-	f.records = slices.Delete(f.records, i, i+1)
-	ok(w, map[string]any{"id": id}, nil)
+	f.withRecord(w, r, func(i int) {
+		id := f.records[i].ID
+		f.records = slices.Delete(f.records, i, i+1)
+		ok(w, map[string]any{"id": id}, nil)
+	})
 }

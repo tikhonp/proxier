@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/labstack/echo/v5"
@@ -17,7 +16,7 @@ import (
 type sshView struct {
 	Line, Fingerprint string
 	Hosts             []sshx.KnownHost
-	Keys              string // personal keys, as typed or saved
+	Keys              string
 	KeysChanged       bool
 	KeysErr           string // translated
 	Saved             string // regenerated | keys | accepted | forgotten
@@ -43,12 +42,11 @@ func (h *handler) renderSSH(c *echo.Context, status int, v sshView) error {
 		}
 		v.Keys, v.KeysChanged = val.Value, !val.IsDefault
 	}
-	s := h.shell(c, i18n.T(ctx, "settings.ssh"), "/settings")
-	return web.Render(c, status, sshPage(s, h.sortedPages(), v))
+	return web.Render(c, status, sshPage(h.shell(c, i18n.T(ctx, "settings.ssh"), "/settings"), h.SettingsPages, v))
 }
 
 func (h *handler) sshRegenerate(c *echo.Context) error {
-	if err := h.SSH.Regenerate(c.Request().Context(), web.Actor(c.Request().Context())); err != nil {
+	if err := h.SSH.Regenerate(c.Request().Context(), web.ActorOf(c)); err != nil {
 		return err
 	}
 	return web.Redirect(c, "/settings/ssh?saved=regenerated")
@@ -57,54 +55,38 @@ func (h *handler) sshRegenerate(c *echo.Context) error {
 func (h *handler) sshPersonalKeys(c *echo.Context) error {
 	ctx := c.Request().Context()
 	text := strings.ReplaceAll(c.FormValue("keys"), "\r\n", "\n")
-	err := h.Settings.Set(ctx, web.Actor(ctx), "ssh", map[string]string{sshx.PersonalKeysField: text})
-	var fe settings.FieldErrors
-	if errors.As(err, &fe) {
-		return h.renderSSH(c, http.StatusUnprocessableEntity, sshView{Keys: text, KeysErr: fe[sshx.PersonalKeysField]})
-	}
-	if err != nil {
+	if err := h.Settings.Set(ctx, web.ActorOf(c), "ssh", map[string]string{sshx.PersonalKeysField: text}); err != nil {
+		var fe settings.FieldErrors
+		if errors.As(err, &fe) {
+			return h.renderSSH(c, http.StatusUnprocessableEntity, sshView{Keys: text, KeysErr: fe[sshx.PersonalKeysField]})
+		}
 		return err
 	}
 	return web.Redirect(c, "/settings/ssh?saved=keys")
 }
 
-func (h *handler) hostID(c *echo.Context) (int64, error) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil {
-		return 0, echo.ErrNotFound
-	}
-	return id, nil
-}
-
 func (h *handler) sshAccept(c *echo.Context) error {
-	id, err := h.hostID(c)
+	id, err := web.ParamID(c, "id")
 	if err != nil {
 		return err
 	}
-	// Nothing waiting (someone else got there first) is as good as accepted.
-	switch err := h.SSH.Accept(c.Request().Context(), id, web.Actor(c.Request().Context())); {
-	case errors.Is(err, sshx.ErrNotFound):
-		return echo.ErrNotFound
-	case err != nil && !errors.Is(err, sshx.ErrNoPending):
-		return err
+	if err := h.SSH.Accept(c.Request().Context(), id, web.ActorOf(c)); err != nil && !errors.Is(err, sshx.ErrNoPending) {
+		return web.NotFound(err, sshx.ErrNotFound)
 	}
 	return web.Redirect(c, "/settings/ssh?saved=accepted")
 }
 
 func (h *handler) sshForget(c *echo.Context) error {
-	id, err := h.hostID(c)
+	id, err := web.ParamID(c, "id")
 	if err != nil {
 		return err
 	}
-	if err := h.SSH.Forget(c.Request().Context(), id, web.Actor(c.Request().Context())); errors.Is(err, sshx.ErrNotFound) {
-		return echo.ErrNotFound
-	} else if err != nil {
-		return err
+	if err := h.SSH.Forget(c.Request().Context(), id, web.ActorOf(c)); err != nil {
+		return web.NotFound(err, sshx.ErrNotFound)
 	}
 	return web.Redirect(c, "/settings/ssh?saved=forgotten")
 }
 
-// hostCount is "N known hosts", as the regenerate dialog and the list title say it.
 func hostCount(ctx context.Context, n int) string {
 	return i18n.N(ctx, "ssh.hosts_count", int64(n))
 }

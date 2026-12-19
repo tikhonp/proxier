@@ -1,9 +1,7 @@
 package pages_test
 
 import (
-	"context"
 	"html"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,247 +17,23 @@ import (
 )
 
 func connForm(c routers.Connection, name string, list int64) url.Values {
-	f := url.Values{
-		"name": {name}, "list": {strconv.FormatInt(list, 10)}, "host": {c.Host}, "port": {strconv.Itoa(c.Port)}, "user": {c.User},
+	return url.Values{
+		"name": {name}, "list": {i64s(list)}, "host": {c.Host}, "port": {strconv.Itoa(c.Port)}, "user": {c.User},
 		"jump_host": {c.JumpHost}, "jump_port": {strconv.Itoa(c.JumpPort)}, "jump_user": {c.JumpUser}, "first_hop": {"direct"},
 		"list_name": {c.Names.List}, "forwarder": {c.Names.Forwarder},
 	}
-	return f
-}
-
-// location is a redirect's target.
-func location(t *testing.T, rec interface {
-	Result() *http.Response
-}) string {
-	t.Helper()
-	res := rec.Result()
-	if res.StatusCode != http.StatusSeeOther && res.StatusCode != http.StatusFound {
-		t.Fatalf("not a redirect: %d", res.StatusCode)
-	}
-	return res.Header.Get("Location")
 }
 
 func testIDOf(t *testing.T, loc string) int64 {
 	t.Helper()
 	u, _ := url.Parse(loc)
-	n, err := strconv.ParseInt(u.Query().Get("test"), 10, 64)
-	if err != nil {
-		t.Fatalf("no test in %s", loc)
-	}
-	return n
-}
-
-func TestAddRouterPage(t *testing.T) {
-	h := routingtest.New(t)
-	h.Up.V2fly("openai", "openai.com\n")
-	h.List("Main", h.Upstream("v2fly:openai"))
-	key, _, _ := h.App.SSH.PublicKey(bg())
-	key = strings.TrimSpace(key)
-
-	page := h.Login.Get("/routing/routers/new").Body.String()
-	has(t, "add page", page, "<h1>Add router</h1>", html.EscapeString(key),
-		html.EscapeString("echo '"+key+"' >> ~/.ssh/authorized_keys"), html.EscapeString(routers.JumpUserCommands("proxier", key)), `data-copy-from="#key-jump-user"`,
-		"/user group add name=proxier policy=read,write,ftp,ssh", html.EscapeString("/user add name=proxier group=proxier password="+routeros.RandomPassword),
-		html.EscapeString(`/user ssh-keys add user=proxier key="`+key+`"`), `data-copy-from="#key-router"`,
-		`formaction="/routing/routers/test"`, "Test connection", "Save and sync", `value="to_vpn_list"`, `value="vpn-doh"`, `value="proxier"`,
-		"to verify on the first real router")
-	checkNoInline(t, "add page", page)
-
-	// Test connection of a router behind a jump host: the test area polls while it runs
-	k, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(key))
-	r := routerostest.New(t, k)
-	jump := routerostest.Jump(t, k)
-	c := routingtest.Conn(r, jump)
-	loc := location(t, h.Login.Post("/routing/routers/test", connForm(c, "Parents", 1)))
-	if !strings.HasPrefix(loc, "/routing/routers/new?test=") || !strings.Contains(loc, "name=Parents") {
-		t.Fatalf("back to the form: %s", loc)
-	}
-	id := testIDOf(t, loc)
-	running := hx(h, "GET", "/routing/routers/tests/"+strconv.FormatInt(id, 10)+"?name=Parents&list=1", nil)
-	has(t, "running test", running, `hx-trigger="every 1s"`, "Connecting…")
-	h.StartJobs()
-	h.Settle()
-	page = h.Login.Get(loc).Body.String()
-	has(t, "confirm", page, "First contact with the jump host "+c.JumpAddress(), ssh.FingerprintSHA256(jump.HostKey()),
-		"It matches, continue", "Stop", `value="Parents"`, `name="test" value="`+strconv.FormatInt(id, 10)+`"`)
-	if strings.Contains(page, `hx-trigger="every 1s"`) {
-		t.Error("a test waiting for the admin doesn't poll")
-	}
-	confirm := func(id int64) int64 {
-		loc := location(t, h.Login.Post("/routing/routers/tests/"+strconv.FormatInt(id, 10)+"/confirm", url.Values{"decision": {"trust"}, "name": {"Parents"}, "list": {"1"}}))
-		h.Settle()
-		return testIDOf(t, loc)
-	}
-	id = confirm(id)
-	has(t, "router fingerprint", h.Login.Get("/routing/routers/new?test="+strconv.FormatInt(id, 10)).Body.String(),
-		"First contact with the router "+c.Address(), ssh.FingerprintSHA256(r.Server.HostKey()))
-	id = confirm(id)
-	page = h.Login.Get("/routing/routers/new?test=" + strconv.FormatInt(id, 10) + "&name=Parents&list=1").Body.String()
-	has(t, "checks", page, "passed", "RouterOS version and board", "7.24.5 (stable) · RB5009UG+S+", "DoH forwarder vpn-doh and mtvpn:doh pin",
-		"Entries in to_vpn_list", "File upload (SFTP)", `value="`+c.Host+`"`)
-
-	// Save with the test: connected, the initial sync runs
-	f := connForm(c, "Parents", 1)
-	f.Set("test", strconv.FormatInt(id, 10))
-	loc = location(t, h.Login.Post("/routing/routers", f))
-	if !strings.HasPrefix(loc, "/routing/routers/") || !strings.HasSuffix(loc, "?added=1") {
-		t.Fatalf("to the router: %s", loc)
-	}
-	h.Settle()
-	page = h.Login.Get(loc).Body.String()
-	has(t, "saved router", page, "<h1>Parents</h1>", "Router added: its initial sync runs now.", "synced")
-	if !r.Holds("openai.com") {
-		t.Error("the initial sync ran")
-	}
-
-	// Save without a test: the router waits
-	other := routerostest.New(t, k)
-	loc = location(t, h.Login.Post("/routing/routers", connForm(routingtest.Conn(other, nil), "Untested", 1)))
-	page = h.Login.Get(loc).Body.String()
-	has(t, "untested", page, "Not connected yet: Test connection to confirm the host keys; the initial sync runs after it passes.", "not connected yet")
-	// an invalid form comes back with its errors
-	bad := connForm(c, "", 1)
-	bad.Set("host", "http://x")
-	rec := h.Login.Post("/routing/routers", bad)
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("invalid: %d", rec.Code)
-	}
-	has(t, "errors", rec.Body.String(), "Enter a name of 1 to 60 characters.", "Enter a hostname or an IP address, without a scheme or a port.")
-}
-
-func TestRouterPage(t *testing.T) {
-	h := routingtest.New(t)
-	h.Up.V2fly("openai", "openai.com\nchatgpt.com\n")
-	h.List("Main", h.Upstream("v2fly:openai"))
-	r, id := h.Router("Home", 0, routingtest.ViaJump())
-	r.Seed("netflix", entries("netflix.com")...)
-	h.StartJobs()
-	path := "/routing/routers/" + strconv.FormatInt(id, 10)
-
-	// Preview sync: polls while it runs, then the plan and the script
-	loc := location(t, h.Login.Post(path+"/preview", url.Values{}))
-	if loc != path+"#preview" {
-		t.Fatalf("preview: %s", loc)
-	}
-	h.Settle()
-	page := h.Login.Get(path).Body.String()
-	has(t, "router page", page, "<h1>Home</h1>", "never synced", "active · follows Main (1 service, 2 domains) · RouterOS 7.24.5 · RB5009UG+S+",
-		`data-key="s"`, "Sync now", "Preview sync",
-		"Sync preview", "read from the router at", "nothing applied", "1 update · 0 unchanged · 1 unmanaged, left alone",
-		"order: tags that gain names, other updates, then removals", ">openai<", "v2fly:openai", "new", ">netflix<", "unmanaged", "Proxier never installed it",
-		"# proxier sync · router Home · preview · file 1/1: update openai (+2)", `data-copy-from="#preview-script"`, "/script.rsc", "Run this sync",
-		// .fp lets a fingerprint break: whole, it was 498 px on a 360 px phone
-		"Connection", "proxier@"+r.Addr, "pi@", `<span class="sm subtle fp">SHA256:`, "direct", "to_vpn_list", "vpn-doh", "Edit connection…",
-		"Sync history", "preview", "Actions", "Routing list…", "Activity")
-	checkNoInline(t, "router page", page)
-	// the DOM order of the areas
-	order := []string{`aria-label="Sync preview"`, `aria-label="Tags"`, `aria-label="Connection"`, `aria-label="Sync history"`, `aria-label="Actions"`, `aria-label="Activity"`}
-	last := -1
-	for _, s := range order {
-		i := strings.Index(page, s)
-		if i < 0 || i < last {
-			t.Errorf("%s out of order", s)
-		}
-		last = i
-	}
-	script := h.Login.Get(path + "/syncs/1/script.rsc")
-	if script.Code != 200 || !strings.Contains(script.Body.String(), "/ip dns static add name=openai.com") ||
-		!strings.Contains(script.Header().Get("Content-Disposition"), "attachment") {
-		t.Fatalf("script: %d %s", script.Code, script.Header())
-	}
-
-	// Sync now, then the history, the tags and the status
-	loc = location(t, h.Login.Post(path+"/sync", url.Values{}))
-	if loc != path+"?synced=1" {
-		t.Fatalf("sync: %s", loc)
-	}
-	h.Settle()
-	page = h.Login.Get(path).Body.String()
-	has(t, "after a sync", page, "synced", "1 tag installed", "Sync now", "the last plan · sync", `href="/jobs/`, `href="`+path+`/syncs/2"`,
-		"Synced router Home")
-	plan := h.Login.Get(path + "/syncs/2").Body.String()
-	has(t, "plan page", plan, "sync #2", ">openai<", "update", "1 tag installed")
-
-	// a failure shows the band with Test connection
-	r.Offline(true)
-	h.Login.Post(path+"/sync", url.Values{})
-	h.Settle()
-	page = h.Login.Get(path).Body.String()
-	has(t, "failed", page, "Sync failed · 1 in a row", "Proxier can&#39;t reach the router", "Nothing was changed on the router.", "next retry at",
-		`name="router" value="`+strconv.FormatInt(id, 10)+`"`)
-	if strings.Index(page, "Sync failed · 1 in a row") > strings.Index(page, ">Tags<") {
-		t.Error("the band comes first")
-	}
-
-	// edit and routing list pages
-	edit := h.Login.Get(path + "/edit").Body.String()
-	has(t, "edit", edit, "Edit Home", `value="Home"`, "leaves the entries under the old names on the router")
-	parents := h.List("Parents")
-	if loc := location(t, h.Login.Post(path+"/list", url.Values{"list": {strconv.FormatInt(parents, 10)}})); loc != path+"?saved=1" {
-		t.Fatalf("list: %s", loc)
-	}
-	has(t, "list switched", h.Login.Get(path).Body.String(), "follows Parents", "Home follows Parents instead of Main")
-	f := url.Values{"name": {"Home 2"}, "host": {"10.20.1.1"}, "port": {"22"}, "user": {"proxier"}, "first_hop": {"direct"}, "list_name": {"to_vpn_list"}, "forwarder": {"vpn-doh"}}
-	if loc := location(t, h.Login.Post(path+"/edit", f)); loc != path+"?saved=1" {
-		t.Fatalf("edit: %s", loc)
-	}
-	has(t, "edited", h.Login.Get(path).Body.String(), "<h1>Home 2</h1>", "Renamed router Home to Home 2")
-
-	// the phone layout: the band and the actions come before the areas, in
-	// the columns app.css stacks into one under 760 px
-	if !strings.Contains(page, `class="subcols"`) || strings.Index(page, `data-action="routers.sync_now"`) > strings.Index(page, `class="subcols"`) {
-		t.Error("the page uses the stacking columns, actions first")
-	}
-}
-
-func TestRoutersListAndTargets(t *testing.T) {
-	h := routingtest.New(t)
-	h.Up.V2fly("openai", "openai.com\n")
-	h.List("Main", h.Upstream("v2fly:openai"))
-	_, home := h.Router("Home", 0)
-	_, parents := h.Router("Parents", 0, routingtest.ViaJump())
-	h.StartJobs()
-	if _, err := h.Mod.Routers.SyncNow(bg(), home, access.All, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	h.Settle()
-
-	list := h.Login.Get("/routing/routers").Body.String()
-	has(t, "routers", list, "<h1>Routers</h1>", `href="/routing/routers/new"`, `data-key="n"`, "Add router",
-		"Router", "State", "List", "Last sync",
-		">Home<", ">Parents<", "RB5009UG+S+ · 7.24.5", "via jump host 127.0.0.1", "active", ">Main<",
-		"synced", "1 tag installed", "never synced", `action="/routing/routers/`+strconv.FormatInt(home, 10)+`/sync"`, `data-row-only`)
-	checkNoInline(t, "routers", list)
-
-	// a change: the list page names the routers with their words
-	h.Up.V2fly("anthropic", "anthropic.com\n")
-	h.List("Main", h.Upstream("v2fly:anthropic"))
-	lp := h.Login.Get("/routing/lists/1").Body.String()
-	has(t, "list targets", lp, `href="/routing/routers/`+strconv.FormatInt(home, 10)+`"`, "router · waits 5 s", ">Parents<")
-	lists := h.Login.Get("/routing/lists").Body.String()
-	// the name and its word are inline siblings: the space between them is in the word, or the page reads "Homerouter"
-	has(t, "lists page", lists, ">Home<", `<span class="subtle"> router · waits 5 s</span>`)
-	_ = parents
-
-	// the custom editor names the routers that re-sync
-	mine := h.Custom("mine", "mine.org")
-	h.List("Main", mine)
-	has(t, "editor footer", h.Login.Get("/routing/services/"+strconv.FormatInt(mine, 10)+"/edit").Body.String(),
-		"Saving re-syncs Home and Parents, the routers of Main.")
+	return mustID(t)(strconv.ParseInt(u.Query().Get("test"), 10, 64))
 }
 
 func entries(names ...string) []routeros.Entry {
-	out := make([]routeros.Entry, 0, len(names))
-	for _, n := range names {
-		out = append(out, routeros.Entry{Name: n})
-	}
-	return out
-}
-
-func names(prefix string, n int) []routeros.Entry {
-	out := make([]routeros.Entry, n)
-	for i := range out {
-		out[i] = routeros.Entry{Name: prefix + "-" + strconv.Itoa(i) + ".com"}
+	out := make([]routeros.Entry, len(names))
+	for i, n := range names {
+		out[i] = routeros.Entry{Name: n}
 	}
 	return out
 }
@@ -272,12 +46,139 @@ func customDomains(prefix string, n int) []string {
 	return out
 }
 
+func TestAddRouterPage(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("openai", "openai.com\n")
+	h.List("Main", h.Upstream("v2fly:openai"))
+	key, _, _ := h.App.SSH.PublicKey(bg())
+	key = strings.TrimSpace(key)
+
+	page := h.Login.MustGet("/routing/routers/new")
+	sitetest.MustContain(t, page, "<h1>Add router</h1>", html.EscapeString(key),
+		html.EscapeString("echo '"+key+"' >> ~/.ssh/authorized_keys"), html.EscapeString(routers.JumpUserCommands("proxier", key)), `data-copy-from="#key-jump-user"`,
+		"/user group add name=proxier policy=read,write,ftp,ssh", html.EscapeString("/user add name=proxier group=proxier password="+routeros.RandomPassword),
+		html.EscapeString(`/user ssh-keys add user=proxier key="`+key+`"`), `data-copy-from="#key-router"`,
+		`formaction="/routing/routers/test"`, "Test connection", "Save and sync", `value="to_vpn_list"`, `value="vpn-doh"`, `value="proxier"`, "to verify on the first real router")
+	sitetest.AssertNoInline(t, "add page", page)
+
+	k, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(key))
+	r, jump := routerostest.New(t, k), routerostest.Jump(t, k)
+	c := routingtest.Conn(r, jump)
+	loc := h.Login.MustRedirect("/routing/routers/test", connForm(c, "Parents", 1), "/routing/routers/new?test=*")
+	sitetest.MustContain(t, loc, "name=Parents")
+	id := testIDOf(t, loc)
+	sitetest.MustContain(t, h.Login.MustGet("/routing/routers/tests/"+i64s(id)+"?name=Parents&list=1", sitetest.HX), `hx-trigger="every 1s"`, "Connecting…")
+	h.StartJobs()
+	h.Settle()
+
+	page = h.Login.MustGet(loc)
+	sitetest.MustContain(t, page, "First contact with the jump host "+c.JumpAddress(), ssh.FingerprintSHA256(jump.HostKey()),
+		"It matches, continue", "Stop", `value="Parents"`, `name="test" value="`+i64s(id)+`"`)
+	sitetest.MustNotContain(t, page, `hx-trigger="every 1s"`)
+	confirm := func(id int64) int64 {
+		l := h.Login.MustRedirect("/routing/routers/tests/"+i64s(id)+"/confirm", url.Values{"decision": {"trust"}, "name": {"Parents"}, "list": {"1"}}, "")
+		h.Settle()
+		return testIDOf(t, l)
+	}
+	id = confirm(id)
+	sitetest.MustContain(t, h.Login.MustGet("/routing/routers/new?test="+i64s(id)), "First contact with the router "+c.Address(), ssh.FingerprintSHA256(r.Server.HostKey()))
+	id = confirm(id)
+	sitetest.MustContain(t, h.Login.MustGet("/routing/routers/new?test="+i64s(id)+"&name=Parents&list=1"),
+		"passed", "RouterOS version and board", "7.24.5 (stable) · RB5009UG+S+", "DoH forwarder vpn-doh and mtvpn:doh pin",
+		"Entries in to_vpn_list", "File upload (SFTP)", `value="`+c.Host+`"`)
+
+	f := connForm(c, "Parents", 1)
+	f.Set("test", i64s(id))
+	loc = h.Login.MustRedirect("/routing/routers", f, "/routing/routers/*")
+	sitetest.MustContain(t, loc, "?added=1")
+	h.Settle()
+	sitetest.MustContain(t, h.Login.MustGet(loc), "<h1>Parents</h1>", "Router added: its initial sync runs now.", "synced")
+	if !r.Holds("openai.com") {
+		t.Error("the initial sync ran")
+	}
+
+	loc = h.Login.MustRedirect("/routing/routers", connForm(routingtest.Conn(routerostest.New(t, k), nil), "Untested", 1), "/routing/routers/*")
+	sitetest.MustContain(t, h.Login.MustGet(loc), "Not connected yet: Test connection to confirm the host keys; the initial sync runs after it passes.", "not connected yet")
+	bad := connForm(c, "", 1)
+	bad.Set("host", "http://x")
+	sitetest.MustContain(t, h.Login.MustPost("/routing/routers", bad, 422), "Enter a name of 1 to 60 characters.", "Enter a hostname or an IP address, without a scheme or a port.")
+}
+
+func TestRouterPage(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("openai", "openai.com\nchatgpt.com\n")
+	h.List("Main", h.Upstream("v2fly:openai"))
+	r, id := h.Router("Home", 0, routingtest.ViaJump())
+	r.Seed("netflix", entries("netflix.com")...)
+	h.StartJobs()
+	rp := path("/routing/routers", id)
+
+	h.Login.MustRedirect(rp+"/preview", url.Values{}, rp+"#preview")
+	h.Settle()
+	page := h.Login.MustGet(rp)
+	sitetest.MustContain(t, page, "<h1>Home</h1>", "never synced", "active · follows Main (1 service, 2 domains) · RouterOS 7.24.5 · RB5009UG+S+",
+		`data-key="s"`, "Sync now", "Preview sync", "Sync preview", "read from the router at", "nothing applied", "1 update · 0 unchanged · 1 unmanaged, left alone",
+		"order: tags that gain names, other updates, then removals", ">openai<", "v2fly:openai", "new", ">netflix<", "unmanaged", "Proxier never installed it",
+		"# proxier sync · router Home · preview · file 1/1: update openai (+2)", `data-copy-from="#preview-script"`, "/script.rsc", "Run this sync",
+		"Connection", "proxier@"+r.Addr, "pi@", `<span class="sm subtle fp">SHA256:`, "direct", "to_vpn_list", "vpn-doh", "Edit connection…",
+		"Sync history", "preview", "Actions", "Routing list…", "Activity")
+	sitetest.AssertNoInline(t, "router page", page)
+	mustOrder(t, page, `aria-label="Sync preview"`, `aria-label="Tags"`, `aria-label="Connection"`, `aria-label="Sync history"`, `aria-label="Actions"`, `aria-label="Activity"`)
+
+	script := h.Login.Get(rp + "/syncs/1/script.rsc")
+	sitetest.ExpectCode(t, script, 200)
+	sitetest.MustContain(t, script.Body.String(), "/ip dns static add name=openai.com")
+	sitetest.MustContain(t, script.Header().Get("Content-Disposition"), "attachment")
+
+	h.Login.MustRedirect(rp+"/sync", url.Values{}, rp+"?synced=1")
+	h.Settle()
+	sitetest.MustContain(t, h.Login.MustGet(rp), "synced", "1 tag installed", "Sync now", "the last plan · sync", `href="/jobs/`, `href="`+rp+`/syncs/2"`, "Synced router Home")
+	sitetest.MustContain(t, h.Login.MustGet(rp+"/syncs/2"), "sync #2", ">openai<", "update", "1 tag installed")
+
+	r.Offline(true)
+	h.Login.MustRedirect(rp+"/sync", url.Values{}, "")
+	h.Settle()
+	page = h.Login.MustGet(rp)
+	sitetest.MustContain(t, page, "Sync failed · 1 in a row", "Proxier can&#39;t reach the router", "Nothing was changed on the router.", "next retry at", `name="router" value="`+i64s(id)+`"`)
+	mustOrder(t, page, `data-action="routers.sync_now"`, "Sync failed · 1 in a row", `class="subcols"`, ">Tags<")
+
+	sitetest.MustContain(t, h.Login.MustGet(rp+"/edit"), "Edit Home", `value="Home"`, "leaves the entries under the old names on the router")
+	parents := h.List("Parents")
+	h.Login.MustRedirect(rp+"/list", url.Values{"list": {i64s(parents)}}, rp+"?saved=1")
+	sitetest.MustContain(t, h.Login.MustGet(rp), "follows Parents", "Home follows Parents instead of Main")
+	h.Login.MustRedirect(rp+"/edit", url.Values{"name": {"Home 2"}, "host": {"10.20.1.1"}, "port": {"22"}, "user": {"proxier"}, "first_hop": {"direct"}, "list_name": {"to_vpn_list"}, "forwarder": {"vpn-doh"}}, rp+"?saved=1")
+	sitetest.MustContain(t, h.Login.MustGet(rp), "<h1>Home 2</h1>", "Renamed router Home to Home 2")
+}
+
+func TestRoutersListAndTargets(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("openai", "openai.com\n")
+	h.List("Main", h.Upstream("v2fly:openai"))
+	_, home := h.Router("Home", 0)
+	h.Router("Parents", 0, routingtest.ViaJump())
+	h.StartJobs()
+	mustID(t)(h.Mod.Routers.SyncNow(bg(), home, access.All, "admin"))
+	h.Settle()
+
+	list := h.Login.MustGet("/routing/routers")
+	sitetest.MustContain(t, list, "<h1>Routers</h1>", `href="/routing/routers/new"`, `data-key="n"`, "Add router", "Router", "State", "List", "Last sync",
+		">Home<", ">Parents<", "RB5009UG+S+ · 7.24.5", "via jump host 127.0.0.1", "active", ">Main<", "synced", "1 tag installed", "never synced",
+		`action="/routing/routers/`+i64s(home)+`/sync"`, `data-row-only`)
+	sitetest.AssertNoInline(t, "routers", list)
+
+	h.Up.V2fly("anthropic", "anthropic.com\n")
+	h.List("Main", h.Upstream("v2fly:anthropic"))
+	sitetest.MustContain(t, h.Login.MustGet("/routing/lists/1"), `href="/routing/routers/`+i64s(home)+`"`, "router · waits 5 s", ">Parents<")
+	sitetest.MustContain(t, h.Login.MustGet("/routing/lists"), ">Home<", `<span class="subtle"> router · waits 5 s</span>`)
+	mine := h.Custom("mine", "mine.org")
+	h.List("Main", mine)
+	sitetest.MustContain(t, h.Login.MustGet(path("/routing/services", mine)+"/edit"), "Saving re-syncs Home and Parents, the routers of Main.")
+}
+
 func TestRouterLifecyclePages(t *testing.T) {
 	h := routingtest.New(t)
 	h.List("Main", h.Custom("youtube", customDomains("yt", 30)...))
-	if err := h.App.Settings.Set(bg(), "admin", "routing", map[string]string{"routing.drift_repair": "false"}); err != nil {
-		t.Fatal(err)
-	}
+	sitetest.Must(t, h.App.Settings.Set(bg(), "admin", "routing", map[string]string{"routing.drift_repair": "false"}))
 	failing, home := h.Router("Home", 0)
 	drifty, drift := h.Router("Drifty", 0)
 	unm, unmID := h.Router("Unm", 0)
@@ -287,153 +188,90 @@ func TestRouterLifecyclePages(t *testing.T) {
 	unm.SeedUntagged("hand.example", false)
 	h.StartJobs()
 	for _, id := range []int64{home, drift, unmID, paused} {
-		if _, err := h.Mod.Routers.SyncNow(bg(), id, access.All, "admin"); err != nil {
-			t.Fatal(err)
-		}
+		mustID(t)(h.Mod.Routers.SyncNow(bg(), id, access.All, "admin"))
 	}
 	h.Settle()
 	drifty.DeleteEntries("youtube", 10)
 	h.RunSchedule(routers.JobDriftRound)
 	h.Settle()
 	failing.Offline(true)
-	h.Login.Post("/routing/routers/"+strconv.FormatInt(home, 10)+"/sync", url.Values{})
+	h.Login.MustRedirect(path("/routing/routers", home)+"/sync", url.Values{}, "")
 	h.Settle()
-	if loc := location(t, h.Login.Post("/routing/routers/"+strconv.FormatInt(paused, 10)+"/pause", url.Values{})); loc != "/routing/routers/"+strconv.FormatInt(paused, 10) {
-		t.Fatalf("pause: %s", loc)
-	}
+	h.Login.MustRedirect(path("/routing/routers", paused)+"/pause", url.Values{}, path("/routing/routers", paused))
 
-	// the list: states, watch and order
-	list := h.Login.Get("/routing/routers").Body.String()
-	has(t, "routers", list, "Watch", "▲ drift: youtube", "▲ 1 unmanaged tag: old-work", ">none<", "paused",
-		"never connected · trying every 10 min until")
-	order := []string{">Home<", ">Drifty<", ">Unm<", ">Quiet<", ">Waiting<"}
-	for i := 1; i < len(order); i++ {
-		if strings.Index(list, order[i-1]) > strings.Index(list, order[i]) {
-			t.Errorf("%s before %s", order[i-1], order[i])
-		}
-	}
-	checkNoInline(t, "routers", list)
+	list := h.Login.MustGet("/routing/routers")
+	sitetest.MustContain(t, list, "Watch", "▲ drift: youtube", "▲ 1 unmanaged tag: old-work", ">none<", "paused", "never connected · trying every 10 min until")
+	mustOrder(t, list, ">Home<", ">Drifty<", ">Unm<", ">Quiet<", ">Waiting<")
+	sitetest.AssertNoInline(t, "routers", list)
 
-	// drift: the band with Repair, the connection's drift line
-	path := "/routing/routers/" + strconv.FormatInt(drift, 10)
-	page := h.Login.Get(path).Body.String()
-	has(t, "drift", page, "Drift found at", "youtube has 10 entries fewer than Proxier installed", `action="`+path+`/repair"`,
-		"Drift check", "auto-repair off", "Pause syncs", `href="`+path+`/remove"`)
-	if loc := location(t, h.Login.Post(path+"/repair", url.Values{})); loc != path+"?repairing=1" {
-		t.Fatalf("repair: %s", loc)
-	}
+	dp := path("/routing/routers", drift)
+	sitetest.MustContain(t, h.Login.MustGet(dp), "Drift found at", "youtube has 10 entries fewer than Proxier installed", `action="`+dp+`/repair"`, "Drift check", "auto-repair off", "Pause syncs", `href="`+dp+`/remove"`)
+	h.Login.MustRedirect(dp+"/repair", url.Values{}, dp+"?repairing=1")
 	h.Settle()
-	if strings.Contains(h.Login.Get(path).Body.String(), "Drift found at") {
-		t.Error("repaired: the band goes")
-	}
+	sitetest.MustNotContain(t, h.Login.MustGet(dp), "Drift found at")
 
-	// unmanaged tags, untagged entries and infra pins
-	path = "/routing/routers/" + strconv.FormatInt(unmID, 10)
-	page = h.Login.Get(path).Body.String()
-	has(t, "unmanaged", page, "Not Proxier&#39;s", "found on the router · never deleted on its own", ">old-work<", "2 entries · seen since",
-		"Adopt…", `href="`+path+`/unmanaged/old-work/adopt"`, "Ignore", "Remove from router…", "Remove old-work (2 entries) from Unm?",
+	up := path("/routing/routers", unmID)
+	sitetest.MustContain(t, h.Login.MustGet(up), "Not Proxier&#39;s", "found on the router · never deleted on its own", ">old-work<", "2 entries · seen since",
+		"Adopt…", `href="`+up+`/unmanaged/old-work/adopt"`, "Ignore", "Remove from router…", "Remove old-work (2 entries) from Unm?",
 		"entries without a comment", "commented mtvpn: belong to the router script. Never touched.")
-	location(t, h.Login.Post(path+"/unmanaged/old-work/ignore", url.Values{}))
-	page = h.Login.Get(path).Body.String()
-	has(t, "ignored", page, "Ignored · 1", "Stop ignoring")
-	if strings.Contains(h.Login.Get("/routing/routers").Body.String(), "unmanaged tag: old-work") {
-		t.Error("an ignored tag leaves the watch")
-	}
+	h.Login.MustRedirect(up+"/unmanaged/old-work/ignore", url.Values{}, "")
+	sitetest.MustContain(t, h.Login.MustGet(up), "Ignored · 1", "Stop ignoring")
+	sitetest.MustNotContain(t, h.Login.MustGet("/routing/routers"), "unmanaged tag: old-work")
 
-	// a failure's band with its hops
-	page = h.Login.Get("/routing/routers/" + strconv.FormatInt(home, 10)).Body.String()
-	has(t, "hops", page, "Per hop", "router 127.0.0.1", "offline")
+	homePage := h.Login.MustGet(path("/routing/routers", home))
+	sitetest.MustContain(t, homePage, "Per hop", "router 127.0.0.1", "offline")
+	mustOrder(t, homePage, `data-action="routers.sync_now"`, `data-action="routers.pause"`, "Per hop", `data-action="routers.test_saved"`, `class="subcols"`)
 
-	// awaiting setup, paused
-	page = h.Login.Get("/routing/routers/" + strconv.FormatInt(awaiting, 10)).Body.String()
 	key, _, _ := h.App.SSH.PublicKey(bg())
-	has(t, "awaiting", page, "Awaiting setup: Proxier tries to connect every 10 minutes until", html.EscapeString(strings.TrimSpace(key)),
-		`data-action="routers.test_saved"`)
-	if strings.Contains(page, `data-action="routers.sync_now"`) {
-		t.Error("no Sync now while awaiting")
-	}
-	path = "/routing/routers/" + strconv.FormatInt(paused, 10)
-	page = h.Login.Get(path).Body.String()
-	has(t, "paused", page, "Paused: changes wait until you resume.", `action="`+path+`/resume"`, "Resume")
-	if loc := location(t, h.Login.Post(path+"/resume", url.Values{})); loc != path+"?synced=1" {
-		t.Fatalf("resume: %s", loc)
-	}
+	awPage := h.Login.MustGet(path("/routing/routers", awaiting))
+	sitetest.MustContain(t, awPage, "Awaiting setup: Proxier tries to connect every 10 minutes until", html.EscapeString(strings.TrimSpace(key)), `data-action="routers.test_saved"`)
+	sitetest.MustNotContain(t, awPage, `data-action="routers.sync_now"`)
+	pp := path("/routing/routers", paused)
+	sitetest.MustContain(t, h.Login.MustGet(pp), "Paused: changes wait until you resume.", `action="`+pp+`/resume"`, "Resume")
+	h.Login.MustRedirect(pp+"/resume", url.Values{}, pp+"?synced=1")
 	h.Settle()
-
-	// the phone width: the bands and the actions come before the areas
-	page = h.Login.Get("/routing/routers/" + strconv.FormatInt(home, 10)).Body.String()
-	cols := strings.Index(page, `class="subcols"`)
-	for _, s := range []string{`data-action="routers.sync_now"`, `data-action="routers.pause"`, "Per hop", `data-action="routers.test_saved"`} {
-		if i := strings.Index(page, s); i < 0 || i > cols {
-			t.Errorf("%s comes first", s)
-		}
-	}
 }
 
 func TestAdoptAndRemovePages(t *testing.T) {
 	h := routingtest.New(t)
 	h.Up.V2fly("netflix", strings.Join(customDomains("nf", 26), "\n")+"\n")
 	h.StartJobs()
-	if _, err := h.Mod.Catalog.RefreshNow(bg(), "admin"); err != nil {
-		t.Fatal(err)
-	}
+	mustID(t)(h.Mod.Catalog.RefreshNow(bg(), "admin"))
 	h.Drain()
 	h.List("Main", h.Custom("mine", "example.org"))
 	r, id := h.Router("Home", 0)
-	r.Seed("netflix", names("nf", 26)...)
+	r.Seed("netflix", entries(customDomains("nf", 26)...)...)
 	r.Seed("my stuff", entries("stuff.example")...)
-	if _, err := h.Mod.Routers.SyncNow(bg(), id, access.All, "admin"); err != nil {
-		t.Fatal(err)
-	}
+	mustID(t)(h.Mod.Routers.SyncNow(bg(), id, access.All, "admin"))
 	h.Settle()
-	path := "/routing/routers/" + strconv.FormatInt(id, 10)
+	rp := path("/routing/routers", id)
 
-	adopt := h.Login.Get(path + "/unmanaged/netflix/adopt").Body.String()
-	has(t, "adopt", adopt, "<h1>Adopt netflix</h1>", "netflix has 26 entries on Home that Proxier never installed", "Adopt as v2fly:netflix",
+	adopt := h.Login.MustGet(rp + "/unmanaged/netflix/adopt")
+	sitetest.MustContain(t, adopt, "<h1>Adopt netflix</h1>", "netflix has 26 entries on Home that Proxier never installed", "Adopt as v2fly:netflix",
 		`value="v2fly"`, "Make a custom service from the router&#39;s 26 entries", `value="custom"`, "Remove from router…", "Ignore")
-	checkNoInline(t, "adopt", adopt)
+	sitetest.AssertNoInline(t, "adopt", adopt)
 
-	bad := h.Login.Get(path + "/unmanaged/my%20stuff/adopt")
-	if bad.Code != 200 {
-		t.Fatalf("adopt my stuff: %d", bad.Code)
-	}
-	has(t, "invalid", bad.Body.String(), "can&#39;t be a service&#39;s tag", "Remove from router…", "Ignore")
-	if strings.Contains(bad.Body.String(), `name="how"`) {
-		t.Error("an invalid tag offers no adoption")
-	}
-	if rec := h.Login.Post(path+"/unmanaged/my%20stuff/adopt", url.Values{"how": {"custom"}}); rec.Code != 409 {
-		t.Fatalf("adopt invalid: %d", rec.Code)
-	}
-	if rec := h.Login.Get(path + "/unmanaged/nothing/adopt"); rec.Code != 404 {
-		t.Fatalf("no such tag: %d", rec.Code)
-	}
+	bad := h.Login.MustGet(rp + "/unmanaged/my%20stuff/adopt")
+	sitetest.MustContain(t, bad, "can&#39;t be a service&#39;s tag", "Remove from router…", "Ignore")
+	sitetest.MustNotContain(t, bad, `name="how"`)
+	sitetest.ExpectCode(t, h.Login.Post(rp+"/unmanaged/my%20stuff/adopt", url.Values{"how": {"custom"}}), 409)
+	sitetest.ExpectCode(t, h.Login.Get(rp+"/unmanaged/nothing/adopt"), 404)
 
-	if loc := location(t, h.Login.Post(path+"/unmanaged/netflix/adopt", url.Values{"how": {"v2fly"}})); loc != path+"?adopted=netflix" {
-		t.Fatalf("adopted: %s", loc)
-	}
+	h.Login.MustRedirect(rp+"/unmanaged/netflix/adopt", url.Values{"how": {"v2fly"}}, rp+"?adopted=netflix")
 	h.Settle()
-	has(t, "after adopting", h.Login.Get(path+"?adopted=netflix").Body.String(), "Adopted netflix: a sync runs now and records it.")
+	sitetest.MustContain(t, h.Login.MustGet(rp+"?adopted=netflix"), "Adopted netflix: a sync runs now and records it.")
 
-	// remove: keep is the default; cleaning names what goes
-	rm := h.Login.Get(path + "/remove").Body.String()
-	has(t, "remove", rm, "<h1>Remove Home</h1>", "Keep everything on the router", `name="clean" value="0" checked`,
-		"Remove every tag Proxier installed", "deletes the 2 tags Proxier installed")
-	checkNoInline(t, "remove", rm)
+	rm := h.Login.MustGet(rp + "/remove")
+	sitetest.MustContain(t, rm, "<h1>Remove Home</h1>", "Keep everything on the router", `name="clean" value="0" checked`, "Remove every tag Proxier installed", "deletes the 2 tags Proxier installed")
+	sitetest.AssertNoInline(t, "remove", rm)
 	_, _, awaiting := h.Registered("Waiting")
-	has(t, "remove awaiting", h.Login.Get("/routing/routers/"+strconv.FormatInt(awaiting, 10)+"/remove").Body.String(), `name="clean" value="1" disabled`)
+	sitetest.MustContain(t, h.Login.MustGet(path("/routing/routers", awaiting)+"/remove"), `name="clean" value="1" disabled`)
 
-	if loc := location(t, h.Login.Post(path+"/remove", url.Values{"clean": {"0"}})); loc != "/routing/routers?removed=Home" {
-		t.Fatalf("removed: %s", loc)
-	}
-	has(t, "list", h.Login.Get("/routing/routers?removed=Home").Body.String(), "Removed Home.")
-	if rec := h.Login.Get(path); rec.Code != 404 {
-		t.Fatalf("gone: %d", rec.Code)
-	}
+	h.Login.MustRedirect(rp+"/remove", url.Values{"clean": {"0"}}, "/routing/routers?removed=Home")
+	sitetest.MustContain(t, h.Login.MustGet("/routing/routers?removed=Home"), "Removed Home.")
+	sitetest.ExpectCode(t, h.Login.Get(rp), 404)
 }
 
-// A preview queued behind a running sync says it waits for that job and
-// polls every 5 s, not "Reading the router…" every second for as long as
-// the sync holds the router.
 func TestPreviewWaitingBehindASyncSaysSo(t *testing.T) {
 	h := routingtest.New(t)
 	h.Up.V2fly("openai", "openai.com\nchatgpt.com\n")
@@ -441,31 +279,17 @@ func TestPreviewWaitingBehindASyncSaysSo(t *testing.T) {
 	r, id := h.Router("Telepat", 0)
 	release := r.Hold(1)
 	h.StartJobs()
-	path := "/routing/routers/" + strconv.FormatInt(id, 10)
-	job, err := h.Mod.Routers.SyncNow(context.Background(), id, access.All, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	rp := path("/routing/routers", id)
+	job := mustID(t)(h.Mod.Routers.SyncNow(bg(), id, access.All, "admin"))
 	h.WaitFor("the import", func() bool { return len(r.Imports()) == 1 })
-	location(t, h.Login.Post(path+"/preview", url.Values{}))
+	h.Login.MustRedirect(rp+"/preview", url.Values{}, "")
 
-	area := func() string {
-		rec := h.Site.Do(sitetest.Req{Path: path + "/preview", Cookies: []*http.Cookie{h.Login.Cookie},
-			Header: http.Header{"Hx-Request": {"true"}}})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview area: %d", rec.Code)
-		}
-		return rec.Body.String()
-	}
-	waiting := area()
-	has(t, "waiting", waiting, "Waiting for the router&#39;s running job to finish", `href="/jobs/`+strconv.FormatInt(job, 10)+`"`,
-		"Job #"+strconv.FormatInt(job, 10), `hx-trigger="every 5s"`)
-	if strings.Contains(waiting, "Reading the router") || strings.Contains(waiting, "every 1s") {
-		t.Fatalf("a waiting preview claims to read: %s", waiting)
-	}
-	has(t, "router page", h.Login.Get(path).Body.String(), "Waiting for the router&#39;s running job to finish")
+	waiting := h.Login.MustGet(rp+"/preview", sitetest.HX)
+	sitetest.MustContain(t, waiting, "Waiting for the router&#39;s running job to finish", `href="/jobs/`+i64s(job)+`"`, "Job #"+i64s(job), `hx-trigger="every 5s"`)
+	sitetest.MustNotContain(t, waiting, "Reading the router", "every 1s")
+	sitetest.MustContain(t, h.Login.MustGet(rp), "Waiting for the router&#39;s running job to finish")
 
 	release()
 	h.Settle()
-	has(t, "after the sync", area(), "read from the router at", "nothing applied")
+	sitetest.MustContain(t, h.Login.MustGet(rp+"/preview", sitetest.HX), "read from the router at", "nothing applied")
 }

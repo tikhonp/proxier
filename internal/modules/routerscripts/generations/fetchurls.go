@@ -3,57 +3,44 @@ package generations
 import (
 	"context"
 	"errors"
+	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/store"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/vault"
+	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-// FetchURLLifetime is how long a fetch URL works: the process doc's security
-// rule, not a setting.
-const FetchURLLifetime = time.Hour
-
-// FetchURL states.
 const (
+	FetchURLLifetime = time.Hour
+	ScanEvery        = 5 * time.Minute
+	JobFetchURLs     = "routerscripts.fetch_urls"
+	maxUserAgent     = 256
+
 	FetchWaiting  = "waiting"
 	FetchUsed     = "used"
 	FetchExpired  = "expired"
 	FetchReplaced = "replaced"
 )
 
-// FetchURL is one single-use URL of a generation, without its token.
-type FetchURL struct {
-	ID        int64
-	State     string // waiting, used, expired, replaced
-	CreatedAt time.Time
-	CreatedBy string
-	ExpiresAt time.Time
-	EndedAt   time.Time
-	IP        string
-	UserAgent string
-}
+type FetchURL = store.FetchURL
 
-// Live reports whether the URL still works at now: waiting and within its
-// hour (the scan may not have seen an expired one yet).
-func (u FetchURL) Live(now time.Time) bool { return u.State == FetchWaiting && now.Before(u.ExpiresAt) }
+var (
+	tokenShape = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	errGone    = errors.New("generations: fetch URL already used")
+)
 
-func fetchURLOf(r store.FetchURL) FetchURL {
-	return FetchURL{ID: r.ID, State: r.State, CreatedAt: r.CreatedAt.Time, CreatedBy: r.CreatedBy, ExpiresAt: r.ExpiresAt.Time,
-		EndedAt: r.EndedAt.Time, IP: r.IP, UserAgent: r.UserAgent}
-}
-
-func tokenAAD(id int64) string { return "fetch_url:" + strconv.FormatInt(id, 10) + ":token" }
-
-// URL is a fetch URL's address: <base>/f/<token>.
-func (s *Service) URL(token string) string { return s.base() + "/f/" + token }
-
-// MaskedURL is the address with its token hidden.
-func (s *Service) MaskedURL() string { return s.base() + "/f/••••••••" }
+func tokenAAD(id int64) string  { return "fetch_url:" + strconv.FormatInt(id, 10) + ":token" }
+func timeText(t db.Time) string { return t.UTC().Format(db.TimeLayout) }
 
 func (s *Service) base() string {
 	if s.d.BaseURL == nil {
@@ -62,21 +49,18 @@ func (s *Service) base() string {
 	return s.d.BaseURL.String()
 }
 
-// CreateFetchURL gives a generation a new fetch URL, working once for
-// FetchURLLifetime, and ends the one that waited: replaced while it still
-// worked, expired (with its event) when its hour had passed unseen by the
-// scan. It returns the URL.
+func (s *Service) URL(token string) string { return s.base() + "/f/" + token }
+func (s *Service) MaskedURL() string       { return s.base() + "/f/••••••••" }
+
 func (s *Service) CreateFetchURL(ctx context.Context, generationID int64, scope access.Scope, actor string) (FetchURL, string, error) {
 	if _, err := s.toChange(ctx, generationID, scope); err != nil {
 		return FetchURL{}, "", err
 	}
-	now := db.At(s.d.Now())
-	token := vault.NewToken()
-	out := FetchURL{State: FetchWaiting, CreatedAt: now.Time, CreatedBy: actor, ExpiresAt: now.Add(FetchURLLifetime)}
+	now, token := db.At(s.d.Now()), vault.NewToken()
+	out := FetchURL{GenerationID: generationID, State: FetchWaiting, CreatedAt: now, CreatedBy: actor, ExpiresAt: db.At(now.Add(FetchURLLifetime))}
 	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		replaced := false
-		old, err := store.WaitingFetchURL(ctx, tx, generationID)
-		switch {
+		switch old, err := store.WaitingFetchURL(ctx, tx, generationID); {
 		case errors.Is(err, store.ErrNotFound):
 		case err != nil:
 			return err
@@ -90,8 +74,7 @@ func (s *Service) CreateFetchURL(ctx context.Context, generationID int64, scope 
 				return err
 			}
 		}
-		id, err := store.InsertFetchURL(ctx, tx, store.FetchURL{GenerationID: generationID, CreatedAt: now, CreatedBy: actor,
-			ExpiresAt: db.At(out.ExpiresAt)}, s.d.Vault.Lookup(token))
+		id, err := store.InsertFetchURL(ctx, tx, out, s.d.Vault.Lookup(token))
 		if err != nil {
 			return err
 		}
@@ -100,7 +83,7 @@ func (s *Service) CreateFetchURL(ctx context.Context, generationID int64, scope 
 			return err
 		}
 		_, err = s.d.Events.Record(ctx, tx, events.Event{Time: now, Type: "routerscript.fetch_url_created", Subject: Subject(generationID),
-			Actor: actor, Payload: map[string]any{"expires": timeText(db.At(out.ExpiresAt)), "replaced": replaced}})
+			Actor: actor, Payload: map[string]any{"expires": timeText(out.ExpiresAt), "replaced": replaced}})
 		return err
 	})
 	if err != nil {
@@ -109,8 +92,7 @@ func (s *Service) CreateFetchURL(ctx context.Context, generationID int64, scope 
 	return out, s.URL(token), nil
 }
 
-// expire ends a URL whose hour passed unused and records it.
-func (s *Service) expire(ctx context.Context, tx *sqlx.Tx, u store.FetchURL, now db.Time, actor string) error {
+func (s *Service) expire(ctx context.Context, tx *sqlx.Tx, u FetchURL, now db.Time, actor string) error {
 	if err := store.EndFetchURL(ctx, tx, u.ID, FetchExpired, now); err != nil {
 		return err
 	}
@@ -119,46 +101,96 @@ func (s *Service) expire(ctx context.Context, tx *sqlx.Tx, u store.FetchURL, now
 	return err
 }
 
-// Live is the generation's waiting URL with its address; false when none
-// waits or its hour has passed.
 func (s *Service) Live(ctx context.Context, generationID int64) (FetchURL, string, bool, error) {
-	r, err := store.WaitingFetchURL(ctx, s.d.DB.R, generationID)
+	u, err := store.WaitingFetchURL(ctx, s.d.DB.R, generationID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !u.Live(s.d.Now())) {
+		return FetchURL{}, "", false, nil
+	}
+	if err != nil {
+		return FetchURL{}, "", false, err
+	}
+	blob, err := store.FetchToken(ctx, s.d.DB.R, u.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		return FetchURL{}, "", false, nil
 	}
 	if err != nil {
 		return FetchURL{}, "", false, err
 	}
-	u := fetchURLOf(r)
-	if !u.Live(s.d.Now()) {
-		return FetchURL{}, "", false, nil
-	}
-	blob, err := store.FetchToken(ctx, s.d.DB.R, r.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		return FetchURL{}, "", false, nil // used between the two reads
-	}
-	if err != nil {
-		return FetchURL{}, "", false, err
-	}
-	token, err := s.d.Vault.OpenString(blob, tokenAAD(r.ID))
+	token, err := s.d.Vault.OpenString(blob, tokenAAD(u.ID))
 	if err != nil {
 		return FetchURL{}, "", false, err
 	}
 	return u, s.URL(token), true, nil
 }
 
-// FetchURLs lists a generation's fetch URLs, newest first.
 func (s *Service) FetchURLs(ctx context.Context, generationID int64) ([]FetchURL, error) {
-	rows, err := store.FetchURLs(ctx, s.d.DB.R, generationID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]FetchURL, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, fetchURLOf(r))
-	}
-	return out, nil
+	return store.FetchURLs(ctx, s.d.DB.R, generationID)
 }
 
-// timeText is a time as event payloads carry it: the stored form.
-func timeText(t db.Time) string { return t.UTC().Format(db.TimeLayout) }
+// Register adds /f/:token to the public group (GET only; other methods 404 without spending it).
+func (s *Service) Register(g *echo.Group) { g.Any("/f/:token", s.serve) }
+
+func (s *Service) serve(c *echo.Context) error {
+	ctx, token := c.Request().Context(), c.Param("token")
+	if c.Request().Method != http.MethodGet || !tokenShape.MatchString(token) {
+		return echo.ErrNotFound
+	}
+	u, err := store.FetchURLByLookup(ctx, s.d.DB.R, s.d.Vault.Lookup(token), db.At(s.d.Now()))
+	if errors.Is(err, store.ErrNotFound) {
+		return echo.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	_, body, _, g, err := s.file(ctx, u.GenerationID, access.All)
+	if err != nil {
+		return err
+	}
+	ip, ua, now := c.RealIP(), i18n.Truncate(c.Request().UserAgent(), maxUserAgent, ""), db.At(s.d.Now())
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		if ok, err := store.UseFetchURL(ctx, tx, u.ID, now, ip, ua); err != nil {
+			return err
+		} else if !ok {
+			return errGone
+		}
+		_, err := s.d.Events.Record(ctx, tx, events.Event{Time: now, Type: "routerscript.fetched", Subject: Subject(u.GenerationID),
+			Actor: events.ActorSystem, Payload: map[string]any{"ip": ip, "user_agent": ua}})
+		return err
+	})
+	if errors.Is(err, errGone) {
+		return echo.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return web.Download(c, g.FileName, "text/plain; charset=utf-8", body)
+}
+
+func (s *Service) Expire(ctx context.Context, actor string) (int, error) {
+	now, n := db.At(s.d.Now()), 0
+	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		n = 0
+		list, err := store.ExpiredFetchURLs(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		for _, u := range list {
+			if err := s.expire(ctx, tx, u, now, actor); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
+func (s *Service) JobTypes() []jobs.Type {
+	return []jobs.Type{jobs.MaintenanceJob(JobFetchURLs, jobs.Step{
+		Name: "expire", Run: func(ctx context.Context, r *jobs.Run) error { _, err := s.Expire(ctx, r.Info().Actor()); return err },
+	})}
+}
+
+func (s *Service) Schedules() []jobs.Schedule {
+	return []jobs.Schedule{jobs.Periodic(JobFetchURLs, ScanEvery, 0, "fetch_urls")}
+}

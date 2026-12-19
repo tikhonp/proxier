@@ -17,7 +17,7 @@ type SSHEnv struct {
 	SSH     *sshx.SSH
 	Jobs    *jobstest.Harness
 	Key     ssh.PublicKey
-	KeyLine string // the authorized_keys line of Proxier's key
+	KeyLine string
 }
 
 // NewSSHEnv builds the client.
@@ -45,34 +45,16 @@ func NewSSHEnv(t testing.TB) *SSHEnv {
 	return &SSHEnv{T: t, SSH: s, Jobs: h, Key: pub, KeyLine: line}
 }
 
-// Connect opens a connection to v as user; with a password it logs in with it
-// (root's first login), otherwise with Proxier's key.
-func (e *SSHEnv) Connect(v *VPS, user, password string) (*sshx.Client, error) {
-	c, err := e.SSH.Connect(context.Background(), sshx.Target{Hop: sshx.Hop{
-		Address: v.Addr, User: user, Password: password, Subject: "server:1",
-	}}, nil)
-	if err == nil {
-		e.T.Cleanup(func() { _ = c.Close() })
-	}
-	return c, err
-}
-
-// MustConnect is Connect that fails the test on error.
-func (e *SSHEnv) MustConnect(v *VPS, user, password string) *sshx.Client {
-	e.T.Helper()
-	c, err := e.Connect(v, user, password)
-	if err != nil {
-		e.T.Fatalf("connect as %s: %v", user, err)
-	}
-	return c
-}
-
-// Access does what install-access does, directly: the deploy user exists with
-// Proxier's key and sudo.
+// Access installs the deploy user with Proxier's key and sudo, and connects.
 func (e *SSHEnv) Access(v *VPS) *sshx.Client {
 	e.T.Helper()
 	v.AddUser("proxier", e.KeyLine)
 	v.SetSudoers("proxier ALL=(ALL) NOPASSWD:ALL\n")
 	v.AuthorizeKey("proxier", e.Key)
-	return e.MustConnect(v, "proxier", "")
+	c, err := e.SSH.Connect(context.Background(), sshx.Target{Hop: sshx.Hop{Address: v.Addr, User: "proxier", Subject: "server:1"}}, nil)
+	if err != nil {
+		e.T.Fatalf("connect as proxier: %v", err)
+	}
+	e.T.Cleanup(func() { _ = c.Close() })
+	return c
 }

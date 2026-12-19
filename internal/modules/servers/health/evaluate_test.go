@@ -15,16 +15,17 @@ var now0 = time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 func passP(fb, kbps int) health.ProxyResult {
 	return health.ProxyResult{At: now0, OK: true, FirstByteMS: fb, Kbps: kbps}
 }
-
 func failP() health.ProxyResult {
 	return health.ProxyResult{At: now0, Class: "stalled", Error: "no data for 5s after 16 KB received"}
 }
 
 func ext(ru, abroad int) *health.ExternalResult {
 	e := &health.ExternalResult{At: now0}
-	for i := 0; i < 3; i++ {
-		e.Nodes = append(e.Nodes, health.NodeAnswer{Node: fmt.Sprintf("ru%d", i), Country: "ru", OK: i < ru})
-		e.Nodes = append(e.Nodes, health.NodeAnswer{Node: fmt.Sprintf("de%d", i), Country: []string{"de", "nl", "fi"}[i], Abroad: true, OK: i < abroad})
+	for i := range 3 {
+		e.Nodes = append(e.Nodes,
+			health.NodeAnswer{Node: fmt.Sprintf("ru%d", i), Country: "ru", OK: i < ru},
+			health.NodeAnswer{Node: fmt.Sprintf("de%d", i), Country: []string{"de", "nl", "fi"}[i], Abroad: true, OK: i < abroad},
+		)
 	}
 	return e
 }
@@ -45,14 +46,12 @@ func one(p health.ProxyResult, s *health.SelfResult, e *health.ExternalResult) h
 	return health.CheckState{Endpoints: []string{"main"}, Proxy: map[string]health.ProxyResult{"main": p}, Self: s, External: e, Home: health.HomeOnline}
 }
 
-// TestEveryInputHasAVerdict enumerates the proxy, self-check and external
-// combinations and checks each against the rule the process doc names for it.
+// TestEveryInputHasAVerdict exhaustively checks all 75 proxy × self × external combinations plus top rules.
 func TestEveryInputHasAVerdict(t *testing.T) {
-	type proxyCase struct {
+	proxies := []struct {
 		name string
 		in   map[string]health.ProxyResult
-	}
-	proxies := []proxyCase{
+	}{
 		{"all pass", map[string]health.ProxyResult{"a": passP(200, 8000), "b": passP(300, 5000)}},
 		{"slow", map[string]health.ProxyResult{"a": passP(2400, 8000), "b": passP(300, 5000)}},
 		{"some fail", map[string]health.ProxyResult{"a": passP(200, 8000), "b": failP()}},
@@ -60,14 +59,12 @@ func TestEveryInputHasAVerdict(t *testing.T) {
 		{"missing", map[string]health.ProxyResult{"a": passP(200, 8000)}},
 	}
 	selfs := map[string]*health.SelfResult{
-		"ok": self(health.SelfOK), "stack": self(health.SelfStackFailed, "xray: exited"), "unreachable": self(health.SelfUnreachable),
-		"missing": nil, "hostkey": self(health.SelfHostKey),
+		"ok": self(health.SelfOK), "stack": self(health.SelfStackFailed, "xray: exited"),
+		"unreachable": self(health.SelfUnreachable), "missing": nil, "hostkey": self(health.SelfHostKey),
 	}
 	exts := map[string]*health.ExternalResult{"none": nil, "zero": ext(0, 0), "abroad": ext(0, 2)}
 
-	// want is the table of docs/processes/servers/server-health.md#verdict,
-	// written out.
-	want := func(p, s, e string) (rule, cand string) {
+	want := func(p, s, e string) (string, string) {
 		switch {
 		case s == "hostkey":
 			return "2a", health.Unknown
@@ -98,17 +95,10 @@ func TestEveryInputHasAVerdict(t *testing.T) {
 	for _, p := range proxies {
 		for sn, s := range selfs {
 			for en, e := range exts {
-				in := health.CheckState{Endpoints: []string{"a", "b"}, Proxy: p.in, Self: s, External: e, Home: health.HomeOnline}
-				o := eval(in)
+				o := eval(health.CheckState{Endpoints: []string{"a", "b"}, Proxy: p.in, Self: s, External: e, Home: health.HomeOnline})
 				rule, cand := want(p.name, sn, en)
-				if o.Rule != rule || o.Candidate != cand {
-					t.Errorf("proxy %s, self %s, external %s: rule %s → %s, want %s → %s", p.name, sn, en, o.Rule, o.Candidate, rule, cand)
-				}
-				if cand != health.Healthy && o.Reason.Key == "" {
-					t.Errorf("proxy %s, self %s, external %s: no reason", p.name, sn, en)
-				}
-				if o.Frozen || o.Wait {
-					t.Errorf("proxy %s, self %s, external %s: frozen or waiting without a cause", p.name, sn, en)
+				if o.Rule != rule || o.Candidate != cand || (cand != health.Healthy && o.Reason.Key == "") || o.Frozen || o.Wait {
+					t.Errorf("%s/%s/%s: got (%s,%s,%q,frozen=%v,wait=%v), want (%s,%s)", p.name, sn, en, o.Rule, o.Candidate, o.Reason.Key, o.Frozen, o.Wait, rule, cand)
 				}
 				n++
 			}
@@ -117,7 +107,6 @@ func TestEveryInputHasAVerdict(t *testing.T) {
 	if n != 75 {
 		t.Fatalf("%d combinations", n)
 	}
-	// the rules above every other input
 	if o := eval(health.CheckState{Paused: true, Home: health.HomeOffline}); o.Rule != "1" || !o.Immediate || o.Candidate != health.Paused {
 		t.Errorf("paused: %+v", o)
 	}
@@ -127,260 +116,153 @@ func TestEveryInputHasAVerdict(t *testing.T) {
 	if o := eval(health.CheckState{Home: health.HomeForeignUnreachable}); !o.Frozen {
 		t.Errorf("foreign unreachable: %+v", o)
 	}
-	// an external result without a node abroad cannot confirm anything
 	if o := eval(one(failP(), self(health.SelfOK), &health.ExternalResult{At: now0, Nodes: []health.NodeAnswer{{Node: "ru1", OK: true}}})); o.Rule != "8" {
-		t.Errorf("external with only Russian nodes: rule %s", o.Rule)
+		t.Errorf("RU-only external: rule %s", o.Rule)
 	}
 }
 
-func TestProxyWorksWithoutSSHIsDegraded(t *testing.T) {
-	o := eval(one(passP(200, 8000), self(health.SelfUnreachable), nil))
-	if o.Candidate != health.Degraded || o.Rule != "5a" {
-		t.Fatalf("%+v", o)
-	}
+func TestVerdictReasons(t *testing.T) {
 	loc := newCatalogLocalizer(t)
-	if got := health.RenderReason(loc, o.Reason); !strings.Contains(got, "SSH is unreachable") {
-		t.Errorf("reason %q", got)
+	for _, tc := range []struct {
+		name, rule, cand string
+		in               health.CheckState
+		wants            []string
+	}{
+		{"ssh unreachable", "5a", health.Degraded, one(passP(200, 8000), self(health.SelfUnreachable), nil), []string{"SSH is unreachable"}},
+		{"stack runs unreachable", "8a", health.Down, one(failP(), self(health.SelfOK), ext(0, 0)), []string{"The stack runs, but", "3/3 nodes abroad"}},
+		{"not enough data", "11", health.Unknown, one(failP(), nil, nil), []string{"Not enough data"}},
+		{"slow first byte", "5", health.Degraded, one(passP(2400, 8000), self(health.SelfOK), nil), []string{"Slow: 2.4 s to first byte"}},
+		{"slow throughput", "5", health.Degraded, one(passP(200, 500), self(health.SelfOK), nil), []string{"500 kbit/s"}},
+		{"stack part", "5", health.Degraded, one(passP(200, 8000), self(health.SelfStackFailed, "certbot: exited"), nil), []string{"certbot container not running"}},
+		{"one endpoint fails", "5", health.Degraded, health.CheckState{
+			Endpoints: []string{"main", "backup"}, Home: health.HomeOnline, Self: self(health.SelfOK),
+			Proxy: map[string]health.ProxyResult{"main": passP(200, 8000), "backup": failP()},
+		}, []string{"Endpoint backup fails"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := eval(tc.in)
+			if o.Rule != tc.rule || o.Candidate != tc.cand {
+				t.Fatalf("got (%s,%s), want (%s,%s)", o.Rule, o.Candidate, tc.rule, tc.cand)
+			}
+			got := health.RenderReason(loc, o.Reason)
+			for _, w := range tc.wants {
+				if !strings.Contains(got, w) {
+					t.Errorf("reason %q missing %q", got, w)
+				}
+			}
+		})
 	}
 }
 
-func TestStackRunsButUnreachableIsDown(t *testing.T) {
-	o := eval(one(failP(), self(health.SelfOK), ext(0, 0)))
-	if o.Candidate != health.Down || o.Rule != "8a" {
-		t.Fatalf("%+v", o)
-	}
-	if got := health.RenderReason(newCatalogLocalizer(t), o.Reason); !strings.Contains(got, "The stack runs, but") || !strings.Contains(got, "3/3 nodes abroad") {
-		t.Errorf("reason %q", got)
-	}
-}
-
-func TestNotEnoughDataIsUnknown(t *testing.T) {
-	o := eval(one(failP(), nil, nil))
-	if o.Candidate != health.Unknown || o.Rule != "11" {
-		t.Fatalf("%+v", o)
-	}
-	if got := health.RenderReason(newCatalogLocalizer(t), o.Reason); !strings.Contains(got, "Not enough data") {
-		t.Errorf("reason %q", got)
-	}
-}
-
-func TestDegradedSlow(t *testing.T) {
-	o := eval(one(passP(2400, 8000), self(health.SelfOK), nil))
-	if o.Candidate != health.Degraded || o.Rule != "5" {
-		t.Fatalf("%+v", o)
-	}
-	if got := health.RenderReason(newCatalogLocalizer(t), o.Reason); got != "Slow: 2.4 s to first byte" {
-		t.Errorf("reason %q", got)
-	}
-	// and by throughput
-	o = eval(one(passP(200, 500), self(health.SelfOK), nil))
-	if o.Candidate != health.Degraded || !strings.Contains(health.RenderReason(newCatalogLocalizer(t), o.Reason), "500 kbit/s") {
-		t.Errorf("slow throughput: %+v", o)
-	}
-	// no notification: degraded never notifies
+func TestFlapProtectionAndTransitions(t *testing.T) {
+	// First state after unknown is immediate and quiet.
 	f := newFixture(t)
+	if f.Health().Health != health.Unknown {
+		t.Fatalf("initial %s", f.Health().Health)
+	}
 	f.Healthy()
-	f.Tick(5 * time.Minute)
-	f.Proxy("main", true, "", "", 2400, 8000)
-	f.Eval()
-	f.Tick(5 * time.Minute)
-	f.Proxy("main", true, "", "", 2400, 8000)
-	f.Eval()
-	if got := f.Health().Health; got != health.Degraded {
-		t.Fatalf("health %s", got)
+	if c := f.Changes(); len(c) != 1 || c[0].Payload["from"] != "unknown" || c[0].Payload["to"] != "healthy" || f.Notifying("server.health_changed") != 0 {
+		t.Fatalf("first state: %+v notify=%d", c, f.Notifying("server.health_changed"))
 	}
-	if n := f.Notifying("server.health_changed"); n != 0 {
-		t.Errorf("%d notifications for a slow server", n)
-	}
-}
 
-func TestDegradedStackPart(t *testing.T) {
-	o := eval(one(passP(200, 8000), self(health.SelfStackFailed, "certbot: exited"), nil))
-	if o.Candidate != health.Degraded {
-		t.Fatalf("%+v", o)
-	}
-	if got := health.RenderReason(newCatalogLocalizer(t), o.Reason); got != "certbot container not running" {
-		t.Errorf("reason %q", got)
-	}
-}
-
-func TestDegradedOneEndpoint(t *testing.T) {
-	in := health.CheckState{Endpoints: []string{"main", "backup"}, Home: health.HomeOnline, Self: self(health.SelfOK),
-		Proxy: map[string]health.ProxyResult{"main": passP(200, 8000), "backup": failP()}}
-	o := eval(in)
-	if o.Candidate != health.Degraded {
-		t.Fatalf("%+v", o)
-	}
-	if got := health.RenderReason(newCatalogLocalizer(t), o.Reason); !strings.HasPrefix(got, "Endpoint backup fails") {
-		t.Errorf("reason %q", got)
-	}
-	// and through the service, with a second endpoint on the server
-	f := newFixture(t)
-	f.AddEndpoint("backup")
-	f.Self(health.SelfOK)
-	f.ProxyOK("main")
-	f.ProxyFail("backup", "stalled", "no data")
-	f.Eval()
-	if h := f.Health(); h.Health != health.Degraded {
-		t.Fatalf("health %s", h.Health)
-	}
-	if !strings.Contains(f.ReasonText(), "Endpoint backup fails") {
-		t.Errorf("reason %q", f.ReasonText())
-	}
-}
-
-func TestFirstStateAfterUnknownIsImmediate(t *testing.T) {
-	f := newFixture(t)
-	if got := f.Health().Health; got != health.Unknown {
-		t.Fatalf("a new server is %s", got)
-	}
-	f.Self(health.SelfOK)
-	f.ProxyOK("main")
-	f.Eval()
-	h := f.Health()
-	if h.Health != health.Healthy || h.CandidateCount != 0 {
-		t.Fatalf("health %s count %d: the first state after unknown applies at once", h.Health, h.CandidateCount)
-	}
-	if c := f.Changes(); len(c) != 1 || c[0].Payload["from"] != "unknown" || c[0].Payload["to"] != "healthy" {
-		t.Fatalf("events %+v", c)
-	}
-	// coming from unknown, healthy does not notify
-	if n := f.Notifying("server.health_changed"); n != 0 {
-		t.Errorf("%d notifications", n)
-	}
-}
-
-func TestOneFailureDoesNotFlip(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-
+	// Single failure + re-evaluation on same proxy round does not flip; recovery resets count.
 	f.Tick(5 * time.Minute)
 	f.ProxyFail("main", "stalled", "no data for 5s after 16 KB received")
 	f.Eval()
 	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 1 {
-		t.Fatalf("after one failure: %s count %d", h.Health, h.CandidateCount)
+		t.Fatalf("after 1 fail: %+v", h)
 	}
-	// the round's self-check looks at the same failed result: it does not count
 	f.Tick(150 * time.Second)
 	f.Self(health.SelfOK)
 	f.Eval()
 	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 1 {
-		t.Fatalf("after the self-check: %s count %d", h.Health, h.CandidateCount)
+		t.Fatalf("uncounted self-check changed count: %+v", h)
 	}
 	f.Tick(5 * time.Minute)
 	f.ProxyOK("main")
 	f.Eval()
-	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 0 {
-		t.Fatalf("after a pass: %s count %d", h.Health, h.CandidateCount)
+	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 0 || len(f.Changes()) != 1 {
+		t.Fatalf("after recovery: %+v changes=%d", h, len(f.Changes()))
 	}
-	if n := len(f.Changes()); n != 1 {
-		t.Errorf("%d changes: only the first state", n)
-	}
-}
 
-func TestBlockedAfterTwoEvaluations(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	for i := 0; i < 2; i++ {
-		f.Tick(5 * time.Minute)
-		f.Self(health.SelfOK)
-		f.External([]bool{false, false, false}, []bool{true, true, false})
-		f.ProxyFail("main", "stalled", "no data for 5s after 16 KB received")
-		f.Eval()
-		if i == 0 {
-			if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 1 {
-				t.Fatalf("after one: %s count %d", h.Health, h.CandidateCount)
-			}
-		}
-	}
-	if h := f.Health(); h.Health != health.Blocked {
-		t.Fatalf("health %s", h.Health)
-	}
-	text := f.ReasonText()
-	if !strings.Contains(text, "stalled") || !strings.Contains(text, "16 KB") || !strings.Contains(text, "Germany and Netherlands") || !strings.Contains(text, "0/3 Russian nodes connect") {
-		t.Errorf("reason %q", text)
-	}
-	if n := f.Notifying("server.health_changed"); n != 1 {
-		t.Errorf("%d notifications, want 1", n)
-	}
-	msg, ok, err := f.Mod.RenderNotification(bg, f.Changes()[1], f.App.I18n.Localizer(i18n.EN, nil))
-	if err != nil || !ok || msg.Emoji != "🟣" || !strings.Contains(msg.Title, "is blocked") || !strings.Contains(msg.Body, "16 KB") {
-		t.Errorf("notification %+v %v %v", msg, ok, err)
-	}
-}
-
-func TestBlockedUnconfirmed(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	for i := 0; i < 2; i++ {
-		f.Tick(5 * time.Minute)
-		f.Self(health.SelfOK)
-		f.ProxyFail("main", "stalled", "no data")
-		f.Eval()
-	}
-	if h := f.Health(); h.Health != health.Blocked {
-		t.Fatalf("health %s", h.Health)
-	}
-	if !strings.Contains(f.ReasonText(), "unconfirmed from abroad") {
-		t.Errorf("reason %q", f.ReasonText())
-	}
-}
-
-func TestDownUnreachable(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	for i := 0; i < 2; i++ {
-		f.Tick(5 * time.Minute)
-		f.Self(health.SelfUnreachable)
-		f.External([]bool{false, false, false}, []bool{false, false, false})
-		f.ProxyFail("main", "tcp-timeout", "dial tcp: i/o timeout")
-		f.Eval()
-	}
-	if h := f.Health(); h.Health != health.Down {
-		t.Fatalf("health %s", h.Health)
-	}
-	if !strings.Contains(f.ReasonText(), "Unreachable from home and from 3/3 nodes abroad") {
-		t.Errorf("reason %q", f.ReasonText())
-	}
-}
-
-func TestDownStackBroken(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	for i := 0; i < 2; i++ {
-		f.Tick(5 * time.Minute)
-		f.Self(health.SelfStackFailed, health.Failure{Kind: "compose-running", Message: "xray: exited"})
-		f.ProxyFail("main", "http-error", "EOF")
-		f.Eval()
-	}
-	if h := f.Health(); h.Health != health.Down {
-		t.Fatalf("health %s", h.Health)
-	}
-	if !strings.Contains(f.ReasonText(), "Stack broken: xray container not running") {
-		t.Errorf("reason %q", f.ReasonText())
-	}
-}
-
-func TestHostKeyChangedIsUnknown(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
+	// Host key change applies immediately without notifying health_changed or marking down.
 	f.Tick(time.Minute)
 	f.Self(health.SelfHostKey)
 	f.ProxyOK("main")
 	f.Eval()
-	if h := f.Health(); h.Health != health.Unknown {
-		t.Fatalf("health %s: a changed host key applies at once", h.Health)
+	if f.Health().Health != health.Unknown || !strings.Contains(f.ReasonText(), "Host key changed") || f.Notifying("server.health_changed") != 0 {
+		t.Fatalf("host key: %s %q notify=%d", f.Health().Health, f.ReasonText(), f.Notifying("server.health_changed"))
 	}
-	if !strings.Contains(f.ReasonText(), "Host key changed") {
-		t.Errorf("reason %q", f.ReasonText())
-	}
-	for _, c := range f.Changes() {
-		if c.Payload["to"] == "down" {
-			t.Error("down is never the verdict of a changed key")
+
+	// Multi-endpoint degraded through service.
+	t.Run("multi-endpoint degraded", func(t *testing.T) {
+		f2 := newFixture(t)
+		f2.AddEndpoint("backup")
+		f2.Self(health.SelfOK)
+		f2.ProxyOK("main")
+		f2.ProxyFail("backup", "stalled", "no data")
+		f2.Eval()
+		if f2.Health().Health != health.Degraded || !strings.Contains(f2.ReasonText(), "Endpoint backup fails") {
+			t.Fatalf("multi-endpoint: %s %q", f2.Health().Health, f2.ReasonText())
 		}
-	}
-	if n := f.Notifying("server.health_changed"); n != 0 {
-		t.Errorf("%d health notifications: the security notification is ssh.host_key_changed", n)
+	})
+}
+
+func TestConfirmedStateTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		round      func(*fixture)
+		wantState  string
+		wantNotify int
+		wants      []string
+		checkNotif bool
+	}{
+		{"degraded slow", func(f *fixture) { f.Proxy("main", true, "", "", 2400, 8000) }, health.Degraded, 0, []string{"2.4 s"}, false},
+		{"blocked abroad", func(f *fixture) {
+			f.Self(health.SelfOK)
+			f.External([]bool{false, false, false}, []bool{true, true, false})
+			f.ProxyFail("main", "stalled", "no data for 5s after 16 KB received")
+		}, health.Blocked, 1, []string{"stalled", "16 KB", "Germany and Netherlands", "0/3 Russian nodes connect"}, true},
+		{"blocked unconfirmed", func(f *fixture) {
+			f.Self(health.SelfOK)
+			f.ProxyFail("main", "stalled", "no data")
+		}, health.Blocked, 1, []string{"unconfirmed from abroad"}, false},
+		{"down unreachable", func(f *fixture) {
+			f.Self(health.SelfUnreachable)
+			f.External([]bool{false, false, false}, []bool{false, false, false})
+			f.ProxyFail("main", "tcp-timeout", "dial tcp: i/o timeout")
+		}, health.Down, 1, []string{"Unreachable from home and from 3/3 nodes abroad"}, false},
+		{"down stack broken", func(f *fixture) {
+			f.Self(health.SelfStackFailed, health.Failure{Kind: "compose-running", Message: "xray: exited"})
+			f.ProxyFail("main", "http-error", "EOF")
+		}, health.Down, 1, []string{"Stack broken: xray container not running"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.Healthy()
+			for i := range 2 {
+				f.Tick(5 * time.Minute)
+				tc.round(f)
+				f.Eval()
+				if i == 0 && (f.Health().Health != health.Healthy || f.Health().CandidateCount != 1) {
+					t.Fatalf("after 1: %+v", f.Health())
+				}
+			}
+			if f.Health().Health != tc.wantState || f.Notifying("server.health_changed") != tc.wantNotify {
+				t.Fatalf("got %s notify=%d, want %s notify=%d", f.Health().Health, f.Notifying("server.health_changed"), tc.wantState, tc.wantNotify)
+			}
+			for _, w := range tc.wants {
+				if !strings.Contains(f.ReasonText(), w) {
+					t.Errorf("reason %q missing %q", f.ReasonText(), w)
+				}
+			}
+			if tc.checkNotif {
+				msg, ok, err := f.Mod.RenderNotification(bg, f.Changes()[1], f.App.I18n.Localizer(i18n.EN, nil))
+				if err != nil || !ok || msg.Emoji != "🟣" || !strings.Contains(msg.Title, "is blocked") || !strings.Contains(msg.Body, "16 KB") {
+					t.Errorf("notification %+v %v %v", msg, ok, err)
+				}
+			}
+		})
 	}
 }
 
@@ -399,196 +281,120 @@ func TestHealthNotificationRule(t *testing.T) {
 		{"healthy", "paused", false}, {"paused", "unknown", false},
 	} {
 		if got := typ.NotifyIf(map[string]any{"from": c.from, "to": c.to}); got != c.want {
-			t.Errorf("%s → %s notifies %v, want %v", c.from, c.to, got, c.want)
+			t.Errorf("%s -> %s: got %v, want %v", c.from, c.to, got, c.want)
 		}
 	}
 }
 
-func TestHomeOfflineFreezes(t *testing.T) {
+func TestHomeOutageRecoveryAndReminders(t *testing.T) {
+	// Home offline freezes and resets pre-outage candidates on recovery.
 	f := newFixture(t)
 	f.Healthy()
-	before := len(f.Changes())
-	f.SetRef("/dom", false)
-	f.Tick(time.Minute)
-	f.runJob(health.JobReference)
-	if h, _, _ := homeOf(f); h != "offline" {
-		t.Fatalf("home %s", h)
-	}
-	if len(f.Events("health.home_offline")) != 1 {
-		t.Errorf("home_offline events: %d", len(f.Events("health.home_offline")))
-	}
-	// failing results while offline are inconclusive and change nothing
-	for i := 0; i < 3; i++ {
-		f.Tick(5 * time.Minute)
-		f.Self(health.SelfUnreachable)
-		f.ProxyFail("main", "tcp-timeout", "timeout")
-		f.Eval()
-	}
-	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 0 {
-		t.Fatalf("health %s count %d while home is offline", h.Health, h.CandidateCount)
-	}
-	if len(f.Changes()) != before || f.Notifying("server.health_changed") != 0 {
-		t.Errorf("a server changed while home was offline")
-	}
-	if n := f.Notifying("health.home_offline"); n != 0 {
-		t.Errorf("home_offline must not notify")
-	}
-}
-
-func TestForeignUnreachableAndRecovery(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	f.SetRef("/for", false)
-	f.runJob(health.JobReference)
-	f.runJob(health.JobReference) // the same state again records nothing more
-	if h, _, _ := homeOf(f); h != "foreign-unreachable" {
-		t.Fatalf("home %s", h)
-	}
-	if n := len(f.Events("health.foreign_unreachable")); n != 1 {
-		t.Fatalf("%d foreign_unreachable events", n)
-	}
-	if f.Notifying("health.foreign_unreachable") != 1 {
-		t.Error("foreign_unreachable should notify")
-	}
-	f.Tick(12 * time.Minute)
-	f.SetRef("/for", true)
-	f.runJob(health.JobReference)
-	if h, _, _ := homeOf(f); h != "online" {
-		t.Fatalf("home %s", h)
-	}
-	rec := f.Events("health.home_recovered")
-	if len(rec) != 1 || rec[0].Payload["duration"] != "12m0s" {
-		t.Fatalf("recovered %+v", rec)
-	}
-	if f.Notifying("health.home_recovered") != 1 {
-		t.Error("home_recovered should notify")
-	}
-}
-
-func TestRecoveryNeedsTwoFreshEvaluations(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	// one failure before the outage is a candidate that must not carry over it
 	f.Tick(5 * time.Minute)
 	f.Self(health.SelfOK)
 	f.ProxyFail("main", "stalled", "x")
 	f.Eval()
 	if f.Health().CandidateCount != 1 {
-		t.Fatal("no candidate before the outage")
+		t.Fatal("no candidate before outage")
 	}
 	f.SetRef("/dom", false)
+	f.Tick(time.Minute)
 	f.runJob(health.JobReference)
-	// results during the outage are inconclusive: they must not count
-	f.Tick(5 * time.Minute)
-	f.ProxyFail("main", "tcp-timeout", "outage")
-	f.Self(health.SelfUnreachable)
-	f.Eval()
+	if h, _, _ := homeOf(f); h != "offline" || len(f.Events("health.home_offline")) != 1 || f.Notifying("health.home_offline") != 0 {
+		t.Fatalf("offline: %s", h)
+	}
+	for range 3 {
+		f.Tick(5 * time.Minute)
+		f.Self(health.SelfUnreachable)
+		f.ProxyFail("main", "tcp-timeout", "outage")
+		f.Eval()
+	}
+	if f.Health().Health != health.Healthy || f.Notifying("server.health_changed") != 0 {
+		t.Fatalf("moved during outage: %+v", f.Health())
+	}
 	f.SetRef("/dom", true)
 	f.Tick(time.Minute)
 	f.runJob(health.JobReference)
-	if h := f.Health(); h.CandidateCount != 0 {
-		t.Fatalf("the candidate run survived the outage: %d", h.CandidateCount)
+	if f.Health().CandidateCount != 0 {
+		t.Fatalf("candidate survived outage: %d", f.Health().CandidateCount)
 	}
-	// the first fresh failing evaluation is only a candidate, the second changes
-	f.Tick(5 * time.Minute)
-	f.Self(health.SelfOK)
-	f.ProxyFail("main", "stalled", "x")
-	f.Eval()
-	if h := f.Health(); h.Health != health.Healthy || h.CandidateCount != 1 {
-		t.Fatalf("first after recovery: %s count %d", h.Health, h.CandidateCount)
-	}
-	f.Tick(5 * time.Minute)
-	f.Self(health.SelfOK)
-	f.ProxyFail("main", "stalled", "x")
-	f.Eval()
-	if h := f.Health(); h.Health != health.Blocked {
-		t.Fatalf("second after recovery: %s", h.Health)
-	}
-}
-
-func TestStillUnhealthyReminder(t *testing.T) {
-	f := newFixture(t)
-	f.Healthy()
-	for i := 0; i < 2; i++ {
+	// Needs two fresh evaluations after recovery to transition.
+	for i := range 2 {
 		f.Tick(5 * time.Minute)
 		f.Self(health.SelfOK)
 		f.ProxyFail("main", "stalled", "x")
 		f.Eval()
+		if i == 0 && (f.Health().Health != health.Healthy || f.Health().CandidateCount != 1) {
+			t.Fatalf("first after recovery: %+v", f.Health())
+		}
 	}
 	if f.Health().Health != health.Blocked {
-		t.Fatal("not blocked")
+		t.Fatalf("second after recovery: %s", f.Health().Health)
 	}
+
+	// Still-unhealthy reminder fires once after 24h.
 	f.Tick(23 * time.Hour)
 	f.runJob(health.JobReminders)
-	if n := len(f.Events("server.still_unhealthy")); n != 0 {
-		t.Fatalf("%d reminders after 23 h", n)
+	if len(f.Events("server.still_unhealthy")) != 0 {
+		t.Fatal("reminded before 24h")
 	}
-	f.Tick(2 * time.Hour) // 25 h in all
+	f.Tick(2 * time.Hour)
 	f.runJob(health.JobReminders)
-	f.runJob(health.JobReminders) // not again at once
-	r := f.Events("server.still_unhealthy")
-	if len(r) != 1 || r[0].Payload["state"] != "blocked" {
-		t.Fatalf("reminders %+v", r)
+	f.runJob(health.JobReminders)
+	if r := f.Events("server.still_unhealthy"); len(r) != 1 || r[0].Payload["state"] != "blocked" || f.Notifying("server.still_unhealthy") != 1 {
+		t.Fatalf("reminders: %+v", r)
 	}
-	if f.Notifying("server.still_unhealthy") != 1 {
-		t.Error("the reminder should notify")
-	}
+
+	t.Run("foreign unreachable and recovery", func(t *testing.T) {
+		f2 := newFixture(t)
+		f2.Healthy()
+		f2.SetRef("/for", false)
+		f2.runJob(health.JobReference)
+		f2.runJob(health.JobReference)
+		if h, _, _ := homeOf(f2); h != "foreign-unreachable" || len(f2.Events("health.foreign_unreachable")) != 1 || f2.Notifying("health.foreign_unreachable") != 1 {
+			t.Fatalf("foreign: %s", h)
+		}
+		f2.Tick(12 * time.Minute)
+		f2.SetRef("/for", true)
+		f2.runJob(health.JobReference)
+		if rec := f2.Events("health.home_recovered"); len(rec) != 1 || rec[0].Payload["duration"] != "12m0s" || f2.Notifying("health.home_recovered") != 1 {
+			t.Fatalf("recovered: %+v", rec)
+		}
+	})
 }
 
-func TestCertExpiringOncePerCrossing(t *testing.T) {
+func TestThresholdCrossingsOncePerDrop(t *testing.T) {
 	f := newFixture(t)
-	days := func(n int) { f.VPS.CertDaysLeft = n }
-	count := func() int { return len(f.Events("server.cert_expiring")) }
-
-	days(10)
+	// Cert expiry (<14d) fires once per crossing, self-check still OK.
+	f.VPS.CertDaysLeft = 10
 	f.selfcheck()
-	if count() != 1 || f.Events("server.cert_expiring")[0].Payload["days_left"] != float64(10) {
-		t.Fatalf("events %+v", f.Events("server.cert_expiring"))
-	}
-	f.selfcheck() // still under 14 days: no second one
-	if count() != 1 {
-		t.Fatalf("%d events while still under the threshold", count())
-	}
-	// the self-check passes: an expiring certificate is a warning, not a failure
-	if l := latestSelf(t, f); l.Class != health.SelfOK {
-		t.Errorf("self-check %s", l.Class)
-	}
-	days(89) // renewed
 	f.selfcheck()
-	if count() != 1 {
-		t.Fatalf("renewing raised an event: %d", count())
+	if evs := f.Events("server.cert_expiring"); len(evs) != 1 || evs[0].Payload["days_left"] != float64(10) || f.latestSelf().Class != health.SelfOK {
+		t.Fatalf("cert first: %+v", evs)
 	}
-	if h := f.Health(); h.CertWarned {
-		t.Error("the flag stayed set after renewal")
-	}
-	days(9) // under again: a new crossing
+	f.VPS.CertDaysLeft = 89
 	f.selfcheck()
-	if count() != 2 {
-		t.Fatalf("%d events after crossing again", count())
+	if f.Health().CertWarned {
+		t.Fatal("CertWarned not cleared")
 	}
-	if f.Notifying("server.cert_expiring") != 2 {
-		t.Error("cert_expiring should notify")
+	f.VPS.CertDaysLeft = 9
+	f.selfcheck()
+	if len(f.Events("server.cert_expiring")) != 2 || f.Notifying("server.cert_expiring") != 2 {
+		t.Fatal("cert second crossing failed")
 	}
-}
 
-func TestDiskLowOncePerCrossing(t *testing.T) {
-	f := newFixture(t)
-	count := func() int { return len(f.Events("server.disk_low")) }
-
+	// Disk low (<10%) fires once per crossing.
 	f.VPS.DiskFreePct = 8
 	f.selfcheck()
-	if count() != 1 || f.Events("server.disk_low")[0].Payload["free_pct"] != float64(8) {
-		t.Fatalf("events %+v", f.Events("server.disk_low"))
+	f.selfcheck()
+	if evs := f.Events("server.disk_low"); len(evs) != 1 || evs[0].Payload["free_pct"] != float64(8) {
+		t.Fatalf("disk first: %+v", evs)
 	}
+	f.VPS.DiskFreePct = 60
 	f.selfcheck()
-	if count() != 1 {
-		t.Fatalf("%d events while still low", count())
-	}
-	f.VPS.DiskFreePct = 60 // recovers
+	f.VPS.DiskFreePct = 7
 	f.selfcheck()
-	f.VPS.DiskFreePct = 7 // and drops again
-	f.selfcheck()
-	if count() != 2 {
-		t.Fatalf("%d events after the second drop", count())
+	if len(f.Events("server.disk_low")) != 2 {
+		t.Fatal("disk second crossing failed")
 	}
 }

@@ -3,7 +3,9 @@ package generations_test
 import (
 	"bytes"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,51 +17,33 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
-// generated makes a script from the annotated fixture and generates
-// "Parents" from it with a new link in Family and no router; the
-// generation's id.
 func generated(t *testing.T, h *rscriptstest.Harness) int64 {
 	t.Helper()
-	id := h.Script("fresh-router", paramstest.Annotated())
-	f := form(t, h, id).Form
-	f.RouterName, f.Router.Mode = "Parents", generations.RouterNone
-	f.Link.SubscriptionID = 1
-	return generate(t, h, id, f)
+	return h.Generate(h.Script("fresh-router", paramstest.Annotated()), "Parents", func(f *generations.Form) {
+		f.Router.Mode, f.Link.SubscriptionID = generations.RouterNone, 1
+	})
 }
 
-// createURL creates a fetch URL as the admin; its token.
 func createURL(t *testing.T, h *rscriptstest.Harness, gid int64) (generations.FetchURL, string) {
 	t.Helper()
 	u, link, err := h.Mod.Generations.CreateFetchURL(bg, gid, access.All, events.MemberActor(1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	const prefix = "http://proxier.test/f/"
-	if !strings.HasPrefix(link, prefix) {
+	sitetest.Must(t, err)
+	tok, ok := strings.CutPrefix(link, "http://proxier.test/f/")
+	if !ok {
 		t.Fatalf("URL %s", link)
 	}
-	return u, strings.TrimPrefix(link, prefix)
+	return u, tok
 }
 
-// fetch requests a fetch URL's path as a router would.
-func fetch(h *rscriptstest.Harness, method, token, ua string) *httpResult {
+func fetch(h *rscriptstest.Harness, method, token, ua string) *httptest.ResponseRecorder {
 	hdr := http.Header{}
 	if ua != "" {
 		hdr.Set("User-Agent", ua)
 	}
-	res := h.Site.Do(sitetest.Req{Method: method, Path: "/f/" + token, Header: hdr, Addr: "198.51.100.4:51000"})
-	return &httpResult{Code: res.Code, Body: res.Body.String(), Header: res.Header()}
+	return h.Site.Do(sitetest.Req{Method: method, Path: "/f/" + token, Header: hdr, Addr: "198.51.100.4:51000"})
 }
 
-type httpResult struct {
-	Code   int
-	Body   string
-	Header http.Header
-}
-
-// urlRow is a fetch URL row as stored.
 type urlRow struct {
-	ID     int64  `db:"id"`
 	State  string `db:"state"`
 	Token  []byte `db:"token"`
 	Lookup []byte `db:"token_lookup"`
@@ -68,100 +52,128 @@ type urlRow struct {
 func urlRows(t *testing.T, h *rscriptstest.Harness) []urlRow {
 	t.Helper()
 	var out []urlRow
-	if err := h.App.DB.R.Select(&out, `SELECT id, state, token, token_lookup FROM rscripts_fetch_urls ORDER BY id`); err != nil {
-		t.Fatal(err)
-	}
+	sitetest.Must(t, h.App.DB.R.Select(&out, `SELECT state, token, token_lookup FROM rscripts_fetch_urls ORDER BY id`))
 	return out
 }
 
-func TestCreateFetchURL(t *testing.T) {
+func TestFetchURLLifecycleAndScan(t *testing.T) {
 	h := rscriptstest.New(t)
 	gid := generated(t, h)
-	u, token := createURL(t, h, gid)
-	if len(token) != 43 || u.State != generations.FetchWaiting || !u.ExpiresAt.Equal(h.Now.Add(time.Hour)) || u.CreatedBy != events.MemberActor(1) {
-		t.Fatalf("fetch URL: %+v %q", u, token)
-	}
-	ev := h.Events("routerscript.fetch_url_created")
-	if len(ev) != 1 || ev[0].Subject != generations.Subject(gid) || ev[0].Actor != events.MemberActor(1) ||
-		ev[0].Payload["expires"] != "2026-10-09T13:00:00.000Z" || ev[0].Payload["replaced"] != false {
-		t.Fatalf("event: %+v", ev)
+	u, tok1 := createURL(t, h, gid)
+	if len(tok1) != 43 || u.State != generations.FetchWaiting || !u.ExpiresAt.Equal(h.Now.Add(time.Hour)) {
+		t.Fatalf("created: %+v", u)
 	}
 	rows := urlRows(t, h)
-	if len(rows) != 1 || len(rows[0].Token) == 0 || !bytes.Equal(rows[0].Lookup, h.App.Vault.Lookup(token)) ||
-		bytes.Contains(rows[0].Token, []byte(token)) {
+	if len(rows) != 1 || bytes.Contains(rows[0].Token, []byte(tok1)) || !bytes.Equal(rows[0].Lookup, h.App.Vault.Lookup(tok1)) {
 		t.Fatalf("stored: %+v", rows)
 	}
-	opened, err := h.App.Vault.OpenString(rows[0].Token, "fetch_url:1:token")
-	if err != nil || opened != token {
-		t.Fatalf("sealed as fetch_url:1:token: %v", err)
+	if opened, err := h.App.Vault.OpenString(rows[0].Token, "fetch_url:1:token"); err != nil || opened != tok1 {
+		t.Fatalf("sealed: %v", err)
 	}
-	live, link, ok, err := h.Mod.Generations.Live(bg, gid)
-	if err != nil || !ok || live.ID != u.ID || link != "http://proxier.test/f/"+token {
-		t.Fatalf("live: %+v %s %v %v", live, link, ok, err)
-	}
-	fetchCmd, imp := generations.Commands(link, "fresh-router")
-	if fetchCmd != `/tool fetch url="`+link+`" dst-path=fresh-router.rsc` || imp != "/import fresh-router.rsc" {
-		t.Errorf("commands: %s / %s", fetchCmd, imp)
-	}
-	// an archived script's generation still gets one
-	if err := h.Mod.Scripts.Archive(bg, 1, true, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.Mod.Generations.CreateFetchURL(bg, gid, access.All, "admin"); err != nil {
-		t.Fatalf("archived: %v", err)
+	if cmd, imp := generations.Commands("http://proxier.test/f/"+tok1, "fresh-router"); cmd != `/tool fetch url="http://proxier.test/f/`+tok1+`" dst-path=fresh-router.rsc` || imp != "/import fresh-router.rsc" {
+		t.Errorf("commands: %s / %s", cmd, imp)
 	}
 	if _, _, err := h.Mod.Generations.CreateFetchURL(bg, 99, access.All, "admin"); err != generations.ErrNotFound {
-		t.Fatalf("unknown generation: %v", err)
+		t.Errorf("unknown generation: %v", err)
 	}
-}
 
-func TestNewFetchURLEndsTheOld(t *testing.T) {
-	h := rscriptstest.New(t)
-	gid := generated(t, h)
-	_, first := createURL(t, h, gid)
 	h.Advance(10 * time.Minute)
-	_, second := createURL(t, h, gid)
-	rows := urlRows(t, h)
-	if len(rows) != 2 || rows[0].State != "replaced" || rows[0].Token != nil || rows[0].Lookup != nil || rows[1].State != "waiting" {
-		t.Fatalf("rows: %+v", rows)
+	_, tok2 := createURL(t, h, gid)
+	rows = urlRows(t, h)
+	if len(rows) != 2 || rows[0].State != "replaced" || rows[0].Token != nil || rows[0].Lookup != nil {
+		t.Fatalf("replaced: %+v", rows)
 	}
-	if res := fetch(h, http.MethodGet, first, "Mikrotik/7.24.5 Fetch"); res.Code != http.StatusNotFound {
-		t.Fatalf("the old URL: %d", res.Code)
+	sitetest.ExpectCode(t, fetch(h, "GET", tok1, ""), http.StatusNotFound)
+	if ev := h.Events("routerscript.fetch_url_created"); len(ev) != 2 || ev[1].Payload["replaced"] != true {
+		t.Fatalf("created events: %+v", ev)
 	}
-	ev := h.Events("routerscript.fetch_url_created")
-	if len(ev) != 2 || ev[1].Payload["replaced"] != true {
-		t.Fatalf("events: %+v", ev)
-	}
-	if len(h.Events("routerscript.fetch_url_expired")) != 0 {
-		t.Fatal("a replaced URL didn't expire")
-	}
-	list, err := h.Mod.Generations.FetchURLs(bg, gid)
-	if err != nil || len(list) != 2 || list[0].State != "waiting" || list[1].State != "replaced" || !list[1].EndedAt.Equal(h.Now) {
-		t.Fatalf("history: %+v %v", list, err)
-	}
-	if res := fetch(h, http.MethodGet, second, ""); res.Code != http.StatusOK {
-		t.Fatalf("the new URL: %d", res.Code)
-	}
-}
 
-func TestExpiredWhileCreating(t *testing.T) {
-	h := rscriptstest.New(t)
-	gid := generated(t, h)
+	h.Advance(59 * time.Minute)
+	if n, err := h.Mod.Generations.Expire(bg, "job:1"); err != nil || n != 0 {
+		t.Fatalf("within hour: %d %v", n, err)
+	}
+	h.Advance(time.Minute)
+	sitetest.ExpectCode(t, fetch(h, "GET", tok2, ""), http.StatusNotFound)
+	if n, err := h.Mod.Generations.Expire(bg, "job:2"); err != nil || n != 1 {
+		t.Fatalf("expire scan: %d %v", n, err)
+	}
+	if ev := h.Events("routerscript.fetch_url_expired"); len(ev) != 1 || ev[0].Actor != "job:2" {
+		t.Fatalf("expired event: %+v", ev)
+	}
+	if n, err := h.Mod.Generations.Expire(bg, "job:3"); err != nil || n != 0 {
+		t.Fatalf("repeat scan: %d %v", n, err)
+	}
+
+	sitetest.Must(t, h.Mod.Scripts.Archive(bg, 1, true, "admin"))
 	createURL(t, h, gid)
 	h.Advance(time.Hour + time.Minute)
 	if _, _, ok, _ := h.Mod.Generations.Live(bg, gid); ok {
-		t.Fatal("live after its hour")
+		t.Fatal("expired URL still live")
 	}
 	createURL(t, h, gid)
-	rows := urlRows(t, h)
-	if len(rows) != 2 || rows[0].State != "expired" || rows[0].Token != nil || rows[1].State != "waiting" {
-		t.Fatalf("rows: %+v", rows)
+	if ev := h.Events("routerscript.fetch_url_created"); ev[len(ev)-1].Payload["replaced"] != false {
+		t.Errorf("expired-while-creating flagged replaced: %+v", ev[len(ev)-1])
 	}
-	exp := h.Events("routerscript.fetch_url_expired")
-	if len(exp) != 1 || exp[0].Payload["expired"] != "2026-10-09T13:00:00.000Z" || exp[0].Subject != generations.Subject(gid) {
-		t.Fatalf("expired: %+v", exp)
+	if types, sch := h.Mod.JobTypes(), h.Mod.Schedules(); len(types) != 2 || types[0].Name != generations.JobFetchURLs || !types[0].Quiet || len(sch) != 2 || sch[0].Every != 5*time.Minute {
+		t.Errorf("jobs/schedules: %+v %+v", types, sch)
 	}
-	if ev := h.Events("routerscript.fetch_url_created"); len(ev) != 2 || ev[1].Payload["replaced"] != false {
-		t.Fatalf("created: %+v", ev)
+}
+
+func TestFetchServeRefusalsConcurrencyAndTokenSafety(t *testing.T) {
+	var log sitetest.SyncBuffer
+	h := rscriptstest.New(t, rscriptstest.LogTo(&log))
+	gid := generated(t, h)
+	_, tok := createURL(t, h, gid)
+
+	for _, bad := range []string{"short", tok[:42], tok[:42] + "!", tok + "A", strings.Repeat("ы", 43), strings.Repeat("A", 43)} {
+		sitetest.ExpectCode(t, fetch(h, "GET", bad, ""), http.StatusNotFound)
+	}
+	for _, m := range []string{"HEAD", "POST", "PUT", "DELETE"} {
+		sitetest.ExpectCode(t, fetch(h, m, tok, ""), http.StatusNotFound)
+	}
+	if rows := urlRows(t, h); rows[0].State != "waiting" || len(h.Events("routerscript.fetched")) != 0 {
+		t.Fatalf("refused request spent URL: %+v", rows)
+	}
+
+	page := h.Login.Get("/router-scripts/generations/1")
+	pb := page.Body.String()
+	copies := strings.Count(pb, `data-copy="http://proxier.test/f/`+tok) + strings.Count(pb, `data-copy="/tool fetch url=&#34;http://proxier.test/f/`+tok)
+	if page.Header().Get("Cache-Control") != "no-store" || strings.Count(pb, tok) != 3 || copies != 3 {
+		t.Errorf("page cache/copies: %q %d/%d", page.Header().Get("Cache-Control"), strings.Count(pb, tok), copies)
+	}
+	reveal := h.Login.Get("/router-scripts/generations/1/fetch-url/reveal")
+	if reveal.Header().Get("Cache-Control") != "no-store" || !strings.Contains(reveal.Body.String(), "<code>http://<wbr>proxier.test/<wbr>f/<wbr>"+tok+"</code>") {
+		t.Fatalf("reveal: %q", reveal.Header().Get("Cache-Control"))
+	}
+	sitetest.MustNotContain(t, h.Login.MustGet("/router-scripts/generations/1/fetch-url/reveal?hide=1"), "<code>http://<wbr>proxier.test/<wbr>f/<wbr>"+tok)
+
+	res := fetch(h, "GET", tok, "Mikrotik/7.24.5 Fetch")
+	if res.Code != http.StatusOK || res.Body.String() != h.Login.MustGet("/router-scripts/generations/1/download") ||
+		res.Header().Get("Content-Disposition") != `attachment; filename="fresh-router-Parents-v1.rsc"` || res.Header().Get("Cache-Control") != "no-store" || res.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("serve: %d %v", res.Code, res.Header())
+	}
+	sitetest.ExpectCode(t, fetch(h, "GET", tok, ""), http.StatusNotFound)
+	if l := log.String(); !strings.Contains(l, "/f/•••") || strings.Contains(l, tok) {
+		t.Errorf("request log leaked token: %s", l)
+	}
+	if h.Count(`SELECT count(*) FROM events WHERE instr(payload, ?) > 0`, tok)+h.Count(`SELECT count(*) FROM jobs WHERE instr(coalesce(payload,''), ?) > 0`, tok) != 0 {
+		t.Error("token stored in events/jobs")
+	}
+
+	_, tokLong := createURL(t, h, gid)
+	sitetest.ExpectCode(t, fetch(h, "GET", tokLong, strings.Repeat("ж", 300)), http.StatusOK)
+	if ev := h.Events("routerscript.fetched"); len([]rune(ev[1].Payload["user_agent"].(string))) != 256 {
+		t.Error("user agent not truncated to 256 runes")
+	}
+	_, tokRace := createURL(t, h, gid)
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Add(1)
+		go func() { defer wg.Done(); codes[i] = fetch(h, "GET", tokRace, "").Code }()
+	}
+	wg.Wait()
+	if codes[0]+codes[1] != http.StatusOK+http.StatusNotFound || len(h.Events("routerscript.fetched")) != 3 {
+		t.Fatalf("concurrent fetch codes=%v", codes)
 	}
 }

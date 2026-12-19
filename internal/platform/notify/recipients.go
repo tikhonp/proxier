@@ -6,6 +6,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/auth"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 )
 
@@ -21,9 +22,6 @@ func (s *Service) AddOwner(o SubjectOwner) {
 	s.owners = append(s.owners, o)
 }
 
-// inAudience reports whether a member with grant g, who owns the event's
-// subject or not, may get a notification of type t
-// (docs/processes/platform/notifications.md#recipients).
 func inAudience(t events.Type, g access.Grant, owns bool) bool {
 	switch t.Audience {
 	case events.AudienceSubject:
@@ -34,9 +32,6 @@ func inAudience(t events.Type, g access.Grant, owns bool) bool {
 	return owns || managesArea(g, t.Module)
 }
 
-// managesArea: the members at the top of a module's area hear about all of
-// it. A platform or servers event is about the shared machinery, which
-// managing either Settings or the servers looks after.
 func managesArea(g access.Grant, module string) bool {
 	switch a := access.AreaOfModule(module); a {
 	case access.Servers, access.Settings:
@@ -46,10 +41,6 @@ func managesArea(g access.Grant, module string) bool {
 	}
 }
 
-// mayReceive reports whether a member with grant g can ever get a
-// notification of type t: whether its rule is theirs to choose. In an area
-// where things have owners, any member who makes things there may own a
-// subject.
 func mayReceive(t events.Type, g access.Grant) bool {
 	if t.Audience != events.AudienceArea {
 		return inAudience(t, g, true)
@@ -58,19 +49,10 @@ func mayReceive(t events.Type, g access.Grant) bool {
 	return managesArea(g, t.Module) || a.ManageLevel() == access.LevelOwn && g.Sees(a)
 }
 
-// recipients are the members an event's notification goes to: those in its
-// audience who are in, have finished setup and have its rule on.
 func (s *Service) recipients(ctx context.Context, tx *sqlx.Tx, e events.Event, t events.Type) ([]auth.Member, error) {
-	var rows []struct {
-		Member  int64 `db:"member_id"`
-		Enabled bool  `db:"enabled"`
-	}
-	if err := tx.SelectContext(ctx, &rows, `SELECT member_id, enabled FROM notification_rules WHERE event_type = ?`, e.Type); err != nil {
+	rules, err := db.SelectMap[int64, bool](ctx, tx, `SELECT member_id AS k, enabled AS v FROM notification_rules WHERE event_type = ?`, e.Type)
+	if err != nil {
 		return nil, err
-	}
-	rules := make(map[int64]bool, len(rows))
-	for _, r := range rows {
-		rules[r.Member] = r.Enabled
 	}
 	owner, owned, err := s.owner(ctx, e.Subject)
 	if err != nil {
@@ -96,8 +78,6 @@ func (s *Service) recipients(ctx context.Context, tx *sqlx.Tx, e events.Event, t
 	return out, nil
 }
 
-// owner is the member who owns an event's subject: the member a member's
-// events are about, or what a module says of its own things.
 func (s *Service) owner(ctx context.Context, sub events.Subject) (int64, bool, error) {
 	switch sub.Type {
 	case "":

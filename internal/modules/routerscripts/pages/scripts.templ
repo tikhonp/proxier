@@ -6,41 +6,19 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-templ crumbs(id int64, name, last string) {
-	<nav class="crumbs" aria-label="Breadcrumb">
-		<a href={ templ.SafeURL(ListPath) }>{ i18n.T(ctx, "rscripts.title") }</a>
-		<span aria-hidden="true">/</span>
-		if id != 0 && last != "" {
-			<a href={ templ.SafeURL(ScriptHref(id)) }>{ name }</a>
-			<span aria-hidden="true">/</span>
-			<span>{ last }</span>
-		} else if id != 0 {
-			<span>{ name }</span>
-		} else {
-			<span>{ last }</span>
-		}
-	</nav>
-}
-
 templ listPage(s ui.Shell, v listView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "rscripts.title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "rscripts.intro") }</p>
-			</div>
+		@ui.PageHead(ui.PageHeadView{Title: i18n.T(ctx, "rscripts.title"), Note: i18n.T(ctx, "rscripts.intro")}) {
 			<div class="actions">
 				@ui.ActionButton(ui.Action{ID: "rs.new", Label: "scripts.new", Method: "GET", Href: ListPath + "/new", Key: "n", Kind: ui.Primary})
 			</div>
-		</div>
+		}
 		if v.NArch > 0 || v.Archived {
 			<div class="filters">
 				if v.Archived {
 					<a href={ templ.SafeURL(ListPath) } class="pc-chip" aria-pressed="false">{ i18n.T(ctx, "scripts.show_active") }</a>
-					<a href={ templ.SafeURL(ListPath + "?archived=1") } class="pc-chip" aria-pressed="true">{ i18n.T(ctx, "scripts.show_archived", i18n.Args{"n": v.NArch}) }</a>
-				} else {
-					<a href={ templ.SafeURL(ListPath + "?archived=1") } class="pc-chip" aria-pressed="false">{ i18n.T(ctx, "scripts.show_archived", i18n.Args{"n": v.NArch}) }</a>
 				}
+				<a href={ templ.SafeURL(ListPath + "?archived=1") } class="pc-chip" aria-pressed={ ui.BoolStr(v.Archived) }>{ i18n.T(ctx, "scripts.show_archived", i18n.Args{"n": v.NArch}) }</a>
 			</div>
 		}
 		if len(v.Rows) == 0 && !v.Archived {
@@ -76,41 +54,36 @@ templ listPage(s ui.Shell, v listView) {
 	}
 }
 
-templ fieldErr(msg string) {
-	if msg != "" {
-		<p class="err" role="alert">{ msg }</p>
-	}
+templ scriptMetaFields(name, slug, desc, slugPh string, slugFixed bool, errs map[string]string) {
+	<div class="field">
+		<label for="rs-name">{ i18n.T(ctx, "scripts.field.name") }</label>
+		<input id="rs-name" class="pc-inp" name="name" value={ name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ errs["name"] != "" }/>
+		@ui.FieldErr(errs["name"])
+	</div>
+	<div class="field">
+		<label for="rs-slug">{ i18n.T(ctx, "scripts.field.slug") }</label>
+		if slugFixed {
+			<input id="rs-slug" class="pc-inp" name="slug" value={ slug } readonly/>
+			<p class="help">{ i18n.T(ctx, "scripts.field.slug.fixed") }</p>
+		} else {
+			<input id="rs-slug" class="pc-inp" name="slug" value={ slug } maxlength="63" autocomplete="off" placeholder={ slugPh } aria-invalid?={ errs["slug"] != "" }/>
+			<p class="help">{ i18n.T(ctx, "scripts.field.slug.help") }</p>
+		}
+		@ui.FieldErr(errs["slug"])
+	</div>
+	<div class="field">
+		<label for="rs-desc">{ i18n.T(ctx, "scripts.field.description") }</label>
+		<input id="rs-desc" class="pc-inp" name="description" value={ desc } maxlength="500" autocomplete="off" aria-invalid?={ errs["description"] != "" }/>
+		@ui.FieldErr(errs["description"])
+	</div>
 }
 
-// newPage is New script, a page styled as a dialog: the body is pasted or
-// uploaded (an upload wins).
 templ newPage(s ui.Shell, v newView, title string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(0, "", i18n.T(ctx, "scripts.new"))
-				<h1>{ title }</h1>
-				<p class="subtle">{ i18n.T(ctx, "scripts.new.sub") }</p>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, 0, "", i18n.T(ctx, "scripts.new")), Title: title, Note: i18n.T(ctx, "scripts.new.sub")})
 		<form method="post" action={ templ.SafeURL(ListPath) } enctype="multipart/form-data" class="form rs-form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			<div class="field">
-				<label for="rs-name">{ i18n.T(ctx, "scripts.field.name") }</label>
-				<input id="rs-name" class="pc-inp" name="name" value={ v.Name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/>
-				@fieldErr(v.Errs["name"])
-			</div>
-			<div class="field">
-				<label for="rs-slug">{ i18n.T(ctx, "scripts.field.slug") }</label>
-				<input id="rs-slug" class="pc-inp" name="slug" value={ v.Slug } maxlength="63" autocomplete="off" placeholder={ scripts.SuggestSlug(v.Name) } aria-invalid?={ v.Errs["slug"] != "" }/>
-				<p class="help">{ i18n.T(ctx, "scripts.field.slug.help") }</p>
-				@fieldErr(v.Errs["slug"])
-			</div>
-			<div class="field">
-				<label for="rs-desc">{ i18n.T(ctx, "scripts.field.description") }</label>
-				<input id="rs-desc" class="pc-inp" name="description" value={ v.Description } maxlength="500" autocomplete="off" aria-invalid?={ v.Errs["description"] != "" }/>
-				@fieldErr(v.Errs["description"])
-			</div>
+			@ui.CSRFInput()
+			@scriptMetaFields(v.Name, v.Slug, v.Description, scripts.SuggestSlug(v.Name), false, v.Errs)
 			<div class="field">
 				<label for="rs-body">{ i18n.T(ctx, "scripts.field.body") }</label>
 				<textarea id="rs-body" class="pc-inp pc-ta rs-paste" name="body" rows="16" spellcheck="false" aria-invalid?={ v.Errs["body"] != "" }>{ "\n" + v.Body }</textarea>
@@ -118,66 +91,27 @@ templ newPage(s ui.Shell, v newView, title string) {
 					<label for="rs-file" class="sm subtle">{ i18n.T(ctx, "scripts.field.file") }</label>
 					<input id="rs-file" type="file" name="file" accept=".rsc,.txt,text/plain"/>
 				</div>
-				@fieldErr(v.Errs["body"])
+				@ui.FieldErr(v.Errs["body"])
 			</div>
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri" data-action="rs.create">{ i18n.T(ctx, "scripts.create") }</button>
-				<a href={ templ.SafeURL(ListPath) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
+			@ui.FormActions(i18n.T(ctx, "scripts.create"), "rs.create", ListPath, ui.Primary)
 		</form>
 	}
 }
 
 templ detailsPage(s ui.Shell, v detailsView, title string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, i18n.T(ctx, "scripts.details"))
-				<h1>{ title }</h1>
-			</div>
-		</div>
-		<form method="post" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/details") } class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			<div class="field">
-				<label for="rs-name">{ i18n.T(ctx, "scripts.field.name") }</label>
-				<input id="rs-name" class="pc-inp" name="name" value={ v.Name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/>
-				@fieldErr(v.Errs["name"])
-			</div>
-			<div class="field">
-				<label for="rs-slug">{ i18n.T(ctx, "scripts.field.slug") }</label>
-				if v.S.Current > 0 {
-					<input id="rs-slug" class="pc-inp" name="slug" value={ v.S.Slug } readonly/>
-					<p class="help">{ i18n.T(ctx, "scripts.field.slug.fixed") }</p>
-				} else {
-					<input id="rs-slug" class="pc-inp" name="slug" value={ v.Slug } maxlength="63" autocomplete="off" aria-invalid?={ v.Errs["slug"] != "" }/>
-					<p class="help">{ i18n.T(ctx, "scripts.field.slug.help") }</p>
-				}
-				@fieldErr(v.Errs["slug"])
-			</div>
-			<div class="field">
-				<label for="rs-desc">{ i18n.T(ctx, "scripts.field.description") }</label>
-				<input id="rs-desc" class="pc-inp" name="description" value={ v.Description } maxlength="500" autocomplete="off" aria-invalid?={ v.Errs["description"] != "" }/>
-				@fieldErr(v.Errs["description"])
-			</div>
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri" data-action="rs.save_details">{ i18n.T(ctx, "scripts.details.save") }</button>
-				<a href={ templ.SafeURL(ScriptHref(v.S.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
-		</form>
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.details")), Title: title})
+		@ui.PostForm(ScriptHref(v.S.ID)+"/details", "form") {
+			@scriptMetaFields(v.Name, v.Slug, v.Description, "", v.S.Current > 0, v.Errs)
+			@ui.FormActions(i18n.T(ctx, "scripts.details.save"), "rs.save_details", ScriptHref(v.S.ID), ui.Primary)
+		}
 	}
 }
 
-// deletePage asks for the slug; with generations the button is off.
 templ deletePage(s ui.Shell, v deleteView, title string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, i18n.T(ctx, "scripts.delete"))
-				<h1>{ title }</h1>
-			</div>
-		</div>
-		<form method="post" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/delete") } class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.delete")), Title: title})
+		@ui.PostForm(ScriptHref(v.S.ID)+"/delete", "form") {
 			if v.Generations > 0 {
 				@ui.Alert("gold", "status") {
 					{ i18n.N(ctx, "scripts.delete.has_generations", int64(v.Generations), i18n.Args{"slug": v.S.Slug}) }
@@ -187,14 +121,14 @@ templ deletePage(s ui.Shell, v deleteView, title string) {
 				<div class="field">
 					<label for="rs-confirm">{ i18n.T(ctx, "ui.type_name", i18n.Args{"name": v.S.Slug}) }</label>
 					<input id="rs-confirm" class="pc-inp" name="slug" value={ v.Typed } autocomplete="off" autofocus aria-invalid?={ v.Err != "" }/>
-					@fieldErr(v.Err)
+					@ui.FieldErr(v.Err)
 				</div>
 			}
 			<div class="form-actions">
 				<button type="submit" class="pc-btn pc-dng" data-action="rs.delete_confirm" disabled?={ v.Generations > 0 }>{ i18n.T(ctx, "scripts.delete.go", i18n.Args{"name": v.S.Name}) }</button>
-				<a href={ templ.SafeURL(ScriptHref(v.S.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+				@ui.CancelLink(ScriptHref(v.S.ID))
 			</div>
-		</form>
+		}
 		if v.Generations > 0 && !v.S.Archived {
 			<div class="form">
 				@ui.ActionButton(ui.Action{ID: "rs.archive_instead", Label: "scripts.archive", Method: "POST", Href: ScriptHref(v.S.ID) + "/archive"})

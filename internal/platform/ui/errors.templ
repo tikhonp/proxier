@@ -7,46 +7,37 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// ErrorPage is the page for 403, 404 and 500; no shell, so it works for
-// a signed-out visitor too.
-templ ErrorPage(code int) {
-	@page(i18n.T(ctx, errKey(code)), i18n.From(ctx).Lang) {
+templ errorShell(title, text string, area access.Area) {
+	@page(title, i18n.From(ctx).Lang) {
 		<div class="signin-bar">
 			<a href="/" class="hdr-logo pc-seg"><span class="logo-mark" aria-hidden="true"></span>proxier</a>
 		</div>
-		<main class="errpage">
-			<h1>{ i18n.T(ctx, errKey(code)) }</h1>
-			<p class="subtle">{ i18n.T(ctx, errKey(code) + ".text") }</p>
+		<main class="errpage" if area != "" { data-area={ string(area) } }>
+			<h1>{ title }</h1>
+			<p class="subtle">{ text }</p>
 			<p><a href="/">{ i18n.T(ctx, "err.back") }</a></p>
 		</main>
 	}
 }
 
+// ErrorPage renders 403, 404 or 500 without the signed-in shell.
+templ ErrorPage(code int) {
+	@errorShell(i18n.T(ctx, errKey(code)), i18n.T(ctx, errKey(code)+".text"), "")
+}
+
 func errKey(code int) string {
-	switch code {
-	case 403, 404:
+	if code == 403 || code == 404 {
 		return fmt.Sprintf("err.%d", code)
 	}
 	return "err.500"
 }
 
-// ForbiddenPage is the 403 of a member whose access doesn't reach a page:
-// it names the area, so they know whom to ask and what for.
+// ForbiddenPage renders a 403 naming the denied area.
 templ ForbiddenPage(area access.Area) {
-	@page(i18n.T(ctx, "err.403"), i18n.From(ctx).Lang) {
-		<div class="signin-bar">
-			<a href="/" class="hdr-logo pc-seg"><span class="logo-mark" aria-hidden="true"></span>proxier</a>
-		</div>
-		<main class="errpage" data-area={ string(area) }>
-			<h1>{ i18n.T(ctx, "err.403") }</h1>
-			<p class="subtle">{ i18n.T(ctx, "err.403.area", i18n.Args{"area": i18n.T(ctx, "access.area."+string(area))}) }</p>
-			<p><a href="/">{ i18n.T(ctx, "err.back") }</a></p>
-		</main>
-	}
+	@errorShell(i18n.T(ctx, "err.403"), i18n.T(ctx, "err.403.area", i18n.Args{"area": i18n.T(ctx, "access.area."+string(area))}), area)
 }
 
-// ForbiddenNotice is the same refusal for htmx, which swaps no 4xx: the key
-// line shows its text.
+// ForbiddenNotice renders the htmx refusal fragment for the key line.
 templ ForbiddenNotice(area access.Area) {
 	<p class="forbidden" role="alert" data-area={ string(area) }>{ i18n.T(ctx, "err.403.area_short", i18n.Args{"area": i18n.T(ctx, "access.area."+string(area))}) }</p>
 }

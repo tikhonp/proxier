@@ -5,12 +5,13 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/tikhonp/proxier/internal/modules/servers/deploy"
-	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
+	"github.com/tikhonp/proxier/internal/modules/servers/ipchange"
 	"github.com/tikhonp/proxier/internal/modules/servers/provision"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy/proxytest"
 	"github.com/tikhonp/proxier/internal/modules/servers/remote"
@@ -22,8 +23,6 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// failed checks that the server's provisioning stopped at step with an error
-// containing want, and returns the server.
 func failed(t *testing.T, h *serverstest.Harness, id int64, step, want string) store.Server {
 	t.Helper()
 	srv := h.Server(id)
@@ -33,7 +32,6 @@ func failed(t *testing.T, h *serverstest.Harness, id int64, step, want string) s
 	return srv
 }
 
-// active checks that the server ended up active.
 func active(t *testing.T, h *serverstest.Harness, id int64) store.Server {
 	t.Helper()
 	srv := h.Server(id)
@@ -51,6 +49,19 @@ func retry(t *testing.T, h *serverstest.Harness, id int64, password string, over
 	h.Drain()
 }
 
+func authorizeProxier(t *testing.T, h *serverstest.Harness, user string) {
+	t.Helper()
+	line, _, err := h.App.SSH.PublicKey(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.VPS.AuthorizeKey(user, key)
+}
+
 func TestProvisionSucceeds(t *testing.T) {
 	h := serverstest.NewHarness(t)
 	id := h.Create(h.Form())
@@ -60,148 +71,352 @@ func TestProvisionSucceeds(t *testing.T) {
 	if srv.Health != "unknown" || srv.HealthSince.IsZero() || srv.ActivatedAt.IsZero() || srv.TemplateVersion != 1 {
 		t.Fatalf("server: %+v", srv)
 	}
-	if j := h.Job(id); j.State != jobs.Succeeded {
+	j := h.Job(id)
+	if j.State != jobs.Succeeded {
 		t.Fatalf("job %s", j.State)
 	}
-	// DNS: one record for the hostname, DNS only, with Proxier's mark; stored with the server.
 	recs := h.CF.Records("proxier.test")
 	if len(recs) != 1 || recs[0].Name != srv.ManagementHostname || recs[0].Content != "127.0.0.1" || recs[0].Proxied || recs[0].Comment != "proxier:nl-1" || recs[0].TTL != 60 {
 		t.Fatalf("Cloudflare records: %+v", recs)
 	}
-	stored, err := store.DNSRecords(bg, h.App.DB.R, id)
-	if err != nil || len(stored) != 1 || stored[0].RecordID != recs[0].ID || stored[0].Name != srv.ManagementHostname {
+	if stored, err := store.DNSRecords(bg, h.App.DB.R, id); err != nil || len(stored) != 1 || stored[0].RecordID != recs[0].ID || stored[0].Name != srv.ManagementHostname {
 		t.Fatalf("stored DNS records: %+v %v", stored, err)
 	}
-	// The deployment: succeeded, uploaded, with every rendered file stored.
-	cur, ok, err := store.CurrentDeployment(bg, h.App.DB.R, id)
-	if err != nil || !ok || cur.Kind != "provision" || cur.State != "succeeded" || cur.TemplateVersion != 1 || cur.FilesChanged != 6 {
+	if cur, ok, err := store.CurrentDeployment(bg, h.App.DB.R, id); err != nil || !ok || cur.Kind != "provision" || cur.State != "succeeded" || cur.TemplateVersion != 1 || cur.FilesChanged != 6 {
 		t.Fatalf("deployment: %+v %v %v", cur, ok, err)
-	}
-	files, err := store.DeployedFiles(bg, h.App.DB.R, cur.ID)
-	if err != nil || len(files) != 6 {
+	} else if files, err := store.DeployedFiles(bg, h.App.DB.R, cur.ID); err != nil || len(files) != 6 {
 		t.Fatalf("deployed files: %d %v", len(files), err)
 	}
 	if b, ok := h.VPS.File("/opt/proxier/vless-xhttp/compose.yaml"); !ok || !strings.Contains(string(b), "services:") {
-		t.Fatalf("the stack is not on the server")
+		t.Fatal("the stack is not on the server")
 	}
-	// The endpoints, with display names and a connection URI that works.
-	eps, err := store.Endpoints(bg, h.App.DB.R, id)
-	if err != nil || len(eps) != 1 || eps[0].Key != "main" || eps[0].DisplayName != "🇳🇱 Netherlands 1" || eps[0].Port != 443 || eps[0].Host != srv.ProxyHostname {
+	if eps, err := store.Endpoints(bg, h.App.DB.R, id); err != nil || len(eps) != 1 || eps[0].Key != "main" || eps[0].DisplayName != "🇳🇱 Netherlands 1" || eps[0].Port != 443 || eps[0].Host != srv.ProxyHostname {
 		t.Fatalf("endpoints: %+v %v", eps, err)
 	}
-	// server.activated carries the proxy test's timings, not forced.
 	ev := h.Events("server.activated")
-	if len(ev) != 1 || ev[0].Payload["forced"] != false || ev[0].Actor != "job:"+strconv.FormatInt(h.Job(id).ID, 10) {
+	if len(ev) != 1 || ev[0].Payload["forced"] != false || ev[0].Actor != "job:"+strconv.FormatInt(j.ID, 10) {
 		t.Fatalf("activated events: %+v", ev)
 	}
 	if pt, _ := ev[0].Payload["proxy_test"].(map[string]any); pt["main"] == nil {
 		t.Fatalf("no proxy test timings: %+v", ev[0].Payload)
 	}
-	// Proxier's key is the way in now, and the SSH host key was pinned once.
-	if h.VPS.Hardened() != true {
-		t.Error("sshd was not hardened")
+	if !h.VPS.Hardened() || !h.VPS.BBR() || len(h.Events("ssh.host_key_pinned")) != 1 {
+		t.Errorf("hardened=%v bbr=%v pinned=%d", h.VPS.Hardened(), h.VPS.BBR(), len(h.Events("ssh.host_key_pinned")))
 	}
 	if allowed, on := h.VPS.Firewall(); !on || strings.Join(allowed, " ") != fmt.Sprintf("%d/tcp 80/tcp 443/tcp", h.Form().SSHPort) {
 		t.Errorf("firewall %v on=%v", allowed, on)
 	}
-	if n := len(h.Events("ssh.host_key_pinned")); n != 1 {
-		t.Errorf("%d host keys pinned", n)
+	// Job steps and remote install order.
+	steps, err := h.App.Jobs.Steps(bg, j.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !h.VPS.BBR() {
-		t.Error("TCP BBR is not on")
+	var names []string
+	for _, s := range steps {
+		names = append(names, s.Name)
 	}
-}
-
-func TestKernelWithoutBBR(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.NoBBR = true
-	id := h.Create(h.Form())
-	h.Drain()
-	active(t, h, id)
-	if log := h.Log(h.Job(id).ID); !strings.Contains(log, "The kernel has no TCP BBR: TCP stays on cubic") {
-		t.Errorf("no warning:\n%s", log)
+	if got := strings.Join(names, " "); got != "preflight install-access base-bootstrap dns generated-values upload-files install endpoints self-check smoke-test activate" {
+		t.Fatalf("job steps: %s", got)
 	}
-	if h.VPS.BBR() {
-		t.Error("BBR is on")
+	count := map[remote.Op]int{}
+	var order []remote.Op
+	for _, op := range h.VPS.Ops() {
+		count[op]++
+		switch op {
+		case remote.OpRun, remote.OpComposePull, remote.OpComposeUp:
+			order = append(order, op)
+		case remote.OpHTTP:
+			if len(order) == 3 {
+				order = append(order, op)
+			}
+		}
 	}
-}
-
-func TestWrongRootPassword(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	f := h.Form()
-	f.RootPassword = "not-the-password"
-	id := h.Create(f)
-	h.Drain()
-	failed(t, h, id, "preflight", "authentication failed")
-	if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got != "not-the-password" {
-		t.Fatalf("the password is not kept for the retry: %q", got)
-	}
-	// Retry asks for it again; without one nothing happens.
-	_, err := h.Mod.Provision.Retry(bg, id, "", false, "admin")
-	if fe := refused(t, err); fe["root_password"].Key != "servers.err.password_required" {
-		t.Fatalf("errors: %+v", fe)
-	}
-	if h.Server(id).State != "failed" {
-		t.Fatal("a refused retry changed the server")
-	}
-	retry(t, h, id, serverstest.DefaultRootPassword, false)
-	active(t, h, id)
-}
-
-func TestUnreachableAtPreflight(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.Close()
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "preflight", "")
-	if len(h.CF.Calls()) != 0 {
-		t.Errorf("DNS was touched: %v", h.CF.Calls())
-	}
-	if recs, _ := store.DNSRecords(bg, h.App.DB.R, id); len(recs) != 0 {
-		t.Errorf("DNS records stored: %+v", recs)
+	if count[remote.OpApt] != 1 || count[remote.OpPrepareDirs] != 1 || fmt.Sprint(order) != fmt.Sprint([]remote.Op{remote.OpRun, remote.OpComposePull, remote.OpComposeUp, remote.OpHTTP}) {
+		t.Errorf("apt=%d upload=%d order=%v", count[remote.OpApt], count[remote.OpPrepareDirs], order)
 	}
 }
 
-func TestPortInUse(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.PortsInUse[443] = "nginx (pid 812)"
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "preflight", "port 443 is in use by nginx (pid 812)")
-	if exists, _ := h.VPS.HasUser("proxier"); exists {
-		t.Error("preflight changed the server")
+func TestProvisionVariants(t *testing.T) {
+	const oldKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD old-key"
+	for _, c := range []struct {
+		name  string
+		setup func(*testing.T, *serverstest.Harness, *provision.Form)
+		check func(*testing.T, *serverstest.Harness, int64)
+	}{
+		{
+			name:  "no BBR",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.NoBBR = true },
+			check: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if h.VPS.BBR() || !strings.Contains(h.Log(h.Job(id).ID), "The kernel has no TCP BBR: TCP stays on cubic") {
+					t.Fatalf("bbr=%v log=%s", h.VPS.BBR(), h.Log(h.Job(id).ID))
+				}
+			},
+		},
+		{
+			name:  "docker already installed",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.Docker = true },
+			check: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if h.VPS.HasOp(remote.OpDockerInstall) || !strings.Contains(h.Log(h.Job(id).ID), "Docker already installed, skipped") {
+					t.Fatalf("docker install ran or missing log")
+				}
+			},
+		},
+		{
+			name: "existing deploy user reused",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) {
+				h.VPS.AddUser("proxier", oldKey)
+				h.VPS.SetSudoers("# old\nproxier ALL=(ALL) ALL\n")
+			},
+			check: func(t *testing.T, h *serverstest.Harness, _ int64) {
+				if exists, locked := h.VPS.HasUser("proxier"); !exists || !locked {
+					t.Errorf("user exists=%v locked=%v", exists, locked)
+				}
+				if h.VPS.Sudoers() != remote.SudoersLine {
+					t.Errorf("sudoers %q", h.VPS.Sudoers())
+				}
+				line, _, _ := h.App.SSH.PublicKey(bg)
+				if keys := h.VPS.AuthorizedKeys("proxier"); len(keys) != 2 || keys[0] != oldKey || keys[1] != line {
+					t.Fatalf("keys: %v", keys)
+				}
+			},
+		},
+		{
+			name: "personal keys installed",
+			setup: func(t *testing.T, h *serverstest.Harness, _ *provision.Form) {
+				pub, _, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sshPub, _ := ssh.NewPublicKey(pub)
+				personal := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " me@laptop"
+				if err := h.App.Settings.Set(bg, "admin", "ssh", map[string]string{"ssh.personal_keys": personal + "\n"}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			check: func(t *testing.T, h *serverstest.Harness, _ int64) {
+				line, _, _ := h.App.SSH.PublicKey(bg)
+				keys := h.VPS.AuthorizedKeys("proxier")
+				if len(keys) != 2 || keys[0] != line || !strings.HasSuffix(keys[1], " me@laptop") {
+					t.Fatalf("keys: %q", keys)
+				}
+			},
+		},
+		{
+			name: "key access deploy-only",
+			setup: func(t *testing.T, h *serverstest.Harness, f *provision.Form) {
+				authorizeProxier(t, h, "root")
+				f.RootPassword, f.AccessMode, f.SSHUser, f.Setup = "", store.AccessKey, "root", store.SetupMinimal
+			},
+			check: func(t *testing.T, h *serverstest.Harness, id int64) {
+				srv := h.Server(id)
+				if !srv.KeyAccess() || srv.LoginUser() != "root" || !srv.MinimalSetup() || !h.VPS.Docker {
+					t.Fatalf("srv=%+v docker=%v", srv, h.VPS.Docker)
+				}
+				if exists, _ := h.VPS.HasUser(remote.DeployUser); exists || h.VPS.Hardened() || h.VPS.SSHDDropin() != "" || h.VPS.BBR() {
+					t.Fatal("deploy-only touched access or hardening")
+				}
+				if allowed, on := h.VPS.Firewall(); on || len(allowed) > 0 {
+					t.Errorf("firewall %v on=%v", allowed, on)
+				}
+				if b, ok := h.VPS.File("/opt/proxier/vless-xhttp/compose.yaml"); !ok || !strings.Contains(string(b), "services:") {
+					t.Error("stack missing")
+				}
+				job, err := h.Mod.Deploy.Apply(bg, id, deploy.Target{Force: true}, "", "admin")
+				if err != nil {
+					t.Fatalf("redeploy: %v", err)
+				}
+				h.Drain()
+				h.MustJobState(job, jobs.Succeeded)
+				for _, cmd := range h.VPS.Commands() {
+					if strings.HasPrefix(cmd, remote.DeployUser+":") {
+						t.Fatalf("logged in as %s: %s", remote.DeployUser, cmd)
+					}
+				}
+			},
+		},
+		{
+			name: "key access full setup as sudo user",
+			setup: func(t *testing.T, h *serverstest.Harness, f *provision.Form) {
+				authorizeProxier(t, h, "deploy")
+				h.VPS.AddUser("deploy")
+				h.VPS.SetSudoers("deploy ALL=(ALL) NOPASSWD:ALL\n")
+				f.RootPassword, f.AccessMode, f.SSHUser, f.Setup = "", store.AccessKey, "deploy", store.SetupFull
+			},
+			check: func(t *testing.T, h *serverstest.Harness, _ int64) {
+				if !h.VPS.Hardened() {
+					t.Error("sshd not hardened")
+				}
+				if allowed, on := h.VPS.Firewall(); !on || strings.Join(allowed, " ") != fmt.Sprintf("%d/tcp 80/tcp 443/tcp", h.Form().SSHPort) {
+					t.Errorf("firewall %v on=%v", allowed, on)
+				}
+				for _, cmd := range h.VPS.Commands() {
+					if strings.HasPrefix(cmd, "root:") || strings.HasPrefix(cmd, remote.DeployUser+":") {
+						t.Fatalf("switched account: %s", cmd)
+					}
+				}
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := serverstest.NewHarness(t, serverstest.StubProxy())
+			f := h.Form()
+			c.setup(t, h, &f)
+			id := h.Create(f)
+			h.Drain()
+			active(t, h, id)
+			c.check(t, h, id)
+		})
 	}
 }
 
-func TestUnsupportedOS(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.OS = "ubuntu-20.04"
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "preflight", "ubuntu-20.04")
-	h.VPS.OS, h.VPS.Arch = "debian-12", "riscv64"
-	retry(t, h, id, serverstest.DefaultRootPassword, false)
-	failed(t, h, id, "preflight", "riscv64")
-}
-
-func TestKeyLoginFailsAfterInstall(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.BreakAuthorizedKeys = true
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install-access", "key login as proxier failed")
-	if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got != serverstest.DefaultRootPassword {
-		t.Fatalf("the password was not kept: %q", got)
+func TestProvisionFailures(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(*testing.T, *serverstest.Harness, *provision.Form)
+		step  string
+		want  string
+		after func(*testing.T, *serverstest.Harness, int64)
+	}{
+		{
+			name:  "wrong root password",
+			setup: func(_ *testing.T, _ *serverstest.Harness, f *provision.Form) { f.RootPassword = "not-the-password" },
+			step:  "preflight", want: "authentication failed",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got != "not-the-password" {
+					t.Fatalf("password not kept: %q", got)
+				}
+				if _, err := h.Mod.Provision.Retry(bg, id, "", false, "admin"); refused(t, err)["root_password"].Key != "servers.err.password_required" || h.Server(id).State != "failed" {
+					t.Fatal("empty retry should be refused without state change")
+				}
+				retry(t, h, id, serverstest.DefaultRootPassword, false)
+				active(t, h, id)
+			},
+		},
+		{
+			name:  "unreachable at preflight",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.Close() },
+			step:  "preflight",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if recs, _ := store.DNSRecords(bg, h.App.DB.R, id); len(h.CF.Calls()) != 0 || len(recs) != 0 {
+					t.Fatalf("DNS touched: cf=%v recs=%+v", h.CF.Calls(), recs)
+				}
+			},
+		},
+		{
+			name: "port in use",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) {
+				h.VPS.PortsInUse[443] = "nginx (pid 812)"
+			},
+			step: "preflight", want: "port 443 is in use by nginx (pid 812)",
+			after: func(t *testing.T, h *serverstest.Harness, _ int64) {
+				if exists, _ := h.VPS.HasUser("proxier"); exists {
+					t.Error("preflight changed the server")
+				}
+			},
+		},
+		{
+			name:  "unsupported OS and arch",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.OS = "ubuntu-20.04" },
+			step:  "preflight", want: "ubuntu-20.04",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				h.VPS.OS, h.VPS.Arch = "debian-12", "riscv64"
+				retry(t, h, id, serverstest.DefaultRootPassword, false)
+				failed(t, h, id, "preflight", "riscv64")
+			},
+		},
+		{
+			name:  "key login fails after install",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.BreakAuthorizedKeys = true },
+			step:  "install-access", want: "key login as proxier failed",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got != serverstest.DefaultRootPassword {
+					t.Fatalf("password not kept: %q", got)
+				}
+				h.VPS.BreakAuthorizedKeys = false
+				h.VPS.AddUser("proxier")
+				retry(t, h, id, serverstest.DefaultRootPassword, false)
+				active(t, h, id)
+			},
+		},
+		{
+			name: "bad sudoers not installed",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) {
+				h.VPS.VisudoFails = true
+				h.VPS.SetSudoers("# the original\n")
+			},
+			step: "install-access", want: "visudo",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if h.VPS.Sudoers() != "# the original\n" || h.JobSecrets(h.Job(id).ID)["root_password"] != serverstest.DefaultRootPassword {
+					t.Fatalf("sudoers=%q secret=%v", h.VPS.Sudoers(), h.JobSecrets(h.Job(id).ID))
+				}
+			},
+		},
+		{
+			name:  "sudo requires tty",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.RequireTTY = true },
+			step:  "install-access", want: "a terminal is required",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if h.JobSecrets(h.Job(id).ID)["root_password"] == "" {
+					t.Error("password erased though sudo failed")
+				}
+			},
+		},
+		{
+			name:  "certbot rate limited and activate anyway refused",
+			setup: func(_ *testing.T, h *serverstest.Harness, _ *provision.Form) { h.VPS.CertbotRateLimited = true },
+			step:  "install", want: "too many certificates",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if err := h.Mod.Provision.ActivateAnyway(bg, id, "admin"); err != provision.ErrNotAllowed || h.Server(id).State != "failed" {
+					t.Fatalf("ActivateAnyway err=%v state=%s", err, h.Server(id).State)
+				}
+			},
+		},
+		{
+			name: "missing endpoints fails before connecting",
+			setup: func(t *testing.T, h *serverstest.Harness, _ *provision.Form) {
+				h.PublishVersion(func(files map[string][]byte) {
+					raw := string(files["manifest.yaml"])
+					start := strings.Index(raw, "endpoints:")
+					end := strings.Index(raw[start:], "checks:")
+					files["manifest.yaml"] = []byte(raw[:start] + "endpoints: []\n\n" + raw[start+end:])
+				}, true)
+			},
+			step: "preflight", want: "the template declares no endpoint",
+			after: func(t *testing.T, h *serverstest.Harness, _ int64) {
+				if len(h.VPS.Commands()) != 0 {
+					t.Fatal("invalid template reached the server")
+				}
+			},
+		},
+		{
+			name: "key access without the key",
+			setup: func(_ *testing.T, _ *serverstest.Harness, f *provision.Form) {
+				f.RootPassword, f.AccessMode, f.SSHUser, f.Setup = "", store.AccessKey, "root", store.SetupMinimal
+			},
+			step: "preflight", want: "refused Proxier's key for root",
+			after: func(t *testing.T, h *serverstest.Harness, id int64) {
+				if provision.NeedsPassword(h.Server(id)) {
+					t.Error("key-access retry should not ask for password")
+				}
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := serverstest.NewHarness(t, serverstest.StubProxy())
+			f := h.Form()
+			c.setup(t, h, &f)
+			id := h.Create(f)
+			h.Drain()
+			failed(t, h, id, c.step, c.want)
+			if c.after != nil {
+				c.after(t, h, id)
+			}
+		})
 	}
-	// Fixed on the server, Retry (with the password) goes through.
-	h.VPS.BreakAuthorizedKeys = false
-	h.VPS.AddUser("proxier") // starts the file over, as an admin fixing the permissions would
-	retry(t, h, id, serverstest.DefaultRootPassword, false)
-	active(t, h, id)
 }
 
 func TestSSHDChangeIsRolledBack(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.VPS.BreakKeyLoginAfterSSHD = true
 	id := h.Create(h.Form())
 	h.Drain()
@@ -209,211 +424,109 @@ func TestSSHDChangeIsRolledBack(t *testing.T) {
 	if h.VPS.SSHDDropin() != "" || h.VPS.Hardened() {
 		t.Fatal("the drop-in is still there")
 	}
-	// Proxier can still log in.
-	c, err := h.App.SSH.Connect(bg, sshx.Target{Hop: sshx.Hop{Address: h.VPS.Addr, User: "proxier", Subject: "server:" + strconv.FormatInt(id, 10)}}, nil)
-	if err != nil {
-		t.Fatalf("Proxier is locked out: %v", err)
+	sub := "server:" + strconv.FormatInt(id, 10)
+	for _, hop := range []sshx.Hop{
+		{Address: h.VPS.Addr, User: "proxier", Subject: sub},
+		{Address: h.VPS.Addr, User: "root", Password: serverstest.DefaultRootPassword, Subject: sub},
+	} {
+		c, err := h.App.SSH.Connect(bg, sshx.Target{Hop: hop}, nil)
+		if err != nil {
+			t.Fatalf("login %s failed: %v", hop.User, err)
+		}
+		_ = c.Close()
 	}
-	_ = c.Close()
-	// The root password works again too, as before the change.
-	if _, err := h.App.SSH.Connect(bg, sshx.Target{Hop: sshx.Hop{Address: h.VPS.Addr, User: "root", Password: serverstest.DefaultRootPassword, Subject: "server:" + strconv.FormatInt(id, 10)}}, nil); err != nil {
-		t.Fatalf("the original configuration was not restored: %v", err)
-	}
-	// After the fault is gone the same job resumes and finishes.
 	h.VPS.BreakKeyLoginAfterSSHD = false
 	retry(t, h, id, "", false)
 	active(t, h, id)
 	if !h.VPS.Hardened() {
-		t.Error("sshd is not hardened after the retry")
-	}
-}
-
-func TestDockerAlreadyInstalled(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.Docker = true
-	id := h.Create(h.Form())
-	h.Drain()
-	active(t, h, id)
-	if log := h.Log(h.Job(id).ID); !strings.Contains(log, "Docker already installed, skipped") {
-		t.Errorf("the skip is not logged:\n%s", log)
-	}
-	for _, c := range h.VPS.Commands() {
-		if call, ok := remote.Parse(strings.SplitN(c, ": ", 2)[1]); ok && call.Op == remote.OpDockerInstall {
-			t.Error("Docker was installed again")
-		}
-	}
-}
-
-func TestExistingDeployUserIsReused(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	const old = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD old-key"
-	h.VPS.AddUser("proxier", old)
-	h.VPS.SetSudoers("# written by an earlier attempt\nproxier ALL=(ALL) ALL\n")
-	id := h.Create(h.Form())
-	h.Drain()
-	active(t, h, id)
-	if exists, locked := h.VPS.HasUser("proxier"); !exists || !locked {
-		t.Errorf("user exists=%v locked=%v", exists, locked)
-	}
-	if h.VPS.Sudoers() != remote.SudoersLine {
-		t.Errorf("sudoers %q was not rewritten", h.VPS.Sudoers())
-	}
-	keys := h.VPS.AuthorizedKeys("proxier")
-	if len(keys) != 2 || keys[0] != old {
-		t.Fatalf("keys: %v", keys)
-	}
-	line, _, _ := h.App.SSH.PublicKey(bg)
-	if keys[1] != line {
-		t.Errorf("Proxier's key: %q", keys[1])
-	}
-}
-
-func TestBadSudoersIsNotInstalled(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.VisudoFails = true
-	h.VPS.SetSudoers("# the original\n")
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install-access", "visudo")
-	if h.VPS.Sudoers() != "# the original\n" {
-		t.Errorf("the original sudoers was touched: %q", h.VPS.Sudoers())
-	}
-	if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got != serverstest.DefaultRootPassword {
-		t.Errorf("the password was not kept: %q", got)
-	}
-}
-
-func TestSudoRequiresTTY(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.RequireTTY = true
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install-access", "a terminal is required")
-	if got := h.JobSecrets(h.Job(id).ID)["root_password"]; got == "" {
-		t.Error("the password was erased though sudo does not work")
+		t.Error("sshd is not hardened after retry")
 	}
 }
 
 func TestRootPasswordIsErased(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.DockerInstallFails = true // stops the job after install-access
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
+	h.VPS.DockerInstallFails = true
 	id := h.Create(h.Form())
 	h.Drain()
 	failed(t, h, id, "base-bootstrap", "")
 	jobID := h.Job(id).ID
 	if got := h.JobSecrets(jobID); len(got) != 0 {
-		t.Fatalf("the password is still stored: %v", got)
+		t.Fatalf("password still stored: %v", got)
 	}
 	pw := serverstest.DefaultRootPassword
 	var dump strings.Builder
 	dump.WriteString(h.Log(jobID))
-	for _, q := range []string{`SELECT payload FROM jobs`, `SELECT payload FROM events`, `SELECT message FROM job_log`, `SELECT failed_error FROM servers_servers`, `SELECT params FROM servers_servers`} {
+	for _, q := range []string{`SELECT payload FROM jobs`, `SELECT payload FROM events`, `SELECT text FROM job_log_lines`, `SELECT failed_error FROM servers_servers`, `SELECT params FROM servers_servers`} {
 		var col []string
-		if err := h.App.DB.R.Select(&col, q); err != nil && !strings.Contains(err.Error(), "no such") {
+		if err := h.App.DB.R.Select(&col, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 		dump.WriteString(strings.Join(col, "\n"))
 	}
 	if strings.Contains(dump.String(), pw) {
-		t.Fatal("the root password appears in the job log, a payload, an event or the server row")
+		t.Fatal("root password leaked into DB or log")
 	}
 	for _, c := range h.VPS.Commands() {
 		if strings.Contains(c, pw) {
-			t.Fatalf("the password was sent as part of a command: %s", c)
+			t.Fatalf("password sent in command: %s", c)
 		}
 	}
-	// A retry after install-access does not ask for it.
 	h.VPS.DockerInstallFails = false
 	retry(t, h, id, "", false)
 	active(t, h, id)
 }
 
-func TestPersonalKeysInstalled(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	personal := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " me@laptop"
-	if err := h.App.Settings.Set(bg, "admin", "ssh", map[string]string{"ssh.personal_keys": personal + "\n"}); err != nil {
-		t.Fatal(err)
-	}
-	id := h.Create(h.Form())
-	h.Drain()
-	active(t, h, id)
-	keys := h.VPS.AuthorizedKeys("proxier")
-	line, _, _ := h.App.SSH.PublicKey(bg)
-	if len(keys) != 2 || keys[0] != line || keys[1] != personal {
-		t.Fatalf("keys on the server: %q", keys)
-	}
-}
-
 func TestDNSConflictThenOverwrite(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	host := "nl-1.hosts.proxier.test"
-	h.CF.AddRecord("proxier.test", host, "203.0.113.9", "")
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
+	h.CF.AddRecord("proxier.test", "nl-1.hosts.proxier.test", "203.0.113.9", "")
 	id := h.Create(h.Form())
 	h.Drain()
 	failed(t, h, id, "dns", "203.0.113.9")
 	if recs := h.CF.Records("proxier.test"); len(recs) != 1 || recs[0].Content != "203.0.113.9" {
-		t.Fatalf("the foreign record was touched: %+v", recs)
+		t.Fatalf("foreign record touched: %+v", recs)
 	}
-	// Retrying without Overwrite stops at the same place.
 	retry(t, h, id, "", false)
 	failed(t, h, id, "dns", "203.0.113.9")
-	// Overwrite is the admin's explicit choice.
 	retry(t, h, id, "", true)
 	active(t, h, id)
-	recs := h.CF.Records("proxier.test")
-	if len(recs) != 1 || recs[0].Content != "127.0.0.1" || recs[0].Comment != "proxier:nl-1" {
-		t.Fatalf("records after the overwrite: %+v", recs)
+	if recs := h.CF.Records("proxier.test"); len(recs) != 1 || recs[0].Content != "127.0.0.1" || recs[0].Comment != "proxier:nl-1" {
+		t.Fatalf("records after overwrite: %+v", recs)
 	}
 }
 
 func TestDNSWaitTimeoutThenRetry(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.HideDNS(true)
 	h.Mod.Waiter.Timeout = 50e6
 	id := h.Create(h.Form())
 	h.Drain()
 	failed(t, h, id, "dns", "not visible")
-	if n := len(h.CF.Records("proxier.test")); n != 1 {
-		t.Fatalf("%d records", n)
+	if len(h.CF.Records("proxier.test")) != 1 {
+		t.Fatalf("cf records: %d", len(h.CF.Records("proxier.test")))
 	}
 	h.HideDNS(false)
 	retry(t, h, id, "", false)
 	active(t, h, id)
-	if n := len(h.CF.Records("proxier.test")); n != 1 {
-		t.Fatalf("a retry made %d records", n)
+	if recs, _ := store.DNSRecords(bg, h.App.DB.R, id); len(h.CF.Records("proxier.test")) != 1 || len(recs) != 1 {
+		t.Fatalf("duplicate records: cf=%d stored=%d", len(h.CF.Records("proxier.test")), len(recs))
 	}
-	if recs, _ := store.DNSRecords(bg, h.App.DB.R, id); len(recs) != 1 {
-		t.Fatalf("%d stored records", len(recs))
-	}
-	// The retry resumed at DNS: the steps before it were not run again.
 	steps, _ := h.App.Jobs.Steps(bg, h.Job(id).ID)
 	if steps[0].CarriedFrom == 0 || steps[1].CarriedFrom == 0 || steps[2].CarriedFrom == 0 || steps[3].CarriedFrom != 0 {
 		t.Fatalf("steps: %+v", steps)
 	}
 }
 
-// The resolvers are asked only once the zone's nameservers serve the record;
-// with port 53 to them dropped, provisioning pauses instead and goes on.
 func TestDNSWaitAsksTheNameserversFirst(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	id := h.Provisioned()
 	active(t, h, id)
 	log := h.Log(h.Job(id).ID)
 	ns := strings.Index(log, "proxier.test's nameservers (ns.fake) answer 127.0.0.1")
 	cf := strings.Index(log, "Cloudflare (doh) answered 127.0.0.1")
 	if ns < 0 || cf < ns {
-		t.Fatalf("the nameservers should be asked first:\n%s", log)
+		t.Fatalf("nameservers should be asked first:\n%s", log)
 	}
-
-	h = serverstest.NewHarness(t)
+	h = serverstest.NewHarness(t, serverstest.StubProxy())
 	h.NameserversDown(true)
 	id = h.Provisioned()
 	active(t, h, id)
@@ -422,24 +535,11 @@ func TestDNSWaitAsksTheNameserversFirst(t *testing.T) {
 	}
 }
 
-func TestCertbotRateLimited(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.CertbotRateLimited = true
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install", "too many certificates")
-	// Activate anyway is for the smoke test only.
-	if err := h.Mod.Provision.ActivateAnyway(bg, id, "admin"); err == nil {
-		t.Fatal("Activate anyway worked after an install failure")
-	}
-}
-
 func TestResumeAtBaseBootstrap(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	reached, release := h.VPS.Hold(remote.OpDockerInstall)
 	id := h.Create(h.Form())
 	<-reached
-	// The process stops in the middle of "Install Docker".
 	h.StopJobs()
 	if st := h.Job(id).State; st != jobs.Interrupted {
 		t.Fatalf("job %s, want interrupted", st)
@@ -448,15 +548,8 @@ func TestResumeAtBaseBootstrap(t *testing.T) {
 	h.StartJobs()
 	h.Drain()
 	active(t, h, id)
-	// Running the step again was harmless: one drop-in, no duplicate keys, ufw on.
-	if h.VPS.AptRuns() != 2 {
-		t.Errorf("apt ran %d times, want 2 (once before the stop, once on resume)", h.VPS.AptRuns())
-	}
-	if keys := h.VPS.AuthorizedKeys("proxier"); len(keys) != 1 {
-		t.Errorf("keys: %v", keys)
-	}
-	if h.VPS.SSHDDropin() != remote.SSHDDropin {
-		t.Errorf("drop-in %q", h.VPS.SSHDDropin())
+	if h.VPS.AptRuns() != 2 || len(h.VPS.AuthorizedKeys("proxier")) != 1 || h.VPS.SSHDDropin() != remote.SSHDDropin {
+		t.Errorf("apt=%d keys=%v dropin=%q", h.VPS.AptRuns(), h.VPS.AuthorizedKeys("proxier"), h.VPS.SSHDDropin())
 	}
 	steps, _ := h.App.Jobs.Steps(bg, h.Job(id).ID)
 	if steps[0].State != "succeeded" || steps[1].State != "succeeded" {
@@ -464,76 +557,44 @@ func TestResumeAtBaseBootstrap(t *testing.T) {
 	}
 }
 
-func TestSmokeTestStalls(t *testing.T) {
+func TestSmokeTestStallsAndActivateAnyway(t *testing.T) {
 	h := serverstest.NewHarness(t)
 	h.Proxy.SetMode(proxytest.StallAfter(16 << 10))
 	id := h.Create(h.Form())
 	h.Drain()
 	srv := failed(t, h, id, "smoke-test", "stalled")
-	if !strings.Contains(srv.FailedError, "the proxy test through main failed") {
-		t.Errorf("error %q", srv.FailedError)
+	if !strings.Contains(srv.FailedError, "the proxy test through main failed") || strings.Count(h.Log(h.Job(id).ID), "Proxy test through main, attempt") != 3 {
+		t.Fatalf("err=%q log=%s", srv.FailedError, h.Log(h.Job(id).ID))
 	}
-	log := h.Log(h.Job(id).ID)
-	if strings.Count(log, "Proxy test through main, attempt") != 3 {
-		t.Errorf("want 3 attempts:\n%s", log)
-	}
-	// Everything before the smoke test is in place, and the deployment is closed as failed.
 	if eps, _ := store.Endpoints(bg, h.App.DB.R, id); len(eps) != 1 {
 		t.Errorf("endpoints: %v", eps)
 	}
 	if dep, ok, _ := store.FailedDeployment(bg, h.App.DB.R, id, "provision"); !ok || dep.State != "failed" {
 		t.Errorf("deployment: %+v", dep)
 	}
-	// The event notifies (not cancelled).
-	ev := h.Events("server.provisioning_failed")
-	if len(ev) != 1 || ev[0].Payload["step"] != "smoke-test" || ev[0].Payload["cancelled"] != nil {
+	if ev := h.Events("server.provisioning_failed"); len(ev) != 1 || ev[0].Payload["step"] != "smoke-test" || ev[0].Payload["cancelled"] != nil {
 		t.Fatalf("events: %+v", ev)
 	}
-}
-
-func TestActivateAnyway(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.Proxy.SetMode(proxytest.StallAfter(16 << 10))
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "smoke-test", "stalled")
 	if err := h.Mod.Provision.ActivateAnyway(bg, id, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	srv := active(t, h, id)
+	srv = active(t, h, id)
 	if srv.Health != "unknown" || srv.FailedStep != "" || srv.FailedError != "" {
 		t.Fatalf("server: %+v", srv)
 	}
-	ev := h.Events("server.activated")
-	if len(ev) != 1 || ev[0].Payload["forced"] != true || ev[0].Actor != "admin" {
+	if ev := h.Events("server.activated"); len(ev) != 1 || ev[0].Payload["forced"] != true || ev[0].Actor != "admin" {
 		t.Fatalf("events: %+v", ev)
 	}
-	// The files the failed run deployed are the server's current files.
 	if cur, ok, _ := store.CurrentDeployment(bg, h.App.DB.R, id); !ok || cur.State != "succeeded" {
 		t.Fatalf("current deployment: %+v %v", cur, ok)
 	}
-	// Only once.
 	if err := h.Mod.Provision.ActivateAnyway(bg, id, "admin"); err == nil {
-		t.Error("an active server was activated again")
-	}
-}
-
-func TestActivateAnywayOnlyAfterSmokeTest(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.ComposeUpFails = "port is already allocated"
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install", "port is already allocated")
-	if err := h.Mod.Provision.ActivateAnyway(bg, id, "admin"); err != provision.ErrNotAllowed {
-		t.Fatalf("err = %v", err)
-	}
-	if h.Server(id).State != "failed" {
-		t.Error("the server changed")
+		t.Error("active server was activated again")
 	}
 }
 
 func TestCancelDuringDNS(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.HideDNS(true)
 	h.Mod.Waiter.Timeout = 60e9
 	id := h.Create(h.Form())
@@ -547,50 +608,58 @@ func TestCancelDuringDNS(t *testing.T) {
 		t.Fatalf("job %s", st)
 	}
 	failed(t, h, id, "dns", "cancelled")
-	if n := len(h.CF.Records("proxier.test")); n != 1 {
-		t.Errorf("the record must stay until retirement or retry: %d", n)
+	if len(h.CF.Records("proxier.test")) != 1 || h.Count(`SELECT count(*) FROM notifications`) != 0 {
+		t.Fatalf("cf=%d notifications=%d", len(h.CF.Records("proxier.test")), h.Count(`SELECT count(*) FROM notifications`))
 	}
-	ev := h.Events("server.provisioning_failed")
-	if len(ev) != 1 || ev[0].Payload["cancelled"] != true {
+	if ev := h.Events("server.provisioning_failed"); len(ev) != 1 || ev[0].Payload["cancelled"] != true {
 		t.Fatalf("events: %+v", ev)
 	}
-	// A cancelled failure never notifies.
-	var n int
-	if err := h.App.DB.R.Get(&n, `SELECT count(*) FROM notifications`); err != nil || n != 0 {
-		t.Errorf("%d notifications (%v)", n, err)
-	}
-	// Retry picks it up again.
 	h.HideDNS(false)
 	retry(t, h, id, "", false)
 	active(t, h, id)
 }
 
-func TestRetryKeepsVersion(t *testing.T) {
-	h := serverstest.NewHarness(t)
+func TestRetryKeepsVersionAndReopensDeployment(t *testing.T) {
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.VPS.ComposeUpFails = "port is already allocated"
 	id := h.Create(h.Form())
 	h.Drain()
 	failed(t, h, id, "install", "")
-	v2 := h.PublishVersion(func(files map[string][]byte) {
+	first, ok, _ := store.FailedDeployment(bg, h.App.DB.R, id, "provision")
+	if !ok || !first.Uploaded {
+		t.Fatalf("failed deployment: %+v", first)
+	}
+	if v2 := h.PublishVersion(func(files map[string][]byte) {
 		files["site/index.html"] = append(files["site/index.html"], []byte("<!-- version two -->")...)
-	}, true)
-	if v2 != 2 {
+	}, true); v2 != 2 {
 		t.Fatalf("published v%d", v2)
 	}
 	h.VPS.ComposeUpFails = ""
-	retry(t, h, id, "", false)
-	srv := active(t, h, id)
-	if srv.TemplateVersion != 1 {
-		t.Fatalf("the retry moved the server to v%d", srv.TemplateVersion)
+	newJob, err := h.Mod.Provision.Retry(bg, id, "", false, "admin")
+	if err != nil {
+		t.Fatal(err)
 	}
-	// And a new server gets the new default.
+	h.Drain()
+	if srv := active(t, h, id); srv.TemplateVersion != 1 {
+		t.Fatalf("retry moved server to v%d", srv.TemplateVersion)
+	}
 	if b, _ := h.VPS.File("/opt/proxier/vless-xhttp/site/index.html"); strings.Contains(string(b), "version two") {
-		t.Error("the retry deployed the new version")
+		t.Error("retry deployed v2")
+	}
+	var all []store.Deployment
+	if err := h.App.DB.R.Select(&all, `SELECT id, server_id, kind, state, uploaded, job_id FROM servers_deployments`); err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].ID != first.ID || all[0].State != "succeeded" || !all[0].Uploaded || all[0].JobID.Int64 != newJob {
+		t.Fatalf("deployments: %+v (new job %d)", all, newJob)
+	}
+	if cur, ok, _ := store.CurrentDeployment(bg, h.App.DB.R, id); !ok || cur.ID != first.ID {
+		t.Fatalf("current deployment: %+v", cur)
 	}
 }
 
 func TestProvisionLogIsRedacted(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.PublishVersion(func(files map[string][]byte) {
 		m := string(files["manifest.yaml"])
 		m = strings.Replace(m, "generated:", "  - key: api_secret\n    label: API secret\n    type: string\n    secret: true\n    required: false\n    sample: s3cret-sample\n\ngenerated:", 1)
@@ -598,7 +667,7 @@ func TestProvisionLogIsRedacted(t *testing.T) {
 		files["manifest.yaml"] = []byte(m)
 	}, true)
 	h.VPS.RunHooks["echo hunter2-api-secret"] = func(v *serverstest.VPS, dir string, out, _ io.Writer) int {
-		cfg, _ := v.File(dir + "/xray-config.json") // prints the generated uuid and path too
+		cfg, _ := v.File(dir + "/xray-config.json")
 		_, _ = out.Write([]byte("api secret is hunter2-api-secret\n" + string(cfg)))
 		return 0
 	}
@@ -608,89 +677,34 @@ func TestProvisionLogIsRedacted(t *testing.T) {
 	h.Drain()
 	active(t, h, id)
 	log := h.Log(h.Job(id).ID)
-	if !strings.Contains(log, "api secret is") {
-		t.Fatalf("the hook did not run:\n%s", log)
+	if !strings.Contains(log, "api secret is") || strings.Contains(log, "hunter2-api-secret") || !strings.Contains(log, jobs.Redacted) {
+		t.Fatalf("redaction failed:\n%s", log)
 	}
-	if strings.Contains(log, "hunter2-api-secret") {
-		t.Error("the secret parameter is in the log")
-	}
-	rows, _ := store.GeneratedValues(bg, h.App.DB.R, id)
-	if len(rows) != 3 {
+	if rows, _ := store.GeneratedValues(bg, h.App.DB.R, id); len(rows) != 3 {
 		t.Fatalf("%d generated values", len(rows))
 	}
 	eps, _ := store.Endpoints(bg, h.App.DB.R, id)
-	ep, err := openEndpoint(h, eps[0])
+	ep, err := sealed.OpenEndpoint(h.App.Vault, eps[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, secret := range []string{ep.Credential, ep.Params["path"]} {
 		if secret == "" || strings.Contains(log, secret) {
-			t.Errorf("generated value %q in the log", secret)
+			t.Errorf("generated value %q in log", secret)
 		}
-	}
-	if !strings.Contains(log, jobs.Redacted) {
-		t.Error("nothing was replaced by the redaction marker")
-	}
-}
-
-func TestRetryAfterAccessNeedsNoPassword(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.DockerInstallFails = true
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "base-bootstrap", "")
-	h.VPS.DockerInstallFails = false
-	// no password asked, none needed
-	if _, err := h.Mod.Provision.Retry(bg, id, "", false, "admin"); err != nil {
-		t.Fatalf("retry: %v", err)
-	}
-	h.Drain()
-	active(t, h, id)
-}
-
-func TestRetryReopensDeployment(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	h.VPS.ComposeUpFails = "port is already allocated"
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "install", "")
-	first, ok, _ := store.FailedDeployment(bg, h.App.DB.R, id, "provision")
-	if !ok || !first.Uploaded {
-		t.Fatalf("the failed run left %+v", first)
-	}
-	h.VPS.ComposeUpFails = ""
-	newJob, err := h.Mod.Provision.Retry(bg, id, "", false, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The deployment is running again for the new job before the job finishes.
-	h.Drain()
-	active(t, h, id)
-	var all []store.Deployment
-	if err := h.App.DB.R.Select(&all, `SELECT id, server_id, kind, state, uploaded, job_id FROM servers_deployments`); err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 1 || all[0].ID != first.ID || all[0].State != "succeeded" || !all[0].Uploaded || all[0].JobID.Int64 != newJob {
-		t.Fatalf("deployments: %+v (new job %d)", all, newJob)
-	}
-	cur, ok, _ := store.CurrentDeployment(bg, h.App.DB.R, id)
-	if !ok || cur.ID != first.ID {
-		t.Fatalf("current deployment: %+v", cur)
 	}
 }
 
 func TestInstallAccessResumesAfterPasswordErased(t *testing.T) {
-	h := serverstest.NewHarness(t)
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.VPS.DockerInstallFails = true
 	id := h.Create(h.Form())
 	h.Drain()
 	failed(t, h, id, "base-bootstrap", "")
 	jobID := h.Job(id).ID
 	if len(h.JobSecrets(jobID)) != 0 {
-		t.Fatal("the password is still stored")
+		t.Fatal("password still stored")
 	}
-	// As after a restart between the erasure and the end of install-access:
-	// the step is not done, the password is gone.
 	if _, err := h.App.DB.W.Exec(`UPDATE job_steps SET state = 'failed' WHERE job_id = ? AND name = 'install-access'`, jobID); err != nil {
 		t.Fatal(err)
 	}
@@ -698,181 +712,85 @@ func TestInstallAccessResumesAfterPasswordErased(t *testing.T) {
 	retry(t, h, id, "", false)
 	active(t, h, id)
 	if !strings.Contains(h.Log(h.Job(id).ID), "already in place") {
-		t.Errorf("install-access did not resume through the key login:\n%s", h.Log(h.Job(id).ID))
+		t.Errorf("install-access did not resume through key login:\n%s", h.Log(h.Job(id).ID))
 	}
 }
 
-func TestInstallStepsMapToJobSteps(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	id := h.Create(h.Form())
-	h.Drain()
-	active(t, h, id)
-	steps, err := h.App.Jobs.Steps(bg, h.Job(id).ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, s := range steps {
-		names = append(names, s.Name)
-	}
-	want := "preflight install-access base-bootstrap dns generated-values upload-files install endpoints self-check smoke-test activate"
-	if strings.Join(names, " ") != want {
-		t.Fatalf("job steps: %v", names)
-	}
-	// On the server: bootstrap and upload ran once each; then the install list in order.
-	count := map[remote.Op]int{}
-	var order []remote.Op
-	for _, c := range h.VPS.Commands() {
-		call, ok := remote.Parse(strings.SplitN(c, ": ", 2)[1])
-		if !ok {
-			continue
-		}
-		count[call.Op]++
-		switch call.Op {
-		case remote.OpRun, remote.OpComposePull, remote.OpComposeUp:
-			order = append(order, call.Op)
-		case remote.OpHTTP:
-			if len(order) == 3 { // the install's wait-http; later ones are the self-check's
-				order = append(order, call.Op)
+func TestSeparateSSHIP(t *testing.T) {
+	// Full lifecycle with IPv4 and IPv6 management addresses while primary IP is unreachable.
+	for _, management := range []string{"100.64.0.10", "fd7a:115c:a1e0::10"} {
+		t.Run(management, func(t *testing.T) {
+			h := serverstest.NewHarness(t, serverstest.StubProxy())
+			h.PublishVersion(func(files map[string][]byte) {
+				files["site/index.html"] = []byte(`service={{ .Server.IP }} ssh={{ .Server.SSHIP }} primary={{ (index .Addresses 0).IP }}`)
+			}, true)
+			f := h.Form()
+			f.SSHIP = " " + management + " "
+			h.Unreachable(f.IP, true)
+			id := h.Create(f)
+			h.Drain()
+			srv := active(t, h, id)
+			if srv.SSHIP != management || srv.IP != f.IP {
+				t.Fatalf("stored addresses: %+v", srv)
 			}
+			for _, rec := range h.CF.Records("proxier.test") {
+				if rec.Content != f.IP {
+					t.Fatalf("management IP leaked into DNS: %+v", rec)
+				}
+			}
+			if b, _ := h.VPS.File("/opt/proxier/vless-xhttp/site/index.html"); string(b) != "service="+f.IP+" ssh="+management+" primary="+f.IP {
+				t.Fatalf("rendered: %q", b)
+			}
+			target := deploy.Target{Force: true}
+			plan, err := h.Mod.Deploy.Plan(bg, id, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := h.Mod.Deploy.Apply(bg, id, target, plan.Hash, "admin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Drain()
+			h.MustJobState(jobID, jobs.Succeeded)
+			if _, err := h.Mod.Health.RunNow(bg, id, "admin"); err != nil {
+				t.Fatal(err)
+			}
+			h.Drain()
+			if checks, err := store.LatestResults(bg, h.App.DB.R, id, "self"); err != nil || len(checks) == 0 || !checks[0].OK {
+				t.Fatalf("self-check: %+v %v", checks, err)
+			}
+			const newPublic = "203.0.113.20"
+			h.Unreachable(newPublic, true)
+			if jobID, err = h.Mod.IPChange.Change(bg, id, ipchange.Form{IP: newPublic, Force: true}, "admin"); err != nil {
+				t.Fatal(err)
+			}
+			h.Drain()
+			h.MustJobState(jobID, jobs.Succeeded)
+			if got := h.Server(id); got.IP != newPublic || got.SSHIP != management {
+				t.Fatalf("IP change affected management: %+v", got)
+			}
+			if _, err := h.App.SSH.KnownHost(bg, net.JoinHostPort(management, strconv.Itoa(srv.SSHPort))); err != nil {
+				t.Fatalf("management host key forgotten: %v", err)
+			}
+			if _, err = h.Mod.Retire.Retire(bg, id, srv.Name, true, "admin"); err != nil {
+				t.Fatal(err)
+			}
+			h.Drain()
+			if got := h.Server(id); got.State != "retired" {
+				t.Fatalf("retirement did not use management IP: %+v", got)
+			}
+		})
+	}
+
+	// SSHIP equal to primary IP is stored empty so SSH follows IP changes.
+	t.Run("equal to primary IP stored empty", func(t *testing.T) {
+		h := serverstest.NewHarness(t, serverstest.StubProxy())
+		f := h.Form()
+		f.SSHIP = " " + f.IP + " "
+		id := h.Create(f)
+		h.Drain()
+		if srv := active(t, h, id); srv.SSHIP != "" || srv.ConnectIP() != f.IP {
+			t.Fatalf("ssh ip %q, connect IP %q", srv.SSHIP, srv.ConnectIP())
 		}
-	}
-	if count[remote.OpApt] != 1 || count[remote.OpPrepareDirs] != 1 {
-		t.Errorf("bootstrap ran %d times and the upload %d", count[remote.OpApt], count[remote.OpPrepareDirs])
-	}
-	if got := fmt.Sprint(order); got != fmt.Sprint([]remote.Op{remote.OpRun, remote.OpComposePull, remote.OpComposeUp, remote.OpHTTP}) {
-		t.Errorf("install order: %v", order)
-	}
-}
-
-func openEndpoint(h *serverstest.Harness, row store.EndpointRow) (endpoint.Endpoint, error) {
-	return sealed.OpenEndpoint(h.App.Vault, row)
-}
-
-func TestMissingEndpointsFailsBeforeConnecting(t *testing.T) {
-	h := serverstest.NewHarness(t, serverstest.StubProxy())
-	h.PublishVersion(func(files map[string][]byte) {
-		raw := string(files["manifest.yaml"])
-		start := strings.Index(raw, "endpoints:")
-		if start < 0 {
-			t.Fatal("missing endpoints section")
-		}
-		end := strings.Index(raw[start:], "checks:")
-		if end < 0 {
-			t.Fatal("missing checks section")
-		}
-		files["manifest.yaml"] = []byte(raw[:start] + "endpoints: []\n\n" + raw[start+end:])
-	}, true)
-	id := h.Create(h.Form())
-	h.Drain()
-	failed(t, h, id, "preflight", "the template declares no endpoint")
-	if len(h.VPS.Commands()) != 0 {
-		t.Fatal("invalid template reached the server")
-	}
-}
-
-// authorizeProxier puts Proxier's public key into user's authorized_keys, as
-// an admin who chose key access would.
-func authorizeProxier(t *testing.T, h *serverstest.Harness, user string) {
-	t.Helper()
-	line, _, err := h.App.SSH.PublicKey(bg)
-	if err != nil {
-		t.Fatalf("Proxier's public key: %v", err)
-	}
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
-	if err != nil {
-		t.Fatalf("parse Proxier's public key: %v", err)
-	}
-	h.VPS.AuthorizeKey(user, key)
-}
-
-func TestKeyAccessDeployOnly(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	authorizeProxier(t, h, "root")
-
-	f := h.Form()
-	f.RootPassword = ""
-	f.AccessMode, f.SSHUser, f.Setup = store.AccessKey, "root", store.SetupMinimal
-	id := h.Create(f)
-	h.Drain()
-
-	srv := active(t, h, id)
-	if !srv.KeyAccess() || srv.LoginUser() != "root" || !srv.MinimalSetup() {
-		t.Fatalf("server: access %q, user %q, setup %q", srv.AccessMode, srv.SSHUser, srv.Setup)
-	}
-	// Key access creates nothing on the machine for access.
-	if exists, _ := h.VPS.HasUser(remote.DeployUser); exists {
-		t.Error("the proxier user was created")
-	}
-	if h.VPS.Hardened() || h.VPS.SSHDDropin() != "" {
-		t.Error("sshd was hardened")
-	}
-	if allowed, on := h.VPS.Firewall(); on || len(allowed) > 0 {
-		t.Errorf("firewall %v on=%v", allowed, on)
-	}
-	if h.VPS.BBR() {
-		t.Error("TCP BBR was turned on")
-	}
-	// The stack is deployed all the same.
-	if !h.VPS.Docker {
-		t.Error("Docker was not installed")
-	}
-	if b, ok := h.VPS.File("/opt/proxier/vless-xhttp/compose.yaml"); !ok || !strings.Contains(string(b), "services:") {
-		t.Error("the stack is not on the server")
-	}
-
-	// A redeploy reaches the same account, without a root password.
-	job, err := h.Mod.Deploy.Apply(bg, id, deploy.Target{Force: true}, "", "admin")
-	if err != nil {
-		t.Fatalf("redeploy: %v", err)
-	}
-	h.Drain()
-	if j, err := h.App.Jobs.Job(bg, job); err != nil || j.State != jobs.Succeeded {
-		t.Fatalf("redeploy job %v %v\n%s", j.State, err, h.Log(job))
-	}
-	for _, cmd := range h.VPS.Commands() {
-		if strings.HasPrefix(cmd, remote.DeployUser+":") {
-			t.Fatalf("a redeploy logged in as %s: %s", remote.DeployUser, cmd)
-		}
-	}
-}
-
-func TestKeyAccessWithoutTheKey(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	f := h.Form()
-	f.RootPassword = ""
-	f.AccessMode, f.SSHUser, f.Setup = store.AccessKey, "root", store.SetupMinimal
-	id := h.Create(f)
-	h.Drain()
-
-	failed(t, h, id, "preflight", "refused Proxier's key for root")
-	if provision.NeedsPassword(h.Server(id)) {
-		t.Error("retry would ask for a root password on a key-access server")
-	}
-}
-
-func TestKeyAccessFullSetupAsSudoUser(t *testing.T) {
-	h := serverstest.NewHarness(t)
-	authorizeProxier(t, h, "deploy")
-	h.VPS.AddUser("deploy")
-	h.VPS.SetSudoers("deploy ALL=(ALL) NOPASSWD:ALL\n")
-
-	f := h.Form()
-	f.RootPassword = ""
-	f.AccessMode, f.SSHUser, f.Setup = store.AccessKey, "deploy", store.SetupFull
-	id := h.Create(f)
-	h.Drain()
-
-	active(t, h, id)
-	if !h.VPS.Hardened() {
-		t.Error("sshd was not hardened")
-	}
-	if allowed, on := h.VPS.Firewall(); !on || strings.Join(allowed, " ") != fmt.Sprintf("%d/tcp 80/tcp 443/tcp", f.SSHPort) {
-		t.Errorf("firewall %v on=%v", allowed, on)
-	}
-	for _, cmd := range h.VPS.Commands() {
-		if strings.HasPrefix(cmd, "root:") || strings.HasPrefix(cmd, remote.DeployUser+":") {
-			t.Fatalf("full setup switched account: %s", cmd)
-		}
-	}
+	})
 }

@@ -1,26 +1,14 @@
 package pages
 
 import (
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/modules/routing/lists"
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
+	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
-
-templ listCrumbs(id int64, name, last string) {
-	<nav class="crumbs" aria-label="Breadcrumb">
-		<a href={ templ.SafeURL(listsPath) }>{ i18n.T(ctx, "lists.title") }</a>
-		<span aria-hidden="true">/</span>
-		if last == "" {
-			<span>{ name }</span>
-		} else {
-			if id != 0 {
-				<a href={ templ.SafeURL(listHref(id)) }>{ name }</a>
-				<span aria-hidden="true">/</span>
-			}
-			<span>{ last }</span>
-		}
-	</nav>
-}
 
 templ targetsCell(ts []targetView) {
 	if len(ts) == 0 {
@@ -28,256 +16,307 @@ templ targetsCell(ts []targetView) {
 	} else {
 		<span class="col">
 			for _, t := range ts {
-				<span class="sm">
-					@ui.Status(t.Kind, t.Name)
-					<span class="subtle">{ " " + t.Word }</span>
-				</span>
+				<span class="sm">@ui.Status(t.Kind, t.Name)<span class="subtle">{ " " + t.Word }</span></span>
 			}
 		</span>
 	}
 }
 
-templ listsPage(s ui.Shell, v listsView) {
+templ listsPage(s ui.Shell, rows []listsEntry, line string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "lists.title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "lists.intro") }</p>
-			</div>
+		@ui.PageHead(ui.PageHeadView{Title: s.Title, Note: i18n.T(ctx, "lists.intro")}) {
 			<div class="actions">
 				@ui.ActionButton(ui.Action{ID: "lists.new", Label: "lists.new", Method: "GET", Href: listsPath + "/new", Key: "n", Kind: ui.Primary})
 				@ui.ActionButton(ui.Action{ID: "mtvpn.open", Label: "mtvpn.open", Method: "GET", Href: importPath})
 			</div>
-		</div>
+		}
 		<div class="tbl">
-			<div class="colhead rlist" aria-hidden="true">
-				<span>{ i18n.T(ctx, "lists.col.list") }</span>
-				<span>{ i18n.T(ctx, "lists.col.services") }</span>
-				<span>{ i18n.T(ctx, "lists.col.domains") }</span>
-				<span>{ i18n.T(ctx, "lists.col.targets") }</span>
-				<span>{ i18n.T(ctx, "lists.col.warnings") }</span>
-			</div>
-			for _, r := range v.Rows {
+			@colhead("rlist", "lists.col.list", "lists.col.services", "lists.col.domains", "lists.col.targets", "lists.col.warnings")
+			{{ loc := i18n.From(ctx) }}
+			for _, r := range rows {
 				<a href={ templ.SafeURL(listHref(r.ID)) } class="row rlist pc-row" data-row={ i64(r.ID) } data-href={ listHref(r.ID) } data-page-keys="e x" data-hint={ i18n.T(ctx, "lists.hints.row", i18n.Args{"name": r.Name}) }>
 					<span class="caret" aria-hidden="true">›</span>
 					<span class="col">
 						<span class="bold" title={ r.Name }>{ r.Name }</span>
-						if r.Sub != "" {
-							<span class="sm subtle">{ r.Sub }</span>
-						}
+						@optSpan("sm subtle", pick(r.Default, i18n.T(ctx, "lists.default_line"), r.Description))
 					</span>
-					<span class="subtle"><span class="pc-hide-s">{ r.Services }</span><span class="pc-show-s">{ r.ServicesN }</span></span>
-					<span class="subtle"><span class="pc-hide-s">{ r.Domains }</span><span class="pc-show-s">{ r.DomainsN }</span></span>
+					<span class="subtle"><span class="pc-hide-s">{ loc.Number(int64(r.Services)) }</span><span class="pc-show-s">{ loc.N("lists.services_n", int64(r.Services)) }</span></span>
+					<span class="subtle"><span class="pc-hide-s">{ loc.Number(int64(r.Domains)) }</span><span class="pc-show-s">{ loc.N("lists.domains_n", int64(r.Domains)) }</span></span>
 					@targetsCell(r.Targets)
-					if r.Warn != "" {
-						<span class="sm gold">▲ { r.Warn }</span>
+					if r.Warnings > 0 {
+						<span class="sm gold">▲ { loc.N("lists.warnings_n", int64(r.Warnings)) }</span>
 					} else {
 						<span class="sm muted">{ i18n.T(ctx, "lists.none") }</span>
 					}
 				</a>
 			}
 		</div>
-		<p class="pager">{ v.Line }</p>
+		@ui.Pager(line, "")
 	}
 }
 
-templ listFormPage(s ui.Shell, v listFormView, title string) {
+templ rlistPage(s ui.Shell, v listPageView) {
+	{{ l := v.Members.View.List }}
 	@ui.Layout(s) {
 		<div class="titleblock">
 			<div class="head">
-				if v.L.ID == 0 {
-					@listCrumbs(0, "", i18n.T(ctx, "lists.new"))
-				} else {
-					@listCrumbs(v.L.ID, v.L.Name, i18n.T(ctx, "lists.rename"))
+				@ui.Crumbs(listCrumbs(ctx, l.ID, l.Name, "")...)
+				<h1>{ l.Name }</h1>
+				<p class="subtle">{ v.Line }</p>
+				@optP("sm subtle", l.Description)
+			</div>
+			if v.Members.CanChange {
+				<div class="actions">
+					@ui.ActionButton(ui.Action{ID: "lists.add", Label: "lists.add", Method: "GET", Href: listHref(l.ID) + "/add", Key: "n", Kind: ui.Primary})
+				</div>
+			}
+		</div>
+		@optAlert("pine", "status", v.Band)
+		<div class="subcols">
+			<div class="col-l">@membersArea(v.Members)</div>
+			<div class="col-r">
+				@ui.Area(i18n.T(ctx, "lists.area.targets", i18n.Args{"n": len(v.Targets)}), "") {
+					@optP("subtle area-body", cond(len(v.Targets) == 0, i18n.T(ctx, "lists.targets.none", i18n.Args{"name": l.Name})))
+					for _, t := range v.Targets {
+						<div class="row target">
+							if t.Href != "" {
+								<a href={ templ.SafeURL(t.Href) }>@ui.Status(t.Kind, t.Name)</a>
+							} else {
+								@ui.Status(t.Kind, t.Name)
+							}
+							<span class="sm subtle">{ joinDot(t.Word, t.Note) }</span>
+						</div>
+					}
 				}
-				<h1>{ title }</h1>
+				@ui.Area(i18n.T(ctx, "lists.area.warnings", i18n.Args{"n": len(v.Warnings)}), "") {
+					@optP("subtle area-body", cond(len(v.Warnings) == 0, i18n.T(ctx, "lists.warnings.none")))
+					{{ loc := i18n.From(ctx) }}
+					for _, w := range v.Warnings {
+						<div class="row warn">
+							<span class="gold" aria-hidden="true">▲</span>
+							<span class="col">
+								<a href={ templ.SafeURL(w.Href) }>{ w.Text }</a>
+								@optSpan("sm subtle", cond(!w.At.IsZero(), loc.Ago(w.At)))
+							</span>
+						</div>
+					}
+				}
+				if v.Members.CanChange {
+					@listActions(l)
+				}
+				@ui.ActivityArea(i18n.T(ctx, "lists.area.activity"), i18n.T(ctx, "services.activity.none"), "/activity?subject=routing_list:"+i64(l.ID), i18n.T(ctx, "services.activity.all"), v.Activity)
 			</div>
 		</div>
-		<form method="post" action={ templ.SafeURL(listFormAction(v)) } class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			<div class="field">
-				<label for="list-name">{ i18n.T(ctx, "lists.field.name") }</label>
-				<input id="list-name" class="pc-inp" name="name" value={ v.Name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/>
-				if v.Errs["name"] != "" {
-					<p class="err" role="alert">{ v.Errs["name"] }</p>
-				}
-			</div>
-			<div class="field">
-				<label for="list-description">{ i18n.T(ctx, "lists.field.description") }</label>
-				<textarea id="list-description" class="pc-inp" name="description" rows="3" maxlength="1000" aria-invalid?={ v.Errs["description"] != "" }>{ v.Description }</textarea>
-				if v.Errs["description"] != "" {
-					<p class="err" role="alert">{ v.Errs["description"] }</p>
-				}
-			</div>
-			<div class="form-actions">
-				if v.L.ID == 0 {
-					<button type="submit" class="pc-btn pc-pri" data-action="lists.create">{ i18n.T(ctx, "lists.create") }</button>
-					<a href={ templ.SafeURL(listsPath) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-				} else {
-					<button type="submit" class="pc-btn pc-pri" data-action="lists.save">{ i18n.T(ctx, "lists.save") }</button>
-					<a href={ templ.SafeURL(listHref(v.L.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-				}
-			</div>
-		</form>
 	}
 }
 
-func listFormAction(v listFormView) string {
-	if v.L.ID == 0 {
-		return listsPath
+templ membersArea(v membersView) {
+	{{ l := v.View.List }}
+	@areaID("members-area", i18n.T(ctx, "lists.area.services"), i18n.T(ctx, "lists.area.services.note")) {
+		@optAlert("gold", "alert", cond(v.Stale, i18n.T(ctx, "lists.order.stale")))
+		if v.Undo != nil {
+			<div class="band pine undo" role="status">
+				<span class="col">
+					<span>{ v.Undo.Moved }</span>
+					<span class="sm">{ v.Undo.Owners }</span>
+					@optSpan("sm", v.Undo.Targets)
+				</span>
+				<form method="post" action={ templ.SafeURL(listHref(l.ID) + "/services/order") } hx-post={ listHref(l.ID) + "/services/order" } hx-target="#members-area" hx-swap="outerHTML" class="inline">
+					@ui.CSRFInput()
+					<input type="hidden" name="order" value={ v.Undo.Order }/>
+					<input type="hidden" name="expect" value={ v.Undo.Expect }/>
+					<button type="submit" class="pc-btn pc-sm" data-key="u" data-action="lists.undo">{ i18n.T(ctx, "lists.undo") } <span class="k">u</span></button>
+				</form>
+			</div>
+		}
+		if len(v.View.Members) == 0 {
+			<p class="subtle area-body">{ i18n.T(ctx, "lists.services.empty", i18n.Args{"name": l.Name}) }</p>
+			if v.CanChange {
+				<p class="area-body">
+					@ui.ActionButton(ui.Action{ID: "lists.add.empty", Label: "lists.add", Method: "GET", Href: listHref(l.ID) + "/add", Small: true})
+				</p>
+			}
+		} else {
+			{{ loc := i18n.From(ctx) }}
+			<div class="tbl" data-sortable?={ v.CanChange }>
+				for i, m := range v.View.Members {
+					{{ href, same, st := memberHref(ctx, m.Service), m.Owned.Count() == m.Owned.Total, v.States[m.Service.ID] }}
+					<div class="row member pc-row" data-row={ i64(m.Service.ID) } data-sort-id={ i64(m.Service.ID) } data-hint={ i18n.T(ctx, "lists.hints.member", i18n.Args{"tag": m.Service.Tag}) } { rowHref(href)... } data-cursor?={ m.Service.ID == v.Moved }>
+						<span class="caret" aria-hidden="true">›</span>
+						if v.CanChange {
+							<span class="handle" data-sort-handle aria-hidden="true" title={ i18n.T(ctx, "lists.drag") }>⋮⋮</span>
+						} else {
+							<span></span>
+						}
+						<span class="subtle">{ strconv.Itoa(m.Position) }</span>
+						<span class="col">
+							if href != "" {
+								<a href={ templ.SafeURL(href) } class="bold" title={ m.Service.Tag }>{ m.Service.Tag }</a>
+							} else {
+								<span class="bold" title={ m.Service.Tag }>{ m.Service.Tag }</span>
+							}
+							@optSpan("sm subtle seltext", cond(m.Service.Source != selector.Custom, m.Service.Selector))
+						</span>
+						<span class="hl" title={ i18n.T(ctx, "lists.owned_total") }>
+							{ loc.Number(int64(m.Owned.Count())) }
+							<span class={ templ.KV("muted", same), templ.KV("subtle", !same) }>/ { loc.Number(int64(m.Owned.Total)) }</span>
+						</span>
+						<span class="out sm subtle">{ string(m.Service.Source) } · @ui.Status(stateKind(st), stateWord(ctx, st))</span>
+						<span class="acts">
+							if v.CanChange {
+								@memberActs(l, m, i == 0, i == len(v.View.Members)-1)
+							}
+						</span>
+					</div>
+				}
+			</div>
+			if v.CanChange {
+				<form method="post" action={ templ.SafeURL(listHref(l.ID) + "/services/order") } data-sortable-form hx-post={ listHref(l.ID) + "/services/order" } hx-target="#members-area" hx-swap="outerHTML" class="hidden">
+					@ui.CSRFInput()
+					<input type="hidden" name="order" value={ v.OrderCSV }/>
+				</form>
+			}
+			<p class="sm subtle area-body">{ i18n.T(ctx, "lists.services.note") }</p>
+		}
 	}
-	return listHref(v.L.ID) + "/edit"
+}
+
+templ memberActs(l lists.List, m lists.Member, first, last bool) {
+	@listMoveButton(l.ID, m.Service.ID, "up", "K", "↑", i18n.T(ctx, "lists.move.up", i18n.Args{"tag": m.Service.Tag}), first)
+	@listMoveButton(l.ID, m.Service.ID, "down", "J", "↓", i18n.T(ctx, "lists.move.down", i18n.Args{"tag": m.Service.Tag}), last)
+	@ui.ActionButton(ui.Action{
+		ID: "lists.remove." + i64(m.Service.ID), Label: "lists.remove", Method: "POST", Small: true, Kind: ui.Ghost, Key: "x", RowOnly: true,
+		Href:    listHref(l.ID) + "/services/" + i64(m.Service.ID) + "/remove",
+		Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "lists.remove.title", i18n.Args{"tag": m.Service.Tag, "name": l.Name}), Body: i18n.T(ctx, "lists.remove.body", i18n.Args{"tag": m.Service.Tag, "name": l.Name})},
+	})
+}
+
+templ listMoveButton(list, sid int64, dir, key, glyph, label string, disabled bool) {
+	<form method="post" action={ templ.SafeURL(listHref(list) + "/services/" + i64(sid) + "/move") } hx-post={ listHref(list) + "/services/" + i64(sid) + "/move" } hx-target="#members-area" hx-swap="outerHTML" class="inline">
+		@ui.CSRFInput()
+		<input type="hidden" name="dir" value={ dir }/>
+		<button type="submit" class="pc-btn pc-sm" data-key={ key } data-row-only disabled?={ disabled } aria-label={ label }>{ glyph }</button>
+	</form>
+}
+
+templ listActions(l lists.List) {
+	{{ all, base := writesAll(ctx), listHref(l.ID) }}
+	@ui.Area(i18n.T(ctx, "lists.area.actions"), "") {
+		<div class="act-rows">
+			if all {
+				@ui.ActionRow(ui.Action{ID: "refresh.all", Label: "refresh.all", Method: "POST", Href: base + "/refresh", Small: true}, i18n.T(ctx, "refresh.all.note"))
+			}
+			@ui.ActionRow(ui.Action{ID: "lists.rename", Label: "lists.rename", Method: "GET", Href: base + "/edit", Small: true, Key: "e"}, i18n.T(ctx, "lists.rename.note"))
+			if !l.Default && all {
+				@ui.ActionRow(ui.Action{ID: "lists.make_default", Label: "lists.make_default", Method: "POST", Href: base + "/default", Small: true}, i18n.T(ctx, "lists.make_default.note"))
+			}
+			@ui.ActionRow(ui.Action{ID: "lists.delete", Label: "lists.delete", Method: "GET", Href: base + "/delete", Small: true, Kind: ui.Danger, Key: "x"}, i18n.T(ctx, pick(l.Default, "lists.delete.default", "lists.delete.note")))
+		</div>
+	}
+}
+
+templ listFormPage(s ui.Shell, l lists.List, name, desc string, errs map[string]string) {
+	{{ crumb, action, submit, submitID, cancel := i18n.T(ctx, "lists.new"), listsPath, i18n.T(ctx, "lists.create"), "lists.create", listsPath }}
+	{{ if l.ID != 0 { crumb, action, submit, submitID, cancel = i18n.T(ctx, "lists.rename"), listHref(l.ID)+"/edit", i18n.T(ctx, "lists.save"), "lists.save", listHref(l.ID) } }}
+	@ui.Layout(s) {
+		@pageHead(listCrumbs(ctx, l.ID, l.Name, crumb), s.Title, "")
+		@ui.PostForm(action, "form") {
+			@field("list-name", i18n.T(ctx, "lists.field.name"), errs["name"]) {
+				<input id="list-name" class="pc-inp" name="name" value={ name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ errs["name"] != "" }/>
+			}
+			@field("list-description", i18n.T(ctx, "lists.field.description"), errs["description"]) {
+				<textarea id="list-description" class="pc-inp" name="description" rows="3" maxlength="1000" aria-invalid?={ errs["description"] != "" }>{ desc }</textarea>
+			}
+			@ui.FormActions(submit, submitID, cancel, ui.Primary)
+		}
+	}
 }
 
 templ addToListPage(s ui.Shell, v addToListView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@listCrumbs(v.L.ID, v.L.Name, i18n.T(ctx, "lists.add"))
-				<h1>{ i18n.T(ctx, "lists.add.title", i18n.Args{"name": v.L.Name}) }</h1>
-				<p class="subtle">{ i18n.T(ctx, "lists.add.note") }</p>
-			</div>
-		</div>
-		if v.Err != "" {
-			@ui.Alert("love", "alert") {
-				{ v.Err }
-			}
-		}
+		@pageHead(listCrumbs(ctx, v.L.ID, v.L.Name, i18n.T(ctx, "lists.add")), s.Title, i18n.T(ctx, "lists.add.note"))
+		@optAlert("love", "alert", v.Err)
 		<form method="get" action={ templ.SafeURL(listHref(v.L.ID) + "/add") } class="inline-fields area-body" hx-get={ listHref(v.L.ID) + "/add" } hx-target="#pick-rows" hx-select="#pick-rows" hx-swap="outerHTML" hx-trigger="input changed delay:250ms from:find input, submit">
 			<input class="pc-inp" type="search" name="q" value={ v.Q } placeholder={ i18n.T(ctx, "lists.add.filter") } aria-label={ i18n.T(ctx, "lists.add.filter") } autocomplete="off" autofocus/>
 			<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "services.domains.apply") }</button>
 		</form>
-		<form method="post" action={ templ.SafeURL(listHref(v.L.ID) + "/services") } class="form wide">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+		@ui.PostForm(listHref(v.L.ID)+"/services", "form wide") {
 			<div id="pick-rows">
-				if len(v.Rows) == 0 {
-					<p class="subtle">{ i18n.T(ctx, "lists.add.none") }</p>
-				}
+				@optP("subtle", cond(len(v.Rows) == 0, i18n.T(ctx, "lists.add.none")))
+				{{ loc := i18n.From(ctx) }}
 				for _, r := range v.Rows {
+					{{ sel := sourceWord(ctx, r.Item) }}
 					<label class="row pick">
-						<input type="checkbox" name="service" value={ i64(r.ID) } checked?={ r.Checked }/>
+						<input type="checkbox" name="service" value={ i64(r.ID) } checked?={ v.Checked[r.ID] }/>
 						<span class="col">
 							<span class="bold cut" title={ r.Tag }>{ r.Tag }</span>
-							<span class="sm subtle seltext cut" title={ r.Selector }>{ r.Selector }</span>
+							<span class="sm subtle seltext cut" title={ sel }>{ sel }</span>
 						</span>
-						<span class="sm subtle">
-							// a custom service's selector line says "custom" already
-							if r.Source != string(selector.Custom) {
-								{ r.Source }
-							}
-						</span>
-						<span class="sm subtle">{ r.Domains }</span>
+						<span class="sm subtle">{ cond(r.Source != selector.Custom, string(r.Source)) }</span>
+						<span class="sm subtle">{ loc.N("lists.domains_n", int64(r.Count)) }</span>
 					</label>
 				}
 			</div>
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri" data-action="lists.add.submit">{ i18n.T(ctx, "lists.add.submit") }</button>
-				<a href={ templ.SafeURL(listHref(v.L.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
-		</form>
+			@ui.FormActions(i18n.T(ctx, "lists.add.submit"), "lists.add.submit", listHref(v.L.ID), ui.Primary)
+		}
 		@ui.Area(i18n.T(ctx, "lists.add.new"), "") {
-			<form method="post" action={ templ.SafeURL(listPath) } class="form area-body">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			@ui.PostForm(listPath, "form area-body") {
 				<input type="hidden" name="lists" value={ i64(v.L.ID) }/>
 				<input type="hidden" name="from_list" value="1"/>
-				<div class="field">
-					<label for="svc-selector">{ i18n.T(ctx, "services.field.selector") }</label>
+				@field("svc-selector", i18n.T(ctx, "services.field.selector"), "") {
 					<input id="svc-selector" class="pc-inp" name="selector" placeholder="v2fly:anthropic" autocomplete="off" autocapitalize="off" spellcheck="false"/>
 					<p class="help">{ i18n.T(ctx, "services.field.selector.help") }</p>
-				</div>
+				}
 				<div class="form-actions">
 					<button type="submit" class="pc-btn" data-action="lists.add.new_submit">{ i18n.T(ctx, "lists.add.new_submit", i18n.Args{"name": v.L.Name}) }</button>
 				</div>
-			</form>
+			}
 		}
 	}
 }
 
 templ deleteListPage(s ui.Shell, v deleteListView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@listCrumbs(v.L.ID, v.L.Name, i18n.T(ctx, "lists.delete"))
-				<h1>{ i18n.T(ctx, "lists.delete.title", i18n.Args{"name": v.L.Name}) }</h1>
-			</div>
-		</div>
-		if v.Err != "" {
-			@ui.Alert("love", "alert") {
-				{ v.Err }
-			}
-		}
+		@pageHead(listCrumbs(ctx, v.L.ID, v.L.Name, i18n.T(ctx, "lists.delete")), s.Title, "")
+		@optAlert("love", "alert", v.Err)
 		if v.L.Default {
 			<div class="form">
 				<p>{ i18n.T(ctx, "lists.delete.default") }</p>
-				<div class="form-actions">
-					<a href={ templ.SafeURL(listHref(v.L.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-				</div>
+				<div class="form-actions">@ui.CancelLink(listHref(v.L.ID))</div>
 			</div>
 		} else {
-			<form method="post" action={ templ.SafeURL(listHref(v.L.ID) + "/delete") } class="form">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			@ui.PostForm(listHref(v.L.ID)+"/delete", "form") {
 				if len(v.Targets) > 0 {
-					@ui.Band("gold") {
-						{ i18n.N(ctx, "lists.delete.has_targets", int64(len(v.Targets)), i18n.Args{"name": v.L.Name}) }
-					}
+					@optBand("gold", i18n.N(ctx, "lists.delete.has_targets", int64(len(v.Targets)), i18n.Args{"name": v.L.Name}))
 					for _, t := range v.Targets {
-						<div class="row">
-							@ui.Status(t.Kind, t.Name)
-							<span class="sm subtle">{ t.Word }</span>
-						</div>
+						<div class="row">@ui.Status(t.Kind, t.Name)<span class="sm subtle">{ t.Word }</span></div>
 					}
-					<div class="field">
-						<label for="move-to">{ i18n.T(ctx, "lists.delete.move_to_field") }</label>
-						<select id="move-to" class="pc-inp" name="move_to">
-							for _, o := range v.Others {
-								<option value={ i64(o.ID) } selected?={ o.ID == v.MoveTo }>{ o.Name }</option>
-							}
-						</select>
-					</div>
-					<div class="form-actions">
-						<button type="submit" class="pc-btn pc-dng" data-action="lists.delete.move">{ i18n.T(ctx, "lists.delete.move_submit", i18n.Args{"name": v.L.Name}) }</button>
-						<a href={ templ.SafeURL(listHref(v.L.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-					</div>
+					@listSelect("move-to", "move_to", i18n.T(ctx, "lists.delete.move_to_field"), v.Others, v.MoveTo, "")
+					@ui.FormActions(i18n.T(ctx, "lists.delete.move_submit", i18n.Args{"name": v.L.Name}), "lists.delete.move", listHref(v.L.ID), ui.Danger)
 				} else {
 					<p>{ i18n.N(ctx, "lists.delete.body", int64(v.Size), i18n.Args{"name": v.L.Name}) }</p>
-					<div class="form-actions">
-						<button type="submit" class="pc-btn pc-dng" data-action="lists.delete.submit">{ i18n.T(ctx, "lists.delete.submit", i18n.Args{"name": v.L.Name}) }</button>
-						<a href={ templ.SafeURL(listHref(v.L.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-					</div>
+					@ui.FormActions(i18n.T(ctx, "lists.delete.submit", i18n.Args{"name": v.L.Name}), "lists.delete.submit", listHref(v.L.ID), ui.Danger)
 				}
-			</form>
+			}
 		}
 	}
 }
 
-templ serviceListsPage(s ui.Shell, v serviceListsView) {
+templ serviceListsPage(s ui.Shell, it services.Item, in, errMsg string, avail []lists.List) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.ID, v.Tag, i18n.T(ctx, "lists.to_lists"))
-				<h1>{ i18n.T(ctx, "lists.to_lists.title", i18n.Args{"tag": v.Tag}) }</h1>
-				<p class="subtle">{ v.In }</p>
-			</div>
-		</div>
-		if v.Err != "" {
-			@ui.Alert("love", "alert") {
-				{ v.Err }
-			}
-		}
-		<form method="post" action={ templ.SafeURL(svcHref(v.ID) + "/lists") } class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			if len(v.Lists) == 0 {
-				<p class="subtle">{ i18n.T(ctx, "lists.to_lists.none") }</p>
-			}
+		@pageHead(svcCrumbs(ctx, it.ID, it.Tag, i18n.T(ctx, "lists.to_lists")), s.Title, in)
+		@optAlert("love", "alert", errMsg)
+		@ui.PostForm(svcHref(it.ID)+"/lists", "form") {
+			@optP("subtle", cond(len(avail) == 0, i18n.T(ctx, "lists.to_lists.none")))
 			<div class="field">
-				for _, l := range v.Lists {
+				for _, l := range avail {
 					<label class="check"><input type="checkbox" name="list" value={ i64(l.ID) }/>{ l.Name }</label>
 				}
 			</div>
 			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri" disabled?={ len(v.Lists) == 0 } data-action="lists.to_lists.submit">{ i18n.T(ctx, "lists.to_lists.submit") }</button>
-				<a href={ templ.SafeURL(svcHref(v.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+				<button type="submit" class="pc-btn pc-pri" disabled?={ len(avail) == 0 } data-action="lists.to_lists.submit">{ i18n.T(ctx, "lists.to_lists.submit") }</button>
+				@ui.CancelLink(svcHref(it.ID))
 			</div>
-		</form>
+		}
 	}
 }

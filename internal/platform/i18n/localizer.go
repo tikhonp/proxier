@@ -3,6 +3,7 @@ package i18n
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,6 @@ type Localizer struct {
 	now  func() time.Time
 }
 
-// Localizer returns a renderer for l and tz (UTC when nil).
 func (c *Catalog) Localizer(l Lang, tz *time.Location) *Localizer {
 	if !l.Valid() {
 		l = EN
@@ -27,23 +27,20 @@ func (c *Catalog) Localizer(l Lang, tz *time.Location) *Localizer {
 	return &Localizer{Lang: l, TZ: tz, cat: c, now: time.Now}
 }
 
-// WithNow returns a copy whose clock is now, for tests.
 func (l *Localizer) WithNow(now func() time.Time) *Localizer {
 	c := *l
 	c.now = now
 	return &c
 }
 
-func (l *Localizer) text(m Message) string {
+func (l *Localizer) pick(en, ru string) string {
 	if l.Lang == RU {
-		return m.RU
+		return ru
 	}
-	return m.EN
+	return en
 }
 
-// Text renders m in l's language: a text kept outside the catalog, with no
-// placeholders filled.
-func (l *Localizer) Text(m Message) string { return l.text(m) }
+func (l *Localizer) Text(m Message) string { return l.pick(m.EN, m.RU) }
 
 func (l *Localizer) lookup(key string) (string, bool) {
 	if l.cat == nil {
@@ -53,35 +50,30 @@ func (l *Localizer) lookup(key string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return l.text(m), true
+	return l.Text(m), true
 }
 
-// T renders key. A missing key renders as the key itself.
+func (l *Localizer) Has(key string) bool { _, ok := l.lookup(key); return ok }
+
 func (l *Localizer) T(key string, args ...Args) string {
 	s, ok := l.lookup(key)
 	if !ok {
 		return key
 	}
-	return l.fill(s, merge(args))
+	return l.fill(s, mergeArgs(args))
 }
 
-// N renders the plural form for n; {n} is the formatted count.
 func (l *Localizer) N(key string, n int64, args ...Args) string {
 	s, ok := l.lookup(key)
 	if !ok {
 		return key
 	}
-	a := merge(args)
+	a := mergeArgs(args)
 	a["n"] = l.Number(n)
 	forms := strings.Split(s, "|")
-	i := l.pluralIndex(n)
-	if i >= len(forms) {
-		i = len(forms) - 1
-	}
-	return l.fill(forms[i], a)
+	return l.fill(forms[min(l.pluralIndex(n), len(forms)-1)], a)
 }
 
-// pluralIndex: EN one|other; RU one|few|many.
 func (l *Localizer) pluralIndex(n int64) int {
 	if n < 0 {
 		n = -n
@@ -102,17 +94,14 @@ func (l *Localizer) pluralIndex(n int64) int {
 	return 2
 }
 
-func merge(args []Args) Args {
+func mergeArgs(args []Args) Args {
 	out := Args{}
 	for _, a := range args {
-		for k, v := range a {
-			out[k] = v
-		}
+		maps.Copy(out, a)
 	}
 	return out
 }
 
-// fill replaces {name} with its argument; "{{" and "}}" are literal braces.
 func (l *Localizer) fill(s string, a Args) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -124,8 +113,7 @@ func (l *Localizer) fill(s string, a Args) string {
 				continue
 			}
 			if j := strings.IndexByte(s[i:], '}'); j > 0 {
-				name := s[i+1 : i+j]
-				if v, ok := a[name]; ok {
+				if v, ok := a[s[i+1:i+j]]; ok {
 					b.WriteString(l.format(v))
 					i += j
 					continue
@@ -158,86 +146,65 @@ func (l *Localizer) format(v any) string {
 
 // Number groups thousands: EN "1,284", RU "1 284" (no-break space).
 func (l *Localizer) Number(n int64) string {
-	sep := ","
-	if l.Lang == RU {
-		sep = " "
-	}
-	s := strconv.FormatInt(n, 10)
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
+	sep := l.pick(",", "\u00a0")
+	s, neg := strings.CutPrefix(strconv.FormatInt(n, 10), "-")
 	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
 	for i, r := range s {
 		if i > 0 && (len(s)-i)%3 == 0 {
 			b.WriteString(sep)
 		}
 		b.WriteRune(r)
 	}
-	if neg {
-		return "-" + b.String()
-	}
 	return b.String()
 }
 
-// Time renders t in the display zone: "2026-10-07 16:52".
-func (l *Localizer) Time(t time.Time) string {
-	return t.In(l.TZ).Format("2006-01-02 15:04")
+func (l *Localizer) Time(t time.Time) string  { return t.In(l.TZ).Format("2006-01-02 15:04") }
+func (l *Localizer) Clock(t time.Time) string { return t.In(l.TZ).Format("15:04:05") }
+func (l *Localizer) Day(t time.Time) string   { return t.In(l.TZ).Format("2006-01-02") }
+
+var agoUnits = []struct {
+	limit, unit time.Duration
+	en, ru      string
+}{
+	{time.Hour, time.Minute, "min", "мин"},
+	{48 * time.Hour, time.Hour, "h", "ч"},
+	{60 * 24 * time.Hour, 24 * time.Hour, "d", "дн"},
 }
 
 // Ago renders "4 min ago" / "4 мин назад", and a time to come "in 4 min" /
 // "через 4 мин" (an expiry); more than two months away it is a date.
 func (l *Localizer) Ago(t time.Time) string {
 	d := l.now().Sub(t)
-	ru := l.Lang == RU
-	// less than a minute either way is now: a clock a few seconds apart
-	// must not turn a fresh event into "in 0 min"
 	if d > -time.Minute && d < time.Minute {
-		if ru {
-			return "только что"
-		}
-		return "just now"
+		return l.pick("just now", "только что")
 	}
 	future := d < 0
 	if future {
 		d = -d
 	}
-	var unit time.Duration
-	var en, rus string
-	switch {
-	case d < time.Hour:
-		unit, en, rus = time.Minute, "min", "мин"
-	case d < 48*time.Hour:
-		unit, en, rus = time.Hour, "h", "ч"
-	case d < 60*24*time.Hour:
-		unit, en, rus = 24*time.Hour, "d", "дн"
-	default:
-		return t.In(l.TZ).Format("2006-01-02")
-	}
-	if !future {
-		n := int64(d / unit)
-		if ru {
-			return fmt.Sprintf("%d %s назад", n, rus)
+	for _, u := range agoUnits {
+		if d < u.limit {
+			unit := l.pick(u.en, u.ru)
+			if !future {
+				return fmt.Sprintf(l.pick("%d %s ago", "%d %s назад"), int64(d/u.unit), unit)
+			}
+			return fmt.Sprintf(l.pick("in %d %s", "через %d %s"), int64((d+u.unit/2)/u.unit), unit)
 		}
-		return fmt.Sprintf("%d %s ago", n, en)
 	}
-	// rounded, not cut: an access of 2 h shown a second after it opened is
-	// "in 2 h", not "in 1 h"
-	n := int64((d + unit/2) / unit)
-	if ru {
-		return fmt.Sprintf("через %d %s", n, rus)
-	}
-	return fmt.Sprintf("in %d %s", n, en)
+	return l.Day(t)
 }
 
 type ctxKey struct{}
 
-// WithLocalizer stores l in ctx.
 func WithLocalizer(ctx context.Context, l *Localizer) context.Context {
 	return context.WithValue(ctx, ctxKey{}, l)
 }
 
 var fallback = &Localizer{Lang: EN, TZ: time.UTC, now: time.Now}
 
-// From returns the Localizer in ctx; EN/UTC without one, never nil.
 func From(ctx context.Context) *Localizer {
 	if l, ok := ctx.Value(ctxKey{}).(*Localizer); ok && l != nil {
 		return l
@@ -245,70 +212,44 @@ func From(ctx context.Context) *Localizer {
 	return fallback
 }
 
-// T is shorthand for From(ctx).T, for templates.
 func T(ctx context.Context, key string, args ...Args) string { return From(ctx).T(key, args...) }
-
-// N is shorthand for From(ctx).N, for templates.
 func N(ctx context.Context, key string, n int64, args ...Args) string {
 	return From(ctx).N(key, n, args...)
 }
-
-// Has reports whether key is defined.
-func (l *Localizer) Has(key string) bool {
-	_, ok := l.lookup(key)
-	return ok
-}
-
-// Clock renders the time of day in the display zone: "15:04:05".
-func (l *Localizer) Clock(t time.Time) string { return t.In(l.TZ).Format("15:04:05") }
-
-// Day renders the date in the display zone: "2026-10-07".
-func (l *Localizer) Day(t time.Time) string { return t.In(l.TZ).Format("2006-01-02") }
 
 var (
 	monthsEN = [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
 	monthsRU = [12]string{"янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"}
 )
 
-func (l *Localizer) month(t time.Time) string {
-	if l.Lang == RU {
-		return monthsRU[t.Month()-1]
-	}
-	return monthsEN[t.Month()-1]
-}
-
-// Date renders the day in the display zone for people: "1 Dec 2026" / "1 дек 2026".
 func (l *Localizer) Date(t time.Time) string {
 	t = t.In(l.TZ)
-	return fmt.Sprintf("%d %s %d", t.Day(), l.month(t), t.Year())
+	return fmt.Sprintf("%d %s %d", t.Day(), l.pick(monthsEN[t.Month()-1], monthsRU[t.Month()-1]), t.Year())
 }
 
-// ShortDate is Date without the year: "1 Dec" / "1 дек".
 func (l *Localizer) ShortDate(t time.Time) string {
 	t = t.In(l.TZ)
-	return fmt.Sprintf("%d %s", t.Day(), l.month(t))
+	return fmt.Sprintf("%d %s", t.Day(), l.pick(monthsEN[t.Month()-1], monthsRU[t.Month()-1]))
 }
 
 // Duration renders a short span: "21 s", "1 min 52 s", "2 h 5 min" (RU: с, мин, ч).
 func (l *Localizer) Duration(d time.Duration) string {
-	sec, min, hour := "s", "min", "h"
-	if l.Lang == RU {
-		sec, min, hour = "с", "мин", "ч"
-	}
+	sec, minU, hour := l.pick("s", "с"), l.pick("min", "мин"), l.pick("h", "ч")
 	d = d.Round(time.Second)
+	pair := func(big, small int, bu, su string) string {
+		if small > 0 {
+			return fmt.Sprintf("%d %s %d %s", big, bu, small, su)
+		}
+		return fmt.Sprintf("%d %s", big, bu)
+	}
 	switch {
 	case d < time.Second:
 		return "< 1 " + sec
 	case d < time.Minute:
 		return fmt.Sprintf("%d %s", int(d/time.Second), sec)
 	case d < time.Hour:
-		if s := int(d%time.Minute) / int(time.Second); s > 0 {
-			return fmt.Sprintf("%d %s %d %s", int(d/time.Minute), min, s, sec)
-		}
-		return fmt.Sprintf("%d %s", int(d/time.Minute), min)
+		return pair(int(d/time.Minute), int(d%time.Minute/time.Second), minU, sec)
+	default:
+		return pair(int(d/time.Hour), int(d%time.Hour/time.Minute), hour, minU)
 	}
-	if m := int(d%time.Hour) / int(time.Minute); m > 0 {
-		return fmt.Sprintf("%d %s %d %s", int(d/time.Hour), hour, m, min)
-	}
-	return fmt.Sprintf("%d %s", int(d/time.Hour), hour)
 }

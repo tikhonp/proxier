@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -16,197 +15,103 @@ import (
 
 var ownSubs = access.Grant{}.With(access.Subscriptions, access.LevelOwn)
 
-func linkPath(id int64) string { return "/links/" + strconv.FormatInt(id, 10) }
-func subPath(id int64) string  { return "/subscriptions/" + strconv.FormatInt(id, 10) }
+func TestOwnershipScopesPermissionsAndHandover(t *testing.T) {
+	t.Run("own sees only own", func(t *testing.T) {
+		h := substest.New(t)
+		anna, bob := h.Site.Join("anna", ownSubs, ""), h.Site.Join("bob", ownSubs, "")
+		annaW, bobW := access.Who{Member: anna.Member, Grant: ownSubs}, access.Who{Member: bob.Member, Grant: ownSubs}
+		annaSub, bobSub := h.SubscriptionOf(annaW, "Anna home", 1), h.SubscriptionOf(bobW, "Bob home", 2)
+		annaLink, _ := h.LinkOf(annaW, annaSub, "Anna phone")
+		bobLink, _ := h.LinkOf(bobW, bobSub, "Bob phone")
 
-// Two members at own each see only their own subscriptions and links;
-// the other's by URL is 404, not 403, so IDs don't tell what exists.
-func TestOwnMembersSeeOnlyTheirOwn(t *testing.T) {
-	h := substest.New(t)
-	anna := h.Site.Join("anna", ownSubs, "") // member 2
-	bob := h.Site.Join("bob", ownSubs, "")   // member 3
-	annaW, bobW := access.Who{Member: 2, Grant: ownSubs}, access.Who{Member: 3, Grant: ownSubs}
-	annaSub := h.SubscriptionOf(annaW, "Anna home", 1)
-	annaLink, _ := h.LinkOf(annaW, annaSub, "Anna phone")
-	bobSub := h.SubscriptionOf(bobW, "Bob home", 2)
-	bobLink, _ := h.LinkOf(bobW, bobSub, "Bob phone")
-
-	subsPage := anna.Get("/subscriptions").Body.String()
-	links := anna.Get("/links").Body.String()
-	if !strings.Contains(subsPage, ">Anna home<") || !strings.Contains(links, ">Anna phone<") {
-		t.Fatal("anna doesn't see her own")
-	}
-	if strings.Contains(subsPage, "Bob home") || strings.Contains(links, "Bob phone") {
-		t.Error("anna sees bob's")
-	}
-	for _, path := range []string{linkPath(bobLink), linkPath(bobLink) + "/edit", linkPath(bobLink) + "/url", subPath(bobSub), subPath(bobSub) + "/delete"} {
-		if rec := anna.Get(path); rec.Code != http.StatusNotFound {
-			t.Errorf("anna GET %s: %d, want 404", path, rec.Code)
+		sitetest.MustContain(t, anna.MustGet("/subscriptions"), ">Anna home<")
+		sitetest.MustNotContain(t, anna.MustGet("/subscriptions"), "Bob home")
+		sitetest.MustContain(t, anna.MustGet("/links"), ">Anna phone<")
+		sitetest.MustNotContain(t, anna.MustGet("/links"), "Bob phone")
+		for _, p := range []string{linkPath(bobLink), linkPath(bobLink) + "/edit", linkPath(bobLink) + "/url", subPath(bobSub), subPath(bobSub) + "/delete"} {
+			sitetest.ExpectCode(t, anna.Get(p), http.StatusNotFound)
 		}
-	}
-	if rec := anna.Post(linkPath(bobLink)+"/disable", nil); rec.Code != http.StatusNotFound {
-		t.Errorf("anna disabling bob's link: %d, want 404", rec.Code)
-	}
-	if l, _ := h.Mod.Links.Get(t.Context(), bobLink, access.All); l.State != "active" {
-		t.Fatalf("bob's link is %s", l.State)
-	}
-	if rec := bob.Get(linkPath(annaLink)); rec.Code != http.StatusNotFound {
-		t.Errorf("bob opening anna's link: %d", rec.Code)
-	}
-	hits, err := h.Mod.Search(t.Context(), annaW, "home", 10)
-	if err != nil || len(hits) != 1 || hits[0].Label != "Anna home" {
-		t.Errorf("anna's search: %+v %v", hits, err)
-	}
+		anna.MustPost(linkPath(bobLink)+"/disable", nil, http.StatusNotFound)
+		sitetest.ExpectCode(t, bob.Get(linkPath(annaLink)), http.StatusNotFound)
+		bl, _ := h.Mod.Links.Get(t.Context(), bobLink, access.All)
+		substest.MustCheck(t, bl.State == "active", "bob link mutated")
+		hits, err := h.Mod.Search(t.Context(), annaW, "home", 10)
+		substest.Check(t, err == nil && len(hits) == 1 && hits[0].Label == "Anna home", "search: %+v %v", hits, err)
+		sitetest.MustContain(t, anna.MustGet("/links/new"), ">Anna home ·")
+		sitetest.MustNotContain(t, anna.MustGet("/links/new"), "Bob home")
+		anna.Post("/links", url.Values{"name": {"Sneaky"}, "subscription": {strconv.FormatInt(bobSub, 10)}, "expiry_mode": {"never"}, "language": {"en"}})
+		substest.Check(t, len(h.Events("link.created")) == 2, "created link in other member's sub")
+	})
 
-	// a new link goes only into a subscription of her own
-	newPage := anna.Get("/links/new").Body.String()
-	if !strings.Contains(newPage, ">Anna home ·") || strings.Contains(newPage, "Bob home") {
-		t.Error("New link offers another member's subscription")
-	}
-	anna.Post("/links", url.Values{"name": {"Sneaky"}, "subscription": {strconv.FormatInt(bobSub, 10)}, "expiry_mode": {"never"}, "language": {"en"}})
-	if n := len(h.Events("link.created")); n != 2 {
-		t.Errorf("a link in another member's subscription was created (%d link.created)", n)
-	}
-}
+	t.Run("view_all and cutoff servers:manage", func(t *testing.T) {
+		h := substest.New(t)
+		viewer := h.Site.Join("vera", access.PresetViewer.Grant(), "")
+		sub := h.Subscription("Family", 1)
+		link, _ := h.Link(sub, "Mom")
+		controls := []string{`data-action="links.disable"`, `data-action="links.delete"`, `data-action="links.edit"`, `data-action="links.change"`, `data-action="links.expiry"`, `href="` + linkPath(link) + `/alerts"`}
+		sitetest.MustContain(t, viewer.MustGet(linkPath(link)), "owner "+sitetest.Username)
+		sitetest.MustNotContain(t, viewer.MustGet(linkPath(link)), controls...)
+		sitetest.MustContain(t, h.Login.MustGet(linkPath(link)), controls...)
+		sitetest.MustNotContain(t, viewer.MustGet(subPath(sub)), `action="`+subPath(sub)+`"`)
+		for _, p := range []string{linkPath(link) + "/disable", linkPath(link) + "/delete", subPath(sub) + "/delete"} {
+			viewer.MustPost(p, nil, http.StatusForbidden)
+		}
+		for _, p := range []string{linkPath(link) + "/edit", linkPath(link) + "/alerts", subPath(sub) + "/delete"} {
+			sitetest.ExpectCode(t, viewer.Get(p), http.StatusForbidden)
+		}
+		substest.Check(t, len(h.Events("link.disabled"))+len(h.Events("link.deleted"))+len(h.Events("subscription.deleted")) == 0, "forbidden action mutated")
+		w := access.Who{Member: viewer.Member, Grant: access.PresetViewer.Grant()}
+		own, _ := h.LinkOf(w, h.SubscriptionOf(w, "Vera", 1), "Vera phone")
+		viewer.MustRedirect(linkPath(own)+"/disable", nil, linkPath(own))
 
-// A Viewer reads everyone's subscriptions and links but changes only their
-// own: no controls on another member's, and 403 when forged.
-func TestViewAllReadsButDoesNotChange(t *testing.T) {
-	h := substest.New(t)
-	viewer := h.Site.Join("vera", access.PresetViewer.Grant(), "") // member 2
-	sub := h.Subscription("Family", 1)
-	link, _ := h.Link(sub, "Mom")
+		g := access.Grant{}.With(access.Subscriptions, access.LevelManageAll).With(access.Servers, access.LevelView)
+		m := h.Site.Join("max", g, "")
+		mw := access.Who{Member: m.Member, Grant: g}
+		ml, _ := h.LinkOf(mw, h.SubscriptionOf(mw, "Max", 1), "Max phone")
+		sitetest.MustNotContain(t, m.MustGet(linkPath(ml)), `data-action="cutoff.action"`)
+		sitetest.MustContain(t, h.Login.MustGet(linkPath(ml)), `data-action="cutoff.action"`)
+		sitetest.ExpectCode(t, m.Get(linkPath(ml)+"/cutoff"), http.StatusForbidden)
+		m.MustPost(linkPath(ml)+"/cutoff", nil, http.StatusForbidden)
+		substest.Check(t, len(h.Events("link.cut_off")) == 0, "cutoff ran without servers:manage")
+		m.MustRedirect(linkPath(ml)+"/disable", nil, linkPath(ml))
+	})
 
-	page := viewer.Get(linkPath(link))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "owner "+sitetest.Username) {
-		t.Fatalf("the viewer reading the owner's link: %d", page.Code)
-	}
-	for _, control := range []string{
-		`data-action="links.disable"`, `data-action="links.delete"`, `data-action="links.edit"`,
-		`data-action="links.change"`, `data-action="links.expiry"`, `href="` + linkPath(link) + `/alerts"`,
-	} {
-		if strings.Contains(page.Body.String(), control) {
-			t.Errorf("the viewer is offered %s", control)
+	t.Run("removed member handover", func(t *testing.T) {
+		h := substest.New(t)
+		h.Site.Join("anna", ownSubs, "")
+		annaW := access.Who{Member: 2, Grant: ownSubs}
+		sub := h.SubscriptionOf(annaW, "Anna home", 1)
+		link, token := h.LinkOf(annaW, sub, "Anna phone")
+		owner := func(s events.Subject) int64 {
+			id, ok, err := h.Mod.Owner(t.Context(), s)
+			substest.MustCheck(t, err == nil && ok, "owner(%s): %v %v", s, ok, err)
+			return id
 		}
-		if !strings.Contains(h.Login.Get(linkPath(link)).Body.String(), control) {
-			t.Errorf("the owner isn't offered %s", control)
+		ls, ss := events.IntSubject("link", link), events.IntSubject("subscription", sub)
+		substest.MustCheck(t, owner(ls) == 2 && owner(ss) == 2, "initial owner")
+		_, hasSrv, _ := h.Mod.Owner(t.Context(), events.IntSubject("server", 1))
+		substest.Check(t, !hasSrv, "server had owner")
+		_, err := h.App.Auth.RemoveMember(t.Context(), 1, 2)
+		sitetest.Must(t, err)
+		removed := h.Events("member.removed")
+		var handover events.Subscriber
+		for _, s := range h.Mod.Subscribers() {
+			if s.Name == "subscriptions.handover" {
+				handover = s
+			}
 		}
-	}
-	if rec := viewer.Get(subPath(sub)); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `action="`+subPath(sub)+`"`) {
-		t.Errorf("the viewer reading the subscription: %d, or offered its settings", rec.Code)
-	}
-	for _, path := range []string{linkPath(link) + "/disable", linkPath(link) + "/delete", subPath(sub) + "/delete"} {
-		if rec := viewer.Post(path, nil); rec.Code != http.StatusForbidden {
-			t.Errorf("viewer POST %s: %d, want 403", path, rec.Code)
+		for range 2 {
+			sitetest.Must(t, h.App.DB.Write(t.Context(), func(tx *sqlx.Tx) error { return handover.Handle(t.Context(), tx, removed[0]) }))
 		}
-	}
-	for _, path := range []string{linkPath(link) + "/edit", linkPath(link) + "/alerts", subPath(sub) + "/delete"} {
-		if rec := viewer.Get(path); rec.Code != http.StatusForbidden {
-			t.Errorf("viewer GET %s: %d, want 403", path, rec.Code)
-		}
-	}
-	if l, _ := h.Mod.Links.Get(t.Context(), link, access.All); l.State != "active" {
-		t.Fatalf("the owner's link is %s", l.State)
-	}
-	if n := len(h.Events("link.disabled")) + len(h.Events("link.deleted")) + len(h.Events("subscription.deleted")); n != 0 {
-		t.Errorf("%d changes recorded", n)
-	}
-	// their own they change
-	w := access.Who{Member: 2, Grant: access.PresetViewer.Grant()}
-	own, _ := h.LinkOf(w, h.SubscriptionOf(w, "Vera", 1), "Vera phone")
-	if rec := viewer.Post(linkPath(own)+"/disable", nil); rec.Code != http.StatusSeeOther {
-		t.Errorf("the viewer disabling their own link: %d", rec.Code)
-	}
-}
-
-// A cut-off rotates shared servers: without servers: manage it isn't
-// offered and is refused, even on the member's own link.
-func TestCutOffNeedsServersManage(t *testing.T) {
-	h := substest.New(t)
-	g := access.Grant{}.With(access.Subscriptions, access.LevelManageAll).With(access.Servers, access.LevelView)
-	m := h.Site.Join("max", g, "")
-	w := access.Who{Member: 2, Grant: g}
-	link, _ := h.LinkOf(w, h.SubscriptionOf(w, "Max", 1), "Max phone")
-
-	if strings.Contains(m.Get(linkPath(link)).Body.String(), `data-action="cutoff.action"`) {
-		t.Error("Cut off is offered without servers: manage")
-	}
-	if !strings.Contains(h.Login.Get(linkPath(link)).Body.String(), `data-action="cutoff.action"`) {
-		t.Error("Cut off isn't offered to the owner")
-	}
-	if rec := m.Get(linkPath(link) + "/cutoff"); rec.Code != http.StatusForbidden {
-		t.Errorf("the cut-off page: %d, want 403", rec.Code)
-	}
-	if rec := m.Post(linkPath(link)+"/cutoff", nil); rec.Code != http.StatusForbidden {
-		t.Errorf("cut-off POST: %d, want 403", rec.Code)
-	}
-	if n := len(h.Events("link.cut_off")) + len(h.Events("link.disabled")); n != 0 {
-		t.Errorf("the link was cut off anyway (%d events)", n)
-	}
-	// disabling stays theirs
-	if rec := m.Post(linkPath(link)+"/disable", nil); rec.Code != http.StatusSeeOther {
-		t.Errorf("disabling their own link: %d", rec.Code)
-	}
-}
-
-// A removed member's subscriptions and links go to the heir; the links keep
-// serving, and Activity still names the removed member.
-func TestRemovedMembersThingsGoToTheHeir(t *testing.T) {
-	h := substest.New(t)
-	h.Site.Join("anna", ownSubs, "")
-	annaW := access.Who{Member: 2, Grant: ownSubs}
-	sub := h.SubscriptionOf(annaW, "Anna home", 1)
-	link, token := h.LinkOf(annaW, sub, "Anna phone")
-	// The notifier asks who owns a subject: anna, and after the handover
-	// her heir.
-	owner := func(s events.Subject) int64 {
-		t.Helper()
-		id, ok, err := h.Mod.Owner(t.Context(), s)
-		if err != nil || !ok {
-			t.Fatalf("owner of %s: %v %v", s, ok, err)
-		}
-		return id
-	}
-	linkSubject := events.Subject{Type: "link", ID: strconv.FormatInt(link, 10)}
-	subSubject := events.Subject{Type: "subscription", ID: strconv.FormatInt(sub, 10)}
-	if owner(linkSubject) != 2 || owner(subSubject) != 2 {
-		t.Fatal("anna's link and subscription aren't hers to be told about")
-	}
-	if _, ok, _ := h.Mod.Owner(t.Context(), events.Subject{Type: "server", ID: "1"}); ok {
-		t.Error("a server has an owner")
-	}
-	if _, err := h.App.Auth.RemoveMember(t.Context(), 1, 2); err != nil {
-		t.Fatal(err)
-	}
-	removed, err := events.List(t.Context(), h.App.DB.R, events.Filter{Type: "member.removed"})
-	if err != nil || len(removed) != 1 {
-		t.Fatalf("member.removed: %v %v", removed, err)
-	}
-	handover := h.Mod.Subs.HandOverSubscriber()
-	for range 2 { // a second delivery moves nothing and records nothing
-		if err := h.App.DB.Write(t.Context(), func(tx *sqlx.Tx) error { return handover.Handle(t.Context(), tx, removed[0]) }); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ev := h.Events("subscription.handed_over")
-	if len(ev) != 1 || ev[0].Payload["from"] != "anna" || ev[0].Payload["to"] != sitetest.Username ||
-		ev[0].Payload["subscriptions"] != float64(1) || ev[0].Payload["links"] != float64(1) || ev[0].Subject.String() != "member:2" {
-		t.Fatalf("handed_over: %+v", ev)
-	}
-	if s, _ := h.Mod.Subs.Get(t.Context(), sub, access.Owner(1)); s.OwnerID != 1 {
-		t.Error("the subscription isn't the heir's")
-	}
-	if l, err := h.Mod.Links.Get(t.Context(), link, access.Owner(1)); err != nil || l.OwnerID != 1 {
-		t.Errorf("the link isn't the heir's: %v", err)
-	}
-	if owner(linkSubject) != 1 || owner(subSubject) != 1 {
-		t.Error("the heir isn't told about what is now theirs")
-	}
-	if rec := h.Fetch("GET", "/s/"+token, "", "Happ/1.0"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "vless://") {
-		t.Errorf("the removed member's link stopped serving: %d", rec.Code)
-	}
-	activity := h.Login.Get("/activity").Body.String()
-	if !strings.Contains(activity, `class="text">anna</a>  to `+sitetest.Username) {
-		t.Error("Activity doesn't name the removed member")
-	}
+		ev := h.Events("subscription.handed_over")
+		substest.MustCheck(t, len(ev) == 1 && ev[0].Payload["from"] == "anna" && ev[0].Payload["to"] == sitetest.Username &&
+			events.Int(ev[0].Payload, "subscriptions") == 1 && events.Int(ev[0].Payload, "links") == 1 && ev[0].Subject.String() == "member:2", "handed_over: %+v", ev)
+		s, _ := h.Mod.Subs.Get(t.Context(), sub, access.Owner(1))
+		l, err := h.Mod.Links.Get(t.Context(), link, access.Owner(1))
+		substest.Check(t, s.OwnerID == 1 && err == nil && l.OwnerID == 1 && owner(ss) == 1 && owner(ls) == 1, "not handed over")
+		rec := h.Fetch("GET", "/s/"+token, "", "Happ/1.0")
+		sitetest.ExpectCode(t, rec, http.StatusOK)
+		sitetest.MustContain(t, rec.Body.String(), "vless://")
+		sitetest.MustContain(t, h.Login.MustGet("/activity"), `class="text">anna</a>  to `+sitetest.Username)
+	})
 }

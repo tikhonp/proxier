@@ -1,9 +1,4 @@
-// Package settings stores what the admin configures in Settings
-// (docs/modules/platform.md#settings). Each module declares its own sections:
-// fields with a kind, a default and validation. A stored row exists only for a
-// value that differs from its default, so a changed default reaches every
-// install that never touched it. Secret values are sealed by the vault, and a
-// change records settings.changed with the keys, never the values.
+// Package settings stores typed, validated module settings with vaulted secrets.
 package settings
 
 import (
@@ -26,14 +21,12 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-// ChangedEvent is recorded for every save that changed something. The
-// platform declares it.
+// ChangedEvent is recorded whenever a settings save modifies at least one key.
 var ChangedEvent = events.Type{
 	Name: "settings.changed", Module: "platform",
 	Description: "A settings section was changed (the keys, never the values).",
 }
 
-// Kind is the type of a field's value.
 type Kind string
 
 const (
@@ -45,38 +38,28 @@ const (
 	Secret   Kind = "secret"
 )
 
-// Field is one setting.
+// Field declares one setting.
 type Field struct {
-	// Key is "<section>.<name>", e.g. "general.time_zone".
-	Key     string
-	Kind    Kind
-	Default string
-	// Options are the allowed values of an Enum.
-	Options []string
-	// Min and Max bound an Int or a Duration (as nanoseconds) when Max > Min.
-	Min, Max int64
-	// MaxLen bounds a String or a Secret in characters; 0 means 1000.
-	MaxLen int
-	// Validate checks the normalised value further.
+	Key      string
+	Kind     Kind
+	Default  string
+	Options  []string // allowed values for Enum
+	Min, Max int64    // bounds for Int or Duration (ns) when Max > Min
+	MaxLen   int      // rune limit for String/Secret; 0 means 1000
 	Validate func(string) error
 }
 
-// Section is a group of fields shown and saved together.
+// Section groups fields shown and saved together.
 type Section struct {
-	// Name is the key prefix and the subject of settings.changed.
 	Name   string
 	Module string
 	Fields []Field
 }
 
-// FieldErrors maps a key to why its value was refused. A Set that returns
-// FieldErrors wrote nothing.
 type FieldErrors = db.FieldErrors
 
-// ErrUnknownKey is returned for a key no section declared.
 var ErrUnknownKey = errors.New("settings: unknown key")
 
-// Store reads and writes settings.
 type Store struct {
 	db     *db.DB
 	vault  *vault.Vault
@@ -87,12 +70,11 @@ type Store struct {
 	fields   map[string]Field
 }
 
-// New returns a store with no sections.
 func New(d *db.DB, v *vault.Vault, c *events.Catalog) *Store {
 	return &Store{db: d, vault: v, events: c, sections: map[string]Section{}, fields: map[string]Field{}}
 }
 
-// Register declares sections. Defaults must pass their own validation.
+// Register declares sections whose defaults must pass validation.
 func (s *Store) Register(sections ...Section) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -134,14 +116,12 @@ func (s *Store) Register(sections ...Section) error {
 	return errors.Join(errs...)
 }
 
-// Sections returns the registered sections, sorted by name.
 func (s *Store) Sections() []Section {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return slices.SortedFunc(maps.Values(s.sections), func(a, b Section) int { return cmp.Compare(a.Name, b.Name) })
 }
 
-// Field returns a registered field.
 func (s *Store) Field(key string) (Field, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -156,34 +136,28 @@ type row struct {
 
 func aad(key string) string { return "setting:" + key }
 
-// Value is a setting's current value and whether it is the default.
 type Value struct {
 	Field     Field
 	Value     string
 	IsDefault bool
 }
 
-// Lookup returns the current value of key, decrypted when secret.
 func (s *Store) Lookup(ctx context.Context, key string) (Value, error) {
 	f, ok := s.Field(key)
 	if !ok {
 		return Value{}, fmt.Errorf("%w: %q", ErrUnknownKey, key)
 	}
 	v, stored, err := s.read(ctx, s.db.R, f)
-	if err != nil {
-		return Value{}, err
-	}
-	return Value{Field: f, Value: v, IsDefault: !stored}, nil
+	return Value{Field: f, Value: v, IsDefault: !stored}, err
 }
 
 func (s *Store) read(ctx context.Context, q sqlx.QueryerContext, f Field) (string, bool, error) {
-	var r row
-	err := sqlx.GetContext(ctx, q, &r, `SELECT value, secret_value FROM settings WHERE key = ?`, f.Key)
-	if errors.Is(err, sql.ErrNoRows) {
-		return f.Default, false, nil
-	}
+	r, ok, err := db.GetOpt[row](ctx, q, `SELECT value, secret_value FROM settings WHERE key = ?`, f.Key)
 	if err != nil {
 		return "", false, fmt.Errorf("settings: read %s: %w", f.Key, err)
+	}
+	if !ok {
+		return f.Default, false, nil
 	}
 	if r.Secret != nil {
 		v, err := s.vault.OpenString(r.Secret, aad(f.Key))
@@ -195,13 +169,11 @@ func (s *Store) read(ctx context.Context, q sqlx.QueryerContext, f Field) (strin
 	return r.Value.String, true, nil
 }
 
-// Get returns the current value of key as text.
 func (s *Store) Get(ctx context.Context, key string) (string, error) {
 	v, err := s.Lookup(ctx, key)
 	return v.Value, err
 }
 
-// GetInt returns an Int setting.
 func (s *Store) GetInt(ctx context.Context, key string) (int64, error) {
 	v, err := s.Get(ctx, key)
 	if err != nil {
@@ -210,16 +182,11 @@ func (s *Store) GetInt(ctx context.Context, key string) (int64, error) {
 	return strconv.ParseInt(v, 10, 64)
 }
 
-// GetBool returns a Bool setting.
 func (s *Store) GetBool(ctx context.Context, key string) (bool, error) {
 	v, err := s.Get(ctx, key)
-	if err != nil {
-		return false, err
-	}
-	return v == "true", nil
+	return v == "true", err
 }
 
-// GetDuration returns a Duration setting.
 func (s *Store) GetDuration(ctx context.Context, key string) (time.Duration, error) {
 	v, err := s.Get(ctx, key)
 	if err != nil {
@@ -228,8 +195,7 @@ func (s *Store) GetDuration(ctx context.Context, key string) (time.Duration, err
 	return time.ParseDuration(v)
 }
 
-// Location returns the configured display time zone (general.time_zone), or
-// fallback when unset or invalid (time.UTC if fallback is nil).
+// Location returns general.time_zone, or fallback (time.UTC when nil).
 func (s *Store) Location(ctx context.Context, fallback *time.Location) *time.Location {
 	if s != nil {
 		if name, err := s.Get(ctx, "general.time_zone"); err == nil && name != "" {
@@ -238,17 +204,11 @@ func (s *Store) Location(ctx context.Context, fallback *time.Location) *time.Loc
 			}
 		}
 	}
-	if fallback != nil {
-		return fallback
-	}
-	return time.UTC
+	return cmp.Or(fallback, time.UTC)
 }
 
-// Set saves values (key → text) of one section as actor. Keys not in values
-// keep their value. Every value is validated first: if any is refused, Set
-// returns FieldErrors and writes nothing. A value equal to its default removes
-// the stored row. If anything changed, settings.changed is recorded in the
-// same transaction, listing the changed keys.
+// Set validates and saves values for section, removing rows reset to defaults
+// and recording settings.changed with sorted changed keys.
 func (s *Store) Set(ctx context.Context, actor, section string, values map[string]string) error {
 	s.mu.RLock()
 	_, ok := s.sections[section]
@@ -256,7 +216,6 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 	if !ok {
 		return fmt.Errorf("settings: unknown section %q", section)
 	}
-
 	type change struct {
 		f    Field
 		norm string
@@ -284,10 +243,10 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 		var changed []string
 		for _, c := range changes {
 			cur, _, err := s.read(ctx, tx, c.f)
-			if err != nil {
-				return err
-			}
-			if cur == c.norm {
+			if err != nil || cur == c.norm {
+				if err != nil {
+					return err
+				}
 				continue
 			}
 			if err := s.write(ctx, tx, c.f, c.norm); err != nil {
@@ -299,10 +258,8 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 			return nil
 		}
 		_, err := s.events.Record(ctx, tx, events.Event{
-			Type:    ChangedEvent.Name,
-			Subject: events.Subject{Type: "settings", ID: section},
-			Actor:   actor,
-			Payload: map[string]any{"keys": changed},
+			Type: ChangedEvent.Name, Subject: events.Subject{Type: "settings", ID: section},
+			Actor: actor, Payload: map[string]any{"keys": changed},
 		})
 		return err
 	})
@@ -310,8 +267,7 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 
 func (s *Store) write(ctx context.Context, tx *sqlx.Tx, f Field, v string) error {
 	if v == f.Default {
-		_, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, f.Key)
-		return err
+		return db.Exec(ctx, tx, `DELETE FROM settings WHERE key = ?`, f.Key)
 	}
 	var value, secret any
 	if f.Kind == Secret {
@@ -319,17 +275,15 @@ func (s *Store) write(ctx context.Context, tx *sqlx.Tx, f Field, v string) error
 	} else {
 		value = v
 	}
-	_, err := tx.ExecContext(ctx, `
+	if err := db.Exec(ctx, tx, `
 		INSERT INTO settings (key, value, secret_value, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value, secret_value = excluded.secret_value, updated_at = excluded.updated_at`,
-		f.Key, value, secret, db.Now())
-	if err != nil {
+		f.Key, value, secret, db.Now()); err != nil {
 		return fmt.Errorf("settings: write %s: %w", f.Key, err)
 	}
 	return nil
 }
 
-// normalize checks raw against the field and returns its canonical text.
 func (f Field) normalize(raw string) (string, error) {
 	v := raw
 	if f.Kind != Secret {
@@ -337,8 +291,7 @@ func (f Field) normalize(raw string) (string, error) {
 	}
 	switch f.Kind {
 	case String, Secret:
-		limit := cmp.Or(f.MaxLen, 1000)
-		if utf8.RuneCountInString(v) > limit {
+		if limit := cmp.Or(f.MaxLen, 1000); utf8.RuneCountInString(v) > limit {
 			return "", fmt.Errorf("at most %d characters", limit)
 		}
 		if !utf8.ValidString(v) {

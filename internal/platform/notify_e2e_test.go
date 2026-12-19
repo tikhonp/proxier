@@ -16,84 +16,57 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/module"
 	"github.com/tikhonp/proxier/internal/platform/notify/telegram"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
-	"github.com/tikhonp/proxier/internal/platform/testwait"
 )
 
-// TestFailedDemoJobReachesTelegram follows a failure end to end: a job
-// fails, its event reaches the notifier, and the bot gets it in member 1's
-// chat and language with a button to the job.
+func setupTelegramE2E(t *testing.T, s *sitetest.Site) *telegram.Fake {
+	t.Helper()
+	f := telegram.NewFake(t, "777:E2E-token")
+	s.App.Telegram.BaseURL = f.URL()
+	if err := s.App.Settings.Set(ctx, "admin", "telegram", map[string]string{"telegram.bot_token": "777:E2E-token"}); err != nil {
+		t.Fatal(err)
+	}
+	s.App.Dispatcher.Poll = func() time.Duration { return 5 * time.Millisecond }
+	return f
+}
+
+func startNotifyPipeline(t *testing.T, s *sitetest.Site) {
+	t.Helper()
+	s.StartJobs()
+	s.StartDispatcher()
+	s.WaitFor("notifier cursor", func() bool {
+		return s.Count(`SELECT count(*) FROM event_cursors WHERE subscriber = 'platform.notifier'`) == 1
+	})
+}
+
 func TestFailedDemoJobReachesTelegram(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
-	app := s.App
-	f := telegram.NewFake(t, "777:E2E-token")
-	app.Telegram.BaseURL = f.URL()
-	if err := app.Settings.Set(ctx, "admin", "telegram", map[string]string{"telegram.bot_token": "777:E2E-token"}); err != nil {
+	f := setupTelegramE2E(t, s)
+	if err := s.App.Auth.SetTelegramChat(ctx, 1, "42", "Alex"); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.Auth.SetTelegramChat(ctx, 1, "42", "Alex"); err != nil {
-		t.Fatal(err)
-	}
-	deadline := run(t, s)
+	startNotifyPipeline(t, s)
 
-	e, err := app.Jobs.EnqueueNow(ctx, jobs.Request{
+	e, err := s.App.Jobs.EnqueueNow(ctx, jobs.Request{
 		Type: "platform.demo", Payload: jobs.DemoPayload{Seconds: 1, IntervalMS: 1, Fail: true}, CreatedBy: "admin",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for len(f.Sent()) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("nothing reached Telegram")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	s.WaitFor("telegram message", func() bool { return len(f.Sent()) > 0 })
 	got := f.Sent()[0]
-	if got.ChatID != "42" || !strings.HasPrefix(got.Text, "🔴 <b>Job #") || !strings.Contains(got.Text, "failed") ||
-		!strings.Contains(got.Text, "demo failure, as asked") {
+	if got.ChatID != "42" || !strings.HasPrefix(got.Text, "🔴 <b>Job #") ||
+		!strings.Contains(got.Text, "failed") || !strings.Contains(got.Text, "demo failure, as asked") {
 		t.Fatalf("%q", got.Text)
 	}
 	if got.ButtonText != "Open in Proxier" || got.ButtonURL != "http://proxier.test/jobs/"+strconv.FormatInt(e.ID, 10) {
 		t.Fatalf("%q %q", got.ButtonText, got.ButtonURL)
 	}
-	// Only the failure was sent: the settings save and the delivery itself are not notifying.
 	time.Sleep(50 * time.Millisecond)
 	if n := len(f.Sent()); n != 1 {
 		t.Fatalf("%d messages", n)
 	}
 }
 
-// run starts the app's jobs and dispatcher until the test ends, once the
-// notifier's cursor is up, and returns the test's deadline.
-func run(t *testing.T, s *sitetest.Site) time.Time {
-	t.Helper()
-	app := s.App
-	app.Jobs.Poll = 5 * time.Millisecond
-	app.Dispatcher.Poll = func() time.Duration { return 5 * time.Millisecond }
-
-	run, stop := context.WithCancel(ctx)
-	done := make(chan struct{}, 2)
-	go func() { _ = app.Jobs.Start(run); done <- struct{}{} }()
-	go func() { _ = app.Dispatcher.Start(run); done <- struct{}{} }()
-	t.Cleanup(func() { stop(); <-done; <-done })
-
-	// The dispatcher's cursors start at the newest event once it is up.
-	deadline := testwait.Deadline(30 * time.Second)
-	for {
-		var n int
-		_ = app.DB.R.Get(&n, `SELECT count(*) FROM event_cursors WHERE subscriber = 'platform.notifier'`)
-		if n == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the notifier never registered")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	return deadline
-}
-
-// thingsModule owns things in the subscriptions area: thing:5 is member 2's.
 type thingsModule struct{}
 
 func (thingsModule) Name() string      { return "subscriptions" }
@@ -112,40 +85,28 @@ func (thingsModule) Owner(_ context.Context, s events.Subject) (int64, bool, err
 	return 2, s.String() == "thing:5", nil
 }
 
-// A member's thing reaches their own chat, in their language, and the chat
-// of who manages all of the area, and nobody else's: the module's owner of
-// the subject is asked through the platform.
 func TestNotificationReachesTheOwnerAndManageAll(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{Modules: []module.Module{thingsModule{}}})
-	app := s.App
-	f := telegram.NewFake(t, "777:E2E-token")
-	app.Telegram.BaseURL = f.URL()
-	if err := app.Settings.Set(ctx, "admin", "telegram", map[string]string{"telegram.bot_token": "777:E2E-token"}); err != nil {
-		t.Fatal(err)
-	}
+	f := setupTelegramE2E(t, s)
 	anna := s.Join("anna", access.Grant{}.With(access.Subscriptions, access.LevelOwn), "")
 	bob := s.Join("bob", access.Grant{}.With(access.Subscriptions, access.LevelViewAll), "")
 	for id, chat := range map[int64]string{1: "41", anna.Member: "42", bob.Member: "43"} {
-		if err := app.Auth.SetTelegramChat(ctx, id, chat, ""); err != nil {
+		if err := s.App.Auth.SetTelegramChat(ctx, id, chat, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := app.Auth.SetLanguage(ctx, anna.Member, i18n.RU); err != nil {
+	if err := s.App.Auth.SetLanguage(ctx, anna.Member, i18n.RU); err != nil {
 		t.Fatal(err)
 	}
-	deadline := run(t, s)
-	if err := app.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := app.Events.Record(ctx, tx, events.Event{Type: "thing.flagged", Subject: events.Subject{Type: "thing", ID: "5"}, Actor: events.ActorSystem})
+	startNotifyPipeline(t, s)
+
+	if err := s.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		_, err := s.App.Events.Record(ctx, tx, events.Event{Type: "thing.flagged", Subject: events.Subject{Type: "thing", ID: "5"}, Actor: events.ActorSystem})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for len(f.Sent()) < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("sent %+v", f.Sent())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	s.WaitFor("2 telegram messages", func() bool { return len(f.Sent()) >= 2 })
 	time.Sleep(50 * time.Millisecond)
 	got := map[string]string{}
 	for _, m := range f.Sent() {

@@ -3,14 +3,11 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
-	"io"
-	"io/fs"
 	"log/slog"
 	"strconv"
 	"testing"
-
-	"bytes"
 
 	"github.com/tikhonp/proxier/internal/modules/servers"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
@@ -23,23 +20,16 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-type source struct{}
-
-func (source) Name() string      { return "servers" }
-func (source) Migrations() fs.FS { return migrations.FS }
-
 // Source is the module's migration source.
-var Source db.MigrationSource = source{}
+var Source = dbtest.Source("servers", migrations.FS)
 
-// Env is a migrated database with the event catalog.
+// Env is a migrated database with the event catalog, vault and settings.
 type Env struct {
-	T      *testing.T
-	DB     *db.DB
-	Events *events.Catalog
-	Store  *store.Store
-	Log    *slog.Logger
-	// Vault and Settings hold the module's section and a general section with
-	// the time zone (UTC), like the platform's.
+	T        *testing.T
+	DB       *db.DB
+	Events   *events.Catalog
+	Store    *store.Store
+	Log      *slog.Logger
 	Vault    *vault.Vault
 	Settings *settings.Store
 }
@@ -49,10 +39,7 @@ func New(t *testing.T) *Env {
 	t.Helper()
 	d := dbtest.Open(t, Source)
 	ev := events.NewCatalog()
-	if err := ev.Declare(servers.Events...); err != nil {
-		t.Fatal(err)
-	}
-	if err := ev.Declare(settings.ChangedEvent); err != nil {
+	if err := ev.Declare(append(append([]events.Type(nil), servers.Events...), settings.ChangedEvent)...); err != nil {
 		t.Fatal(err)
 	}
 	v, err := vault.New(bytes.Repeat([]byte{4}, vault.KeySize))
@@ -64,7 +51,7 @@ func New(t *testing.T) *Env {
 	if err := st.Register(general, conf.Section); err != nil {
 		t.Fatal(err)
 	}
-	return &Env{T: t, DB: d, Events: ev, Store: store.New(d, ev), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Vault: v, Settings: st}
+	return &Env{T: t, DB: d, Events: ev, Store: store.New(d, ev), Log: dbtest.Discard, Vault: v, Settings: st}
 }
 
 // Recorded lists the events of a type, newest first.
@@ -77,46 +64,22 @@ func (e *Env) Recorded(typ string) []events.Event {
 	return l
 }
 
-// AllRecorded counts every event in the database.
-func (e *Env) AllRecorded() int {
-	e.T.Helper()
-	var n int
-	if err := e.DB.R.GetContext(context.Background(), &n, `SELECT count(*) FROM events`); err != nil {
-		e.T.Fatal(err)
-	}
-	return n
-}
-
-// AddServer inserts a server in a lifecycle state (an active one starts with
-// health unknown) in the Netherlands, with a template of its own if it does
-// not exist yet, and returns its id.
+// AddServer inserts a server in state (active starts with health unknown) in NL.
 func (e *Env) AddServer(name, state string) int64 {
 	e.T.Helper()
-	ctx := context.Background()
-	mustExec := func(q string, args ...any) {
-		e.T.Helper()
-		if _, err := e.DB.W.ExecContext(ctx, q, args...); err != nil {
-			e.T.Fatal(err)
-		}
-	}
-	mustExec(`INSERT OR IGNORE INTO servers_templates (id, slug, name, default_version, created_at) VALUES (1, 'tpl', 'Template', 1, '2026-10-01T00:00:00.000Z')`)
-	var n int
-	if err := e.DB.R.GetContext(ctx, &n, `SELECT count(*) FROM servers_servers`); err != nil {
-		e.T.Fatal(err)
-	}
-	health := any(nil)
+	dbtest.MustExec(e.T, e.DB, `INSERT OR IGNORE INTO servers_templates (id, slug, name, default_version, created_at) VALUES (1, 'tpl', 'Template', 1, '2026-10-01T00:00:00.000Z')`)
+	n := dbtest.Count(e.T, e.DB, `SELECT count(*) FROM servers_servers`) + 1
+	var health any
 	if state == "active" {
 		health = "unknown"
 	}
-	res, err := e.DB.W.ExecContext(ctx, `INSERT INTO servers_servers (country, number, name, ip, management_hostname, proxy_hostname, state, health,
+	res, err := e.DB.W.Exec(`INSERT INTO servers_servers (country, number, name, ip, management_hostname, proxy_hostname, state, health,
 			health_since, template_id, template_version, created_at, activated_at)
 		VALUES ('NL', ?, ?, ?, ?, ?, ?, ?, '2026-10-01T00:00:00.000Z', 1, 1, '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`,
-		n+1, name, "203.0.113."+itoa(n+1), name+".example.test", name+".example.test", state, health)
+		n, name, "203.0.113."+strconv.Itoa(n), name+".example.test", name+".example.test", state, health)
 	if err != nil {
 		e.T.Fatal(err)
 	}
 	id, _ := res.LastInsertId()
 	return id
 }
-
-func itoa(n int) string { return strconv.Itoa(n) }

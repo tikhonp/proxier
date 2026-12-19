@@ -10,7 +10,6 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// accessLabel names a grant by its preset, or Custom.
 func accessLabel(ctx context.Context, g access.Grant) string {
 	if p := access.PresetOf(g); p != "" {
 		return i18n.T(ctx, "access.preset."+string(p))
@@ -18,23 +17,12 @@ func accessLabel(ctx context.Context, g access.Grant) string {
 	return i18n.T(ctx, "access.preset.custom")
 }
 
-// presetData is a preset's levels for the access form's buttons, as
-// data-preset reads them: "servers=manage,…".
-func presetData(p access.Preset) string { return p.Grant().String() }
-
-// membersPage lists the members in, then the removed ones, whom history
-// still names.
 templ membersPage(s ui.Shell, pages []ui.SettingsPage, in, removed []memberRow, justRemoved string) {
 	@ui.SettingsLayout(s, pages, "members") {
-		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.members") }</h2>
-			<p>{ i18n.T(ctx, "members.note") }</p>
-		</div>
+		@setHead(i18n.T(ctx, "settings.members"), i18n.T(ctx, "members.note"))
 		<div class="form">
 			if justRemoved != "" {
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "members.removed_done", i18n.Args{"name": justRemoved}) }
-				}
+				@optAlert("pine", "status", i18n.T(ctx, "members.removed_done", i18n.Args{"name": justRemoved}))
 			}
 			<div>
 				@ui.ActionButton(ui.Action{ID: "members.new", Label: "members.new", Method: "GET", Href: "/settings/members/new", Kind: ui.Primary, Key: "n"})
@@ -83,7 +71,6 @@ templ membersPage(s ui.Shell, pages []ui.SettingsPage, in, removed []memberRow, 
 	}
 }
 
-// memberState is In, Waiting for setup (until when), or Removed.
 templ memberState(m auth.RosterEntry) {
 	<span class="col">
 		switch {
@@ -109,16 +96,13 @@ templ memberState(m auth.RosterEntry) {
 templ memberNewPage(s ui.Shell, pages []ui.SettingsPage, v memberNewView) {
 	@ui.SettingsLayout(s, pages, "members") {
 		<div class="set-head">
-			<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/members">{ i18n.T(ctx, "settings.members") }</a><span aria-hidden="true">/</span><span>{ i18n.T(ctx, "members.new") }</span></nav>
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "settings.members"), Href: "/settings/members"}, ui.Crumb{Label: i18n.T(ctx, "members.new")})
 			<h2>{ i18n.T(ctx, "members.new") }</h2>
 			<p>{ i18n.T(ctx, "members.new.note") }</p>
 		</div>
-		<form method="post" action="/settings/members" class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+		@ui.PostForm("/settings/members", "form") {
 			if v.Err != "" {
-				@ui.Alert("love", "alert") {
-					{ i18n.T(ctx, v.Err) }
-				}
+				@optAlert("love", "alert", i18n.T(ctx, v.Err))
 			}
 			<div class="field">
 				<label for="m-username">{ i18n.T(ctx, "auth.username") }</label>
@@ -133,22 +117,19 @@ templ memberNewPage(s ui.Shell, pages []ui.SettingsPage, v memberNewView) {
 			</div>
 			<div class="form-actions">
 				<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "members.add") }</button>
-				<a href="/settings/members" class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+				@ui.CancelLink("/settings/members")
 			</div>
-		</form>
+		}
 	}
 }
 
-// accessFields is the grid of levels: a select per area, the presets that
-// fill it, and no option above the editor's own level unless the member
-// already has it.
 templ accessFields(f accessForm) {
 	<fieldset class="access" disabled?={ f.Disabled }>
 		<legend class="lbl">{ i18n.T(ctx, "members.access") }</legend>
 		if !f.Disabled {
 			<div class="presets">
 				for _, p := range access.Presets() {
-					<button type="button" class="pc-btn pc-sm" data-preset={ presetData(p) } disabled?={ len(access.Overreach(f.Mine, f.From, p.Grant())) > 0 }>{ i18n.T(ctx, "access.preset."+string(p)) }</button>
+					<button type="button" class="pc-btn pc-sm" data-preset={ p.Grant().String() } disabled?={ len(access.Overreach(f.Mine, f.From, p.Grant())) > 0 }>{ i18n.T(ctx, "access.preset."+string(p)) }</button>
 				}
 			</div>
 		}
@@ -173,7 +154,7 @@ templ accessFields(f accessForm) {
 templ memberPage(s ui.Shell, pages []ui.SettingsPage, v memberView) {
 	@ui.SettingsLayout(s, pages, "members") {
 		<div class="set-head">
-			<nav class="crumbs" aria-label="Breadcrumb"><a href="/settings/members">{ i18n.T(ctx, "settings.members") }</a><span aria-hidden="true">/</span><span>{ v.M.Username }</span></nav>
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "settings.members"), Href: "/settings/members"}, ui.Crumb{Label: v.M.Username})
 			<div class="jobtitle">
 				<h2>{ v.M.Username }</h2>
 				@memberState(v.M)
@@ -184,23 +165,16 @@ templ memberPage(s ui.Shell, pages []ui.SettingsPage, v memberView) {
 			</p>
 		</div>
 		if v.Err != "" {
-			<div class="form">
-				@ui.Alert("love", "alert") {
-					{ i18n.T(ctx, v.Err) }
-				}
-			</div>
+			@formAlert("love", "alert", i18n.T(ctx, v.Err))
 		}
 		if !v.M.Removed() && !v.M.SetUp() {
 			@setupSection(v)
 		}
 		<section class="set-section" aria-labelledby="acc-h">
 			<div class="pc-title"><h2 id="acc-h">{ i18n.T(ctx, "members.access") }</h2></div>
-			<form method="post" action={ templ.SafeURL(memberHref(v.M.ID) + "/access") } class="form">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			@ui.PostForm(memberHref(v.M.ID)+"/access", "form") {
 				if v.Done == "access" {
-					@ui.Alert("pine", "status") {
-						{ i18n.T(ctx, "ui.saved") }
-					}
+					@optAlert("pine", "status", i18n.T(ctx, "ui.saved"))
 				}
 				switch {
 					case v.M.Removed():
@@ -214,7 +188,7 @@ templ memberPage(s ui.Shell, pages []ui.SettingsPage, v memberView) {
 						<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "ui.save") }</button>
 					</div>
 				}
-			</form>
+			}
 		</section>
 		if !v.M.Removed() {
 			<section class="set-section" aria-labelledby="rm-h">
@@ -242,21 +216,15 @@ templ memberPage(s ui.Shell, pages []ui.SettingsPage, v memberView) {
 	}
 }
 
-// setupSection is the link a member who hasn't set up yet chooses their
-// password at: to copy while it works, and a new one when it ran out.
 templ setupSection(v memberView) {
 	<section class="set-section" aria-labelledby="link-h">
 		<div class="pc-title"><h2 id="link-h">{ i18n.T(ctx, "members.link") }</h2></div>
 		<div class="form">
 			if v.Added {
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "members.added", i18n.Args{"name": v.M.Username}) }
-				}
+				@optAlert("pine", "status", i18n.T(ctx, "members.added", i18n.Args{"name": v.M.Username}))
 			}
 			if v.Done == "link" {
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "members.link.new_done") }
-				}
+				@optAlert("pine", "status", i18n.T(ctx, "members.link.new_done"))
 			}
 			if v.SetupURL != "" {
 				<div class="area-body stacked">
@@ -276,24 +244,19 @@ templ setupSection(v memberView) {
 					</p>
 				</div>
 			} else {
-				@ui.Alert("gold", "status") {
-					{ i18n.T(ctx, "members.link.ran_out") }
-				}
+				@optAlert("gold", "status", i18n.T(ctx, "members.link.ran_out"))
 			}
 			if v.LinkErr != "" {
-				@ui.Alert("love", "alert") {
-					{ i18n.T(ctx, v.LinkErr) }
-				}
+				@optAlert("love", "alert", i18n.T(ctx, v.LinkErr))
 			}
-			<details class="pw-confirm" open?={ v.LinkErr != "" || v.SetupURL == "" }>
-				<summary class="pc-btn pc-sm"><span class="if-closed">{ i18n.T(ctx, "members.link.new") }</span><span class="if-open">{ i18n.T(ctx, "ui.cancel") }</span></summary>
-				<form method="post" action={ templ.SafeURL(memberHref(v.M.ID) + "/setup-link") }>
-					<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-					<label class="lbl" for="link-pw">{ i18n.T(ctx, "settings.password.current") }</label>
-					<input id="link-pw" name="password" type="password" class="pc-inp" autocomplete="current-password" required/>
-					<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "members.link.new_confirm") }</button>
-				</form>
-			</details>
+			@pwConfirm(
+				memberHref(v.M.ID)+"/setup-link",
+				i18n.T(ctx, "members.link.new"),
+				i18n.T(ctx, "members.link.new_confirm"),
+				"link-pw",
+				v.LinkErr != "" || v.SetupURL == "",
+				false,
+			)
 		</div>
 	</section>
 }

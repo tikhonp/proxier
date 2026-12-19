@@ -8,35 +8,22 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// View is what the page shows.
 type View struct {
-	Outcome string // what output.Build decided
-	// Message is the stub's text without the contact, for a link that no
-	// longer works: then nothing else is shown but the contact.
-	Message string
-	Title   string    // the subscription's
-	Expires time.Time // the first moment the link is expired; zero: never
-	URL     string
-	Contact string // general.admin_contact
-	Open    Platform
+	Outcome, Message, Title, URL, Contact string
+	Expires                               time.Time
+	Open                                  Platform
 }
 
-// Works: the link serves its servers, or will once its subscription has some.
-func (v View) Works() bool { return v.Outcome == output.OK || v.Outcome == output.StubEmpty }
-
-// desktop: the QR code is beside the apps, open, for a phone to scan.
+func (v View) Works() bool   { return v.Outcome == output.OK || v.Outcome == output.StubEmpty }
 func (v View) desktop() bool { return v.Open == MacOS || v.Open == Windows || v.Open == Linux }
-
 func (v View) heading() string {
 	if v.Works() {
 		return v.Title
 	}
 	return v.Message
 }
-
 func tabID(p Platform) string { return "lp-" + string(p) }
 
-// Page is the link's page in its language (the context's localizer).
 templ Page(v View) {
 	@ui.Standalone(v.heading(), i18n.From(ctx).Lang, []string{"js/linkpage.js"}) {
 		<main class="lp" data-open={ string(v.Open) }>
@@ -76,9 +63,7 @@ templ Page(v View) {
 					</div>
 					<aside class="lp-side">
 						<h2 class="lp-label">{ i18n.T(ctx, "links.page.link") }</h2>
-						<p class="lp-url">
-							@ui.URLText(v.URL)
-						</p>
+						<p class="lp-url">@ui.URLText(v.URL)</p>
 						<p class="lp-small">{ i18n.T(ctx, "links.page.link.note") }</p>
 						@copyButton(v, true)
 						<details class="lp-qr" open?={ v.desktop() }>
@@ -96,7 +81,6 @@ templ Page(v View) {
 	}
 }
 
-// offer is one app's card: install, add the link, turn it on.
 templ offer(v View, sh Shelf, o Offer, recommended bool) {
 	{{ args := i18n.Args{"app": o.App.Name, "manual": i18n.From(ctx).Text(o.Manual)} }}
 	<article class={ "lp-app", templ.KV("lp-rec", recommended) }>
@@ -138,9 +122,6 @@ templ offer(v View, sh Shelf, o Offer, recommended bool) {
 	</article>
 }
 
-// copyButton copies the link (linkpage.js, so without it the button is
-// hidden and the link is there to select); main is the one beside the
-// link, the others sit in an app's steps.
 templ copyButton(v View, main bool) {
 	<div class="lp-btns lp-copy">
 		<button type="button" class={ "pc-btn", templ.KV("pc-sm", !main) } data-lp-copy={ v.URL } data-copied={ i18n.T(ctx, "links.page.copied") }>{ i18n.T(ctx, "links.page.copy") }</button>

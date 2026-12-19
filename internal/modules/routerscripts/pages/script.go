@@ -5,83 +5,46 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/labstack/echo/v5"
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/generations"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/params"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/scripts"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/store"
+	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
-
-// ------------------------------------------------------------------ the panel
-
-type panelItem struct {
-	Name, Default, Ann, Desc string
-	Computed                 bool
-	Expr, Value              string
-}
-
-type panelGroup struct {
-	Heading string
-	Items   []panelItem
-}
 
 type panelProblem struct {
 	Line      int
 	Sev, Text string
 }
 
-// panelView is the detected parameters: the draft's (Live, following the
-// text) or a version's.
 type panelView struct {
 	Live     bool
 	ScriptID int64
-	Block    bool
-	Params   int
-	Computed int
-	Groups   []panelGroup
+	P        params.Script
+	Vals     map[string]string
 	Problems []panelProblem
 }
 
-func makePanel(ctx context.Context, p params.Script, fs []params.Finding) panelView {
-	v := panelView{Block: p.Block, Params: len(p.Params), Computed: len(p.Computed)}
-	vals := params.Eval(p, nil)
-	for _, g := range p.Groups {
-		pg := panelGroup{Heading: g.Heading}
-		for i, it := range g.Items {
-			desc := it.Description()
-			if i == 0 && g.Heading != "" {
-				desc = ""
-			}
-			if pp := it.Param; pp != nil {
-				def := pp.Literal
-				if pp.Annotations.Secret {
-					def = "•••"
-				}
-				pg.Items = append(pg.Items, panelItem{Name: pp.Name, Default: def, Ann: annotationsText(pp.Annotations), Desc: desc})
-				continue
-			}
-			c := it.Computed
-			pg.Items = append(pg.Items, panelItem{Name: c.Name, Desc: desc, Computed: true, Expr: c.Expr, Value: vals[c.Name]})
-		}
-		v.Groups = append(v.Groups, pg)
-	}
-	for _, f := range fs {
-		v.Problems = append(v.Problems, panelProblem{Line: f.Line, Sev: f.Severity, Text: findingText(ctx, f)})
-	}
-	return v
+func makePanel(ctx context.Context, p params.Script, fs []params.Finding, scriptID int64, live bool) panelView {
+	return panelView{Live: live, ScriptID: scriptID, P: p, Vals: params.Eval(p, nil), Problems: toProblems(ctx, fs)}
 }
 
-// panel answers the panel for the posted body; it records nothing.
-func (h *handler) panel(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
+func toProblems(ctx context.Context, fs []params.Finding) []panelProblem {
+	out := make([]panelProblem, len(fs))
+	for i, f := range fs {
+		out[i] = panelProblem{f.Line, f.Severity, findingText(ctx, f)}
 	}
-	ctx := c.Request().Context()
-	basedOn := 0
+	return out
+}
+
+func (h *handler) panel(c *echo.Context, s scripts.Script) error {
+	ctx, basedOn := c.Request().Context(), 0
 	if d, err := h.Scripts.Draft(ctx, s.ID); err == nil {
 		basedOn = d.BasedOn
 	} else if !errors.Is(err, scripts.ErrNoDraft) {
@@ -91,106 +54,59 @@ func (h *handler) panel(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	v := makePanel(ctx, p, fs)
-	v.Live, v.ScriptID = true, s.ID
-	return web.Render(c, http.StatusOK, paramsPanel(v))
-}
-
-// ------------------------------------------------------------------ the script page
-
-type versionRow struct {
-	Number                 int
-	Published, Notes, Gens string
-	Current, HasPrev       bool
+	return web.Render(c, http.StatusOK, paramsPanel(makePanel(ctx, p, fs, s.ID, true)))
 }
 
 type scriptView struct {
-	S              scripts.Script
-	Line           string
-	Band, BandKind string
-	Stale          bool
-	Draft          bool
-	BasedOn        int
-	Body           string
-	Revision       int
-	BodyErr        string
-	Next           int
-	Panel          panelView
-	Versions       []versionRow
-	Generations    int
-	GenRows        []genRow
-	CanGenerate    bool
-	Activity       []eventLine
-	Agent          *agentBandView // the open agent session on the draft
+	S                             scripts.Script
+	Line, Band, BandKind, BodyErr string
+	Stale, Draft, CanGenerate     bool
+	BasedOn, Revision, Next       int
+	Body                          string
+	Panel                         panelView
+	Versions                      []scripts.Version
+	Generations                   int
+	GenRows                       []generations.Row
+	Activity                      []ui.EventLine
+	Agent                         *ui.AgentBandView
 }
 
-// genRow is a generation in the script page's Generations area.
-type genRow struct {
-	ID                      int64
-	RouterName, Version     string
-	Created, State, StateSt string
-}
-
-func (h *handler) page(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	v := scriptView{S: s}
+func (h *handler) page(c *echo.Context, s scripts.Script) error {
+	ctx, v := c.Request().Context(), scriptView{S: s, BandKind: "pine"}
 	switch q := c.QueryParam; {
 	case q("created") == "1":
-		v.Band, v.BandKind = i18n.T(ctx, "scripts.band.created"), "pine"
+		v.Band = i18n.T(ctx, "scripts.band.created")
 	case q("saved") == "1":
-		v.Band, v.BandKind = i18n.T(ctx, "scripts.band.saved"), "pine"
+		v.Band = i18n.T(ctx, "scripts.band.saved")
 	case q("published") != "":
-		v.Band, v.BandKind = i18n.T(ctx, "scripts.band.published", i18n.Args{"version": q("published")}), "pine"
+		v.Band = i18n.T(ctx, "scripts.band.published", i18n.Args{"version": q("published")})
 	case q("current") != "":
-		v.Band, v.BandKind = i18n.T(ctx, "scripts.band.current", i18n.Args{"version": q("current")}), "pine"
+		v.Band = i18n.T(ctx, "scripts.band.current", i18n.Args{"version": q("current")})
 	case q("discarded") == "1":
-		v.Band, v.BandKind = i18n.T(ctx, "scripts.band.discarded"), "pine"
+		v.Band = i18n.T(ctx, "scripts.band.discarded")
 	case q("revoked") == "1":
-		v.Band, v.BandKind = i18n.T(ctx, "rscripts.agent.band.revoked"), "pine"
+		v.Band = i18n.T(ctx, "rscripts.agent.band.revoked")
 	}
-	d, err := h.Scripts.Draft(ctx, s.ID)
-	switch {
-	case err == nil:
+	if d, err := h.Scripts.Draft(ctx, s.ID); err == nil {
 		v.Draft, v.BasedOn, v.Body, v.Revision = true, d.BasedOn, d.Body, d.Revision
-	case !errors.Is(err, scripts.ErrNoDraft):
+	} else if !errors.Is(err, scripts.ErrNoDraft) {
 		return err
 	}
 	return h.renderPage(c, http.StatusOK, v)
 }
 
-// renderPage fills in everything but the draft's text and the bands.
 func (h *handler) renderPage(c *echo.Context, code int, v scriptView) error {
-	ctx := c.Request().Context()
-	s := v.S
-	vs, err := h.Scripts.Versions(ctx, s.ID)
-	if err != nil {
+	ctx, s := c.Request().Context(), v.S
+	var err error
+	if v.Versions, err = h.Scripts.Versions(ctx, s.ID); err != nil {
 		return err
 	}
-	v.Next = 1
-	if len(vs) > 0 {
-		v.Next = vs[0].Number + 1
-	}
-	loc := i18n.From(ctx)
-	for _, ver := range vs {
-		row := versionRow{Number: ver.Number, Published: i18n.T(ctx, "scripts.version.published", i18n.Args{"day": loc.Date(ver.PublishedAt), "by": web.ActorName(ctx, ver.PublishedBy)}),
-			Notes: ver.Notes, Gens: loc.N("scripts.version.gens", int64(ver.Generations)), Current: ver.Current, HasPrev: ver.Number > 1}
-		v.Versions = append(v.Versions, row)
-	}
+	v.Next = nextVersion(v.Versions)
 	if v.Generations, err = h.Scripts.Generations(ctx, s.ID); err != nil {
 		return err
 	}
-	rows, err := h.Generations.OfScript(ctx, s.ID, scope(ctx))
-	if err != nil {
+	if v.GenRows, err = h.Generations.OfScript(ctx, s.ID, scope(ctx)); err != nil {
 		return err
-	}
-	for _, r := range rows {
-		gr := genRow{ID: r.ID, RouterName: r.RouterName, Version: "v" + itoa(r.Version), Created: loc.Date(r.CreatedAt), State: stateWord(ctx, r.RouterState)}
-		gr.StateSt = routerStateKind(r.RouterState)
-		v.GenRows = append(v.GenRows, gr)
 	}
 	v.CanGenerate = !s.Archived && s.Current > 0
 	if v.Draft {
@@ -198,14 +114,22 @@ func (h *handler) renderPage(c *echo.Context, code int, v scriptView) error {
 		if err != nil {
 			return err
 		}
-		v.Panel = makePanel(ctx, p, fs)
-		v.Panel.Live, v.Panel.ScriptID = true, s.ID
+		v.Panel = makePanel(ctx, p, fs, s.ID, true)
 		if v.Agent, err = h.agentBand(c, s.ID); err != nil {
 			return err
 		}
 	}
 	v.Line = statusLine(ctx, s, v)
-	if v.Activity, err = h.activity(ctx, s); err != nil {
+	v.Activity, err = web.RecentActivity(ctx, h.DB.R, scripts.Subject(s.ID), s.Name, 10, func(e events.Event, _ i18n.Args) (string, string) {
+		if e.Type == "routerscript.archived" {
+			if events.Bool(e.Payload, "archived") {
+				return "scripts.event.archived", ""
+			}
+			return "scripts.event.unarchived", ""
+		}
+		return "", ""
+	})
+	if err != nil {
 		return err
 	}
 	sh := h.shell(c, s.Name, ListPath)
@@ -216,8 +140,6 @@ func (h *handler) renderPage(c *echo.Context, code int, v scriptView) error {
 	return web.Render(c, code, scriptPage(sh, v))
 }
 
-// genKind: Generate for a new router is the page's primary action unless a
-// draft's Publish is.
 func genKind(draft bool) ui.ActionKind {
 	if draft {
 		return ui.Ordinary
@@ -225,7 +147,6 @@ func genKind(draft bool) ui.ActionKind {
 	return ui.Primary
 }
 
-// stateWord is a router state in words; "" is not registered.
 func stateWord(ctx context.Context, state string) string {
 	if state == "" {
 		state = "none"
@@ -233,60 +154,42 @@ func stateWord(ctx context.Context, state string) string {
 	return i18n.T(ctx, "generations.router_state."+state)
 }
 
-// routerStateKind is a router state's marker (awaiting setup has the ring).
+var routerKinds = map[string]string{"awaiting": "unknown", "active": "ok", "paused": "paused", "removing": "gone", "removed": "gone"}
+
 func routerStateKind(state string) string {
-	switch state {
-	case "awaiting":
-		return "unknown"
-	case "active":
-		return "ok"
-	case "paused":
-		return "paused"
-	case "removing", "removed":
-		return "gone"
+	if k := routerKinds[state]; k != "" {
+		return k
 	}
 	return "off"
 }
 
-// statusLine is "current v4 · draft based on v4 · 3 generations".
 func statusLine(ctx context.Context, s scripts.Script, v scriptView) string {
-	loc := i18n.From(ctx)
-	out := i18n.T(ctx, "scripts.line.current", i18n.Args{"version": strconv.Itoa(s.Current)})
-	if s.Current == 0 {
-		out = i18n.T(ctx, "scripts.no_version")
+	parts := []string{i18n.T(ctx, "scripts.no_version")}
+	if s.Current > 0 {
+		parts[0] = i18n.T(ctx, "scripts.line.current", i18n.Args{"version": itoa(s.Current)})
 	}
-	switch {
-	case v.Draft && v.BasedOn > 0:
-		out += " · " + i18n.T(ctx, "scripts.line.draft_based", i18n.Args{"version": strconv.Itoa(v.BasedOn)})
-	case v.Draft:
-		out += " · " + i18n.T(ctx, "scripts.line.draft")
+	if v.Draft && v.BasedOn > 0 {
+		parts = append(parts, i18n.T(ctx, "scripts.line.draft_based", i18n.Args{"version": itoa(v.BasedOn)}))
+	} else if v.Draft {
+		parts = append(parts, i18n.T(ctx, "scripts.line.draft"))
 	}
 	if s.Current > 0 {
-		out += " · " + loc.N("scripts.line.gens", int64(v.Generations))
+		parts = append(parts, i18n.From(ctx).N("scripts.line.gens", int64(v.Generations)))
 	}
 	if s.Archived {
-		out += " · " + i18n.T(ctx, "scripts.archived")
+		parts = append(parts, i18n.T(ctx, "scripts.archived"))
 	}
-	return out
+	return strings.Join(parts, " · ")
 }
 
-// edit opens the draft, making one from the current version.
-func (h *handler) edit(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
-	if _, err := h.Scripts.EditDraft(c.Request().Context(), s.ID, web.Actor(c.Request().Context())); err != nil {
-		return notFoundOr(err)
+func (h *handler) edit(c *echo.Context, s scripts.Script) error {
+	if _, err := h.Scripts.EditDraft(c.Request().Context(), s.ID, web.ActorOf(c)); err != nil {
+		return web.NotFound(err, scripts.ErrNotFound, scripts.ErrNoVersion, scripts.ErrNoDraft)
 	}
 	return web.Redirect(c, ScriptHref(s.ID)+"#draft")
 }
 
-func (h *handler) saveDraft(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) saveDraft(c *echo.Context, s scripts.Script) error {
 	ctx := c.Request().Context()
 	d, err := h.Scripts.Draft(ctx, s.ID)
 	if errors.Is(err, scripts.ErrNoDraft) {
@@ -295,17 +198,16 @@ func (h *handler) saveDraft(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	body, _, err := formBody(c, "body", d.Body)
+	body, err := formBody(c, "body", d.Body)
 	if err != nil {
 		return err
 	}
 	rev, _ := strconv.Atoi(c.FormValue("revision"))
-	_, err = h.Scripts.SaveDraft(ctx, s.ID, rev, body, web.Actor(ctx))
+	_, err = h.Scripts.SaveDraft(ctx, s.ID, rev, body, web.ActorOf(c))
 	v := scriptView{S: s, Draft: true, BasedOn: d.BasedOn, Body: body, Revision: rev}
 	var fe store.FieldErrors
 	switch {
 	case errors.Is(err, scripts.ErrDraftChanged):
-		// the posted text stays in the editor; Save and Publish are off
 		v.Stale = true
 		return h.renderPage(c, http.StatusConflict, v)
 	case errors.As(err, &fe):
@@ -320,12 +222,8 @@ func (h *handler) saveDraft(c *echo.Context) error {
 	return web.Redirect(c, ScriptHref(s.ID)+"?saved=1#draft")
 }
 
-func (h *handler) discard(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
-	err = h.Scripts.DiscardDraft(c.Request().Context(), s.ID, web.Actor(c.Request().Context()))
+func (h *handler) discard(c *echo.Context, s scripts.Script) error {
+	err := h.Scripts.DiscardDraft(c.Request().Context(), s.ID, web.ActorOf(c))
 	if errors.Is(err, scripts.ErrNoVersion) {
 		return echo.NewHTTPError(http.StatusConflict, "the script has no version")
 	}
@@ -335,29 +233,13 @@ func (h *handler) discard(c *echo.Context) error {
 	return web.Redirect(c, ScriptHref(s.ID)+"?discarded=1")
 }
 
-// ------------------------------------------------------------------ publish
-
 type publishView struct {
-	S                scripts.Script
-	Next             int
-	Revision         int
-	Errors, Warnings []panelProblem
-	Notes            string
-	NotesErr         string
-	Confirm          bool
-	Unticked         bool // a post with warnings and no tick
-	Stale            bool
-	Generations      int
-}
-
-func problems(ctx context.Context, fs []params.Finding, sev string) []panelProblem {
-	var out []panelProblem
-	for _, f := range fs {
-		if f.Severity == sev {
-			out = append(out, panelProblem{Line: f.Line, Sev: sev, Text: findingText(ctx, f)})
-		}
-	}
-	return out
+	S                        scripts.Script
+	Next, Revision           int
+	Errors, Warnings         []panelProblem
+	Notes, NotesErr          string
+	Confirm, Unticked, Stale bool
+	Generations              int
 }
 
 func (h *handler) renderPublish(c *echo.Context, code int, v publishView) error {
@@ -366,10 +248,7 @@ func (h *handler) renderPublish(c *echo.Context, code int, v publishView) error 
 	if err != nil {
 		return err
 	}
-	v.Next = 1
-	if len(vs) > 0 {
-		v.Next = vs[0].Number + 1
-	}
+	v.Next = nextVersion(vs)
 	if v.Generations, err = h.Scripts.Generations(ctx, v.S.ID); err != nil {
 		return err
 	}
@@ -378,17 +257,14 @@ func (h *handler) renderPublish(c *echo.Context, code int, v publishView) error 
 		if err != nil {
 			return err
 		}
-		v.Errors, v.Warnings = problems(ctx, fs, params.Error), problems(ctx, fs, params.Warning)
+		errs, warns := params.SplitFindings(fs)
+		v.Errors, v.Warnings = toProblems(ctx, errs), toProblems(ctx, warns)
 	}
-	title := i18n.T(ctx, "scripts.publish.title", i18n.Args{"version": strconv.Itoa(v.Next)})
+	title := i18n.T(ctx, "scripts.publish.title", i18n.Args{"version": itoa(v.Next)})
 	return web.Render(c, code, publishPage(h.shell(c, title, ListPath), v, title))
 }
 
-func (h *handler) publishPage(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) publishPage(c *echo.Context, s scripts.Script) error {
 	d, err := h.Scripts.Draft(c.Request().Context(), s.ID)
 	if errors.Is(err, scripts.ErrNoDraft) {
 		return web.Redirect(c, ScriptHref(s.ID))
@@ -399,19 +275,13 @@ func (h *handler) publishPage(c *echo.Context) error {
 	return h.renderPublish(c, http.StatusOK, publishView{S: s, Revision: d.Revision})
 }
 
-func (h *handler) publish(c *echo.Context) error {
-	s, err := h.load(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) publish(c *echo.Context, s scripts.Script) error {
 	ctx := c.Request().Context()
 	rev, _ := strconv.Atoi(c.FormValue("revision"))
 	v := publishView{S: s, Revision: rev, Notes: c.FormValue("notes"), Confirm: c.FormValue("confirm") == "1"}
-	n, err := h.Scripts.Publish(ctx, s.ID, rev, v.Notes, v.Confirm, web.Actor(ctx))
-	var (
-		pe *scripts.PublishError
-		fe store.FieldErrors
-	)
+	n, err := h.Scripts.Publish(ctx, s.ID, rev, v.Notes, v.Confirm, web.ActorOf(c))
+	var pe *scripts.PublishError
+	var fe store.FieldErrors
 	switch {
 	case errors.Is(err, scripts.ErrNoDraft):
 		return web.Redirect(c, ScriptHref(s.ID))
@@ -427,5 +297,5 @@ func (h *handler) publish(c *echo.Context) error {
 	case err != nil:
 		return err
 	}
-	return web.Redirect(c, ScriptHref(s.ID)+"?published="+strconv.Itoa(n))
+	return web.Redirect(c, ScriptHref(s.ID)+"?published="+itoa(n))
 }

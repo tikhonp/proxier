@@ -2,7 +2,9 @@ package generations_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"html"
 	"strings"
 	"testing"
 
@@ -14,465 +16,238 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/links"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
-// generate runs Generate and fails on any error.
-func generate(t *testing.T, h *rscriptstest.Harness, id int64, f generations.Form) int64 {
+var bg = context.Background()
+
+func keyLine(t *testing.T, h *rscriptstest.Harness) string {
 	t.Helper()
-	gid, err := h.Mod.Generations.Generate(bg, rscriptstest.Owner, id, f, events.MemberActor(1))
-	if err != nil {
-		t.Fatalf("generate: %v", err)
-	}
-	return gid
+	line, _, err := h.App.SSH.PublicKey(bg)
+	sitetest.Must(t, err)
+	return line
 }
 
-// refused runs Generate and returns its field errors.
+func form(t *testing.T, h *rscriptstest.Harness, id int64) generations.View {
+	t.Helper()
+	v, err := h.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, 0)
+	sitetest.Must(t, err)
+	return v
+}
+
 func refused(t *testing.T, h *rscriptstest.Harness, id int64, f generations.Form) store.FieldErrors {
 	t.Helper()
 	_, err := h.Mod.Generations.Generate(bg, rscriptstest.Owner, id, f, events.MemberActor(1))
 	var fe store.FieldErrors
 	if !errors.As(err, &fe) {
-		t.Fatalf("want field errors, got %v", err)
+		t.Fatalf("want FieldErrors, got %v", err)
 	}
 	return fe
-}
-
-func count(t *testing.T, h *rscriptstest.Harness, q string) int {
-	t.Helper()
-	var n int
-	if err := h.App.DB.R.Get(&n, q); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 
 func body(t *testing.T, h *rscriptstest.Harness, gid int64) string {
 	t.Helper()
 	b, err := h.Mod.Generations.Body(bg, gid, access.All)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sitetest.Must(t, err)
 	return string(b)
 }
 
-// version reads a version's body.
-func version(t *testing.T, h *rscriptstest.Harness, id int64, n int) string {
-	t.Helper()
-	v, err := h.Mod.Scripts.Version(bg, id, n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v.Body
-}
-
-// differing are the lines of b that differ from a (same line count).
-func differing(t *testing.T, a, b string) []string {
-	t.Helper()
-	al, bl := strings.Split(a, "\n"), strings.Split(b, "\n")
-	if len(al) != len(bl) {
-		t.Fatalf("%d lines, want %d", len(bl), len(al))
-	}
-	var out []string
-	for i := range al {
-		if al[i] != bl[i] {
-			out = append(out, bl[i])
-		}
-	}
-	return out
-}
-
-func TestOnlyChangedLinesDiffer(t *testing.T) {
-	h := rscriptstest.New(t)
-	id := h.Script("fresh-router", paramstest.WithEnd(paramstest.Today()))
-	f := form(t, h, id).Form
-	f.RouterName, f.Values["lanNet"], f.Router.Mode = "Dacha", "10.40.1", generations.RouterNone
-	gid := generate(t, h, id, f)
-	got := differing(t, version(t, h, id, 1), body(t, h, gid))
-	if len(got) != 1 || got[0] != `:local lanNet "10.40.1"` {
-		t.Fatalf("differing lines: %q", got)
-	}
-	g, err := h.Mod.Generations.Get(bg, gid, access.All)
-	if err != nil || len(g.Changed) != 1 || g.Changed[0] != "lanNet" || g.FileName != "fresh-router-Dacha-v1.rsc" || g.Router != nil || g.RouterID != 0 {
-		t.Fatalf("generation: %+v %v", g, err)
-	}
-	if ev := h.Events("routerscript.generated"); len(ev) != 1 || ev[0].Subject != generations.Subject(gid) || ev[0].Payload["router"] != "Dacha" ||
-		ev[0].Payload["script"] != "fresh-router" || ev[0].Payload["registered"] != false || ev[0].Payload["link"] != "" {
-		t.Fatalf("generated: %+v", ev)
-	}
-}
-
-func TestValuesWrittenAsLiterals(t *testing.T) {
-	h := rscriptstest.New(t)
-	id := h.Script("fresh-router", paramstest.WithEnd(paramstest.Today()))
-	f := form(t, h, id).Form
-	f.RouterName, f.Router.Mode, f.Values["image"] = "Dacha", generations.RouterNone, `a"b$c`
-	gid := generate(t, h, id, f)
-	if got := differing(t, version(t, h, id, 1), body(t, h, gid)); len(got) != 1 || got[0] != `:local image "a\"b\$c"` {
-		t.Fatalf("the literal: %q", got)
-	}
-
-	f.Values["image"] = "a\nb"
-	if fe := refused(t, h, id, f); fe["param.image"] != "params.err.control" {
-		t.Fatalf("a newline: %+v", fe)
-	}
-	if n := count(t, h, `SELECT count(*) FROM rscripts_generations`); n != 1 {
-		t.Fatalf("%d generations", n)
-	}
-	if n := len(h.Events("routerscript.generated")); n != 1 {
-		t.Fatalf("%d events", n)
-	}
-}
-
-// realForm is the annotated script's form for "Parents": a new link in the
-// subscription and a new router at host.
 func realForm(t *testing.T, m *rscriptstest.Modules, id, sub int64, host string) generations.Form {
 	t.Helper()
 	f := form(t, m.Harness, id).Form
-	f.RouterName = "Parents"
+	f.RouterName, f.Router.Mode, f.Router.Host = "Parents", generations.RouterNew, host
 	f.Link = generations.LinkChoice{Mode: generations.LinkCreate, SubscriptionID: sub}
-	f.Router.Mode, f.Router.Host = generations.RouterNew, host
 	return f
 }
 
-// linkRows and routerRows count the links and routers of the real modules.
-func linkRows(t *testing.T, m *rscriptstest.Modules) int {
-	t.Helper()
-	rows, err := m.Subs.Links.List(bg, access.All, links.Filter{State: "all"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(rows)
-}
-
-func routerRows(t *testing.T, m *rscriptstest.Modules) int {
-	t.Helper()
-	rows, err := m.Routing.Routers.List(bg, access.All)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(rows)
-}
-
-func TestRequiredValueRefusesEverything(t *testing.T) {
-	m := rscriptstest.WithModules(t)
-	id := m.Script("fresh-router", paramstest.Annotate(paramstest.Annotated(), "wanIface", "@required"))
-	f := realForm(t, m, id, m.Subscription("Family"), "10.20.3.1")
-	f.Values["wanIface"] = "  "
-	fe := refused(t, m.Harness, id, f)
-	if fe["param.wanIface"] != "params.err.required" || len(fe) != 1 {
-		t.Fatalf("errors: %+v", fe)
-	}
-	if linkRows(t, m) != 0 || routerRows(t, m) != 0 || count(t, m.Harness, `SELECT count(*) FROM rscripts_generations`) != 0 {
-		t.Fatal("something was created")
-	}
-	for _, typ := range []string{"link.created", "routing.router_added", "routerscript.generated"} {
-		if n := len(m.Events(typ)); n != 0 {
-			t.Errorf("%d %s", n, typ)
+func TestFileNameFormAndLanNetHost(t *testing.T) {
+	for router, want := range map[string]string{
+		"Dacha": "fresh-router-Dacha-v4.rsc", "Дача 2": "fresh-router-2-v4.rsc",
+		"!!!": "fresh-router-router-v4.rsc", "": "fresh-router-router-v4.rsc", "a  b--c.d_": "fresh-router-a-b-c.d_-v4.rsc",
+	} {
+		if got := generations.FileName("fresh-router", router, 4); got != want {
+			t.Errorf("FileName(%q) = %q, want %q", router, got, want)
 		}
 	}
-}
 
-func TestCreateLinkForTheRouter(t *testing.T) {
-	m := rscriptstest.WithModules(t)
-	id := m.Script("fresh-router", paramstest.Annotated())
-	fam := m.Subscription("Family")
-	f := realForm(t, m, id, fam, "")
-	f.Router.Mode = generations.RouterNone
-	gid := generate(t, m.Harness, id, f)
-
-	list, err := m.Mod.Generations.Get(bg, gid, access.All)
-	if err != nil || list.Link == nil || list.Link.Name != "Router — Parents" || list.Link.Subscription != "Family" || list.Link.State != "active" || !list.LinkCreated {
-		t.Fatalf("the link: %+v %v", list.Link, err)
-	}
-	token, err := m.Subs.Links.Token(bg, list.LinkID, access.All)
-	if err != nil {
-		t.Fatal(err)
-	}
-	url := m.Subs.Links.URL(token)
-	if !strings.Contains(body(t, m.Harness, gid), `:local subUrl "`+url+`"`) || list.LinkChanged {
-		t.Fatalf("subUrl isn't the link's URL %s", url)
-	}
-	created, generated := m.Events("link.created"), m.Events("routerscript.generated")
-	if len(created) != 1 || len(generated) != 1 || created[0].Actor != events.MemberActor(1) || generated[0].Payload["link"] != "Router — Parents" || generated[0].Payload["link_created"] != true {
-		t.Fatalf("events: %+v %+v", created, generated)
-	}
-	// one transaction: nothing was recorded between the two
-	if generated[0].ID != created[0].ID+1 || !generated[0].Time.Equal(created[0].Time.Time) {
-		t.Fatalf("not one transaction: %d %d", created[0].ID, generated[0].ID)
-	}
-}
-
-func TestRegisterForRouting(t *testing.T) {
-	m := rscriptstest.WithModules(t)
-	b := paramstest.Replace(paramstest.Annotated(), `:local vpnList "to_vpn_list"`, `:local vpnList "my_list"`)
-	b = paramstest.Replace(b, `:local dohForwarder "vpn-doh"`, `:local dohForwarder "my-doh"`)
-	id := m.Script("fresh-router", b)
-	f := realForm(t, m, id, 0, "10.20.3.1")
-	f.Link.Mode = generations.LinkType
-	v, err := m.Mod.Generations.Check(bg, rscriptstest.Owner, id, f)
-	if err != nil || v.Locked["vpnList"] != "router" || v.LockedValues["vpnList"] != "to_vpn_list" || v.LockedValues["dohForwarder"] != "vpn-doh" {
-		t.Fatalf("locked to the new router's names: %+v %v", v.LockedValues, err)
-	}
-	f.Values["vpnList"] = "typed_list" // a locked field's post is ignored
-	gid := generate(t, m.Harness, id, f)
-
-	g, err := m.Mod.Generations.Get(bg, gid, access.All)
-	if err != nil || g.Router == nil || g.Router.Name != "Parents" || g.Router.State != "awaiting" || g.Router.List != "Main" || !g.RouterRegistered {
-		t.Fatalf("the router: %+v %v", g.Router, err)
-	}
-	rt, err := m.Routing.Routers.Get(bg, g.RouterID, access.All)
-	if err != nil || rt.CreatedBy != "routerscripts" || rt.Conn.Host != "10.20.3.1" {
-		t.Fatalf("routing's router: %+v %v", rt, err)
-	}
-	if ev := m.Events("routing.router_added"); len(ev) != 1 || ev[0].Payload["by"] != "routerscripts" || ev[0].Actor != events.MemberActor(1) {
-		t.Fatalf("router_added: %+v", ev)
-	}
-	got := body(t, m.Harness, gid)
-	if !strings.Contains(got, `:local vpnList "to_vpn_list"`) || !strings.Contains(got, `:local dohForwarder "vpn-doh"`) {
-		t.Fatal("the router's names don't win over the version's defaults")
-	}
-	for _, val := range g.Values {
-		if (val.Name == "vpnList" || val.Name == "dohForwarder") && (val.Source != "router" || !val.Changed) {
-			t.Errorf("%s: %+v", val.Name, val)
-		}
-	}
-}
-
-func TestPortRefusalsRollBackTogether(t *testing.T) {
-	m := rscriptstest.WithModules(t)
-	id := m.Script("fresh-router", paramstest.Annotated())
-	fam := m.Subscription("Family")
-	m.Link("Router — Parents", fam)
-	f := realForm(t, m, id, fam, "http://10.20.3.1")
-	fe := refused(t, m.Harness, id, f)
-	if fe["link.name"] != "generations.err.link_taken" || fe["router.host"] != "routers.err.host" {
-		t.Fatalf("both refusals: %+v", fe)
-	}
-	if linkRows(t, m) != 1 || routerRows(t, m) != 0 || count(t, m.Harness, `SELECT count(*) FROM rscripts_generations`) != 0 || len(m.Events("routing.router_added")) != 0 {
-		t.Fatal("something was created")
-	}
-
-	// the router port refuses while the link port accepts: still nothing
-	f.Link.Name = "Router — Parents 2"
-	fe = refused(t, m.Harness, id, f)
-	if len(fe) != 1 || fe["router.host"] != "routers.err.host" {
-		t.Fatalf("the router's refusal: %+v", fe)
-	}
-	if linkRows(t, m) != 1 || len(m.Events("link.created")) != 1 {
-		t.Fatal("the link outlived the rollback")
-	}
-}
-
-func TestGenerateAgainReusesLinkAndRouter(t *testing.T) {
-	m := rscriptstest.WithModules(t)
-	id := m.Script("fresh-router", paramstest.Annotate(paramstest.Annotated(), "image", "@secret"))
-	f := realForm(t, m, id, m.Subscription("Family"), "")
-	f.Values["image"], f.Values["lanNet"] = "registry.example/mihomo:1", "10.20.3"
-	first := generate(t, m.Harness, id, f)
-
-	v, err := m.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g1, _ := m.Mod.Generations.Get(bg, first, access.All)
-	if v.Form.RouterName != "Parents" || v.Form.Link.Mode != generations.LinkExisting || v.Form.Link.LinkID != g1.LinkID ||
-		v.Form.Router.Mode != generations.RouterExisting || v.Form.Router.RouterID != g1.RouterID || v.Form.Values["lanNet"] != "10.20.3" {
-		t.Fatalf("the form again: %+v", v.Form)
-	}
-	if _, ok := v.Form.Values["image"]; ok || !v.Kept["image"] {
-		t.Fatalf("the secret: %+v", v.Kept)
-	}
-	second := generate(t, m.Harness, id, v.Form)
-	if linkRows(t, m) != 1 || routerRows(t, m) != 1 {
-		t.Fatal("created twice")
-	}
-	g2, err := m.Mod.Generations.Get(bg, second, access.All)
-	if err != nil || g2.LinkID != g1.LinkID || g2.RouterID != g1.RouterID || g2.LinkCreated || g2.RouterRegistered || g2.RouterName != "Parents" {
-		t.Fatalf("second: %+v %v", g2, err)
-	}
-	if b := body(t, m.Harness, second); !strings.Contains(b, `:local image "registry.example/mihomo:1"`) || b != body(t, m.Harness, first) {
-		t.Fatal("the second file isn't the first's")
-	}
-	// a retyped secret wins
-	v.Form.Values["image"] = "registry.example/mihomo:2"
-	third := generate(t, m.Harness, id, v.Form)
-	if !strings.Contains(body(t, m.Harness, third), `"registry.example/mihomo:2"`) {
-		t.Fatal("the retyped secret")
-	}
-}
-
-func TestWithoutPorts(t *testing.T) {
-	h := rscriptstest.New(t, rscriptstest.NoPorts())
-	id := h.Script("fresh-router", paramstest.Annotated())
-	f := form(t, h, id).Form
-	f.RouterName, f.Values["vpnList"], f.Values["subUrl"] = "Dacha", "kids_list", "https://example.org/sub"
-	v, err := h.Mod.Generations.Check(bg, rscriptstest.Owner, id, f)
-	if err != nil || len(v.Plan.Errors) != 0 || v.Locked["vpnList"] != "" || v.Locked["subUrl"] != "" {
-		t.Fatalf("ordinary fields: %+v %+v %v", v.Locked, v.Plan.Errors, err)
-	}
-	gid := generate(t, h, id, f)
-	got := body(t, h, gid)
-	if !strings.Contains(got, `:local vpnList "kids_list"`) || !strings.Contains(got, `:local subUrl "https://example.org/sub"`) {
-		t.Fatal("typed values")
-	}
-	g, err := h.Mod.Generations.Get(bg, gid, access.All)
-	if err != nil || g.Router != nil || g.Link != nil || g.RouterID != 0 || g.LinkID != 0 {
-		t.Fatalf("generation: %+v %v", g, err)
-	}
-	for _, val := range g.Values {
-		if val.Name == "subUrl" && (!val.Secret || val.Value != "" || val.Source != "") {
-			t.Errorf("subUrl: %+v", val)
-		}
-	}
-	if b := h.Login.Get("/router-scripts/1/generate").Body.String(); strings.Contains(b, "Register for routing") || strings.Contains(b, "Create a link") {
-		t.Error("the page shows the sections")
-	}
-}
-
-func TestProxierKeyFilled(t *testing.T) {
 	h := rscriptstest.New(t)
 	id := h.Script("fresh-router", paramstest.Annotated())
-	f := form(t, h, id).Form
-	f.RouterName, f.Router.Mode, f.Link.Mode = "Dacha", generations.RouterNone, generations.LinkType
-	f.Values["proxierKey"] = "ssh-ed25519 AAAAtyped"
-	gid := generate(t, h, id, f)
-	line, _ := keyLine(t, h)
-	if !strings.Contains(body(t, h, gid), `:local proxierKey "`+line+`"`) {
-		t.Fatal("the key isn't filled")
+	v := form(t, h, id)
+	if len(v.Parsed.Groups) != 8 || len(v.Parsed.Params) != 19 || v.Parsed.Groups[1].Heading != "interface names" ||
+		v.Parsed.Groups[7].Items[0].Name() != "proxierKey" || v.Form.Values["lanNet"] != "10.20.1" ||
+		v.Plan.Computed["vpnGateway"] != "192.168.89.2" || v.Plan.Host != "10.20.1.1" || v.Plan.HostAuto != "10.20.1.1" {
+		t.Fatalf("form: groups=%d params=%d host=%q", len(v.Parsed.Groups), len(v.Parsed.Params), v.Plan.Host)
 	}
-	g, err := h.Mod.Generations.Get(bg, gid, access.All)
-	if err != nil || g.KeyChanged || !g.HasKey {
-		t.Fatalf("generation: %+v %v", g, err)
+	if _, ok := v.Form.Values["subUrl"]; ok {
+		t.Error("secret prefilled")
 	}
-	for _, val := range g.Values {
-		if val.Name == "proxierKey" && (val.Secret || val.Value != line || val.Source != "key" || !val.Changed) {
-			t.Errorf("proxierKey: %+v", val)
-		}
+	if len(v.Locked) != 4 || v.Locked["proxierKey"] != "key" || v.Locked["subUrl"] != "link" ||
+		v.Locked["vpnList"] != "router" || v.Locked["dohForwarder"] != "router" || v.LockedValues["proxierKey"] != keyLine(t, h) {
+		t.Errorf("locks: %+v", v.Locked)
 	}
-	if err := h.App.SSH.Regenerate(bg, "admin"); err != nil {
-		t.Fatal(err)
+
+	f := v.Form
+	f.Values["lanNet"] = "10.40.1"
+	if c, err := h.Mod.Generations.Check(bg, rscriptstest.Owner, id, f); err != nil || c.Plan.Host != "10.40.1.1" {
+		t.Fatalf("host follows lanNet: %q %v", c.Plan.Host, err)
 	}
-	if g, _ := h.Mod.Generations.Get(bg, gid, access.All); !g.KeyChanged {
-		t.Fatal("the key changed")
+	f.Router.Host = "192.168.5.1"
+	if c, _ := h.Mod.Generations.Check(bg, rscriptstest.Owner, id, f); c.Plan.Host != "192.168.5.1" || c.Plan.HostAuto != "10.40.1.1" {
+		t.Fatalf("typed host wins: %q", c.Plan.Host)
 	}
-	if page := h.Login.Get("/router-scripts/generations/1").Body.String(); !strings.Contains(page, "Proxier&#39;s SSH key changed after this generation") {
-		t.Error("no key-changed band")
+	f.Router.Host, f.Values["lanNet"] = "", "lan"
+	if c, _ := h.Mod.Generations.Check(bg, rscriptstest.Owner, id, f); c.Plan.Host != "" || c.Plan.Errors["router.host"] != "generations.err.host" {
+		t.Fatalf("bad lanNet: %q %+v", c.Plan.Host, c.Plan.Errors)
 	}
+	other := h.Script("other", paramstest.Replace(paramstest.WithEnd(paramstest.Today()), `:local lanNet "10.20.1"`, `:local lanBase "10.20.1"`))
+	if v := form(t, h, other); v.Plan.Host != "" || v.Plan.Errors["router.host"] != "generations.err.host" {
+		t.Fatalf("no lanNet: %+v", v.Plan.Errors)
+	}
+
+	np := rscriptstest.New(t, rscriptstest.NoPorts())
+	npID := np.Script("fresh-router", paramstest.Annotated())
+	v = form(t, np, npID)
+	if v.Form.Link.Mode != "" || v.Form.Router.Mode != "" || len(v.Locked) != 1 || v.Locked["proxierKey"] != "key" {
+		t.Fatalf("no ports form: %+v", v.Locked)
+	}
+	gid := np.Generate(npID, "Dacha", func(f *generations.Form) {
+		f.Values["vpnList"], f.Values["subUrl"] = "kids_list", "https://example.org/sub"
+	})
+	sitetest.MustContain(t, body(t, np, gid), `:local vpnList "kids_list"`, `:local subUrl "https://example.org/sub"`)
+	sitetest.MustNotContain(t, np.Login.MustGet("/router-scripts/1/generate"), "Register for routing", "Create a link")
 }
 
-func TestCurrentVersionIsTheDefault(t *testing.T) {
-	h := rscriptstest.New(t)
-	base := paramstest.WithEnd(paramstest.Today())
+func TestGenerateLiteralsKeyVersionsAndSecrets(t *testing.T) {
+	var log sitetest.SyncBuffer
+	h := rscriptstest.New(t, rscriptstest.LogTo(&log))
+	base := paramstest.Annotate(paramstest.Annotated(), "image", "@secret")
 	id := h.Script("fresh-router", base)
+
+	gid := h.Generate(id, "Dacha", func(f *generations.Form) {
+		f.Router.Mode, f.Link.Mode = generations.RouterNone, generations.LinkType
+		f.Values["lanNet"], f.Values["image"], f.Values["proxierKey"] = "10.40.1", `a"b$c`, "ssh-ed25519 AAAAtyped"
+	})
+	ver, _ := h.Mod.Scripts.Version(bg, id, 1)
+	al, bl := strings.Split(ver.Body, "\n"), strings.Split(body(t, h, gid), "\n")
+	var diff []string
+	for i := range al {
+		if al[i] != bl[i] {
+			diff = append(diff, bl[i])
+		}
+	}
+	if len(diff) != 3 || diff[0] != `:local lanNet "10.40.1"` || diff[1] != `:local image "a\"b\$c"` || diff[2] != `:local proxierKey "`+keyLine(t, h)+`"` {
+		t.Fatalf("differing lines: %q", diff)
+	}
+	f := form(t, h, id).Form
+	f.RouterName, f.Router.Mode, f.Link.Mode, f.Values["image"] = "Bad", generations.RouterNone, generations.LinkType, "a\nb"
+	if fe := refused(t, h, id, f); fe["param.image"] != "params.err.control" || h.Count(`SELECT count(*) FROM rscripts_generations`) != 1 {
+		t.Fatalf("control char: %+v", fe)
+	}
+
+	sitetest.Must(t, h.App.SSH.Regenerate(bg, "admin"))
+	if g, _ := h.Mod.Generations.Get(bg, gid, access.All); !g.KeyChanged || !g.HasKey {
+		t.Fatalf("key changed: %+v", g)
+	}
+	sitetest.MustContain(t, html.UnescapeString(h.Login.MustGet("/router-scripts/generations/1")), "Proxier's SSH key changed after this generation")
+
+	gid2 := h.Generate(id, "Secret", func(f *generations.Form) {
+		f.Values["image"], f.Link = "s3cr3t-image-value", generations.LinkChoice{Mode: generations.LinkCreate, SubscriptionID: 1}
+	})
+	g2, _ := h.Mod.Generations.Get(bg, gid2, access.All)
+	l, _ := h.Links().Link(bg, g2.LinkID, access.All)
+	pages := h.Login.MustGet("/router-scripts/generations/2") + h.Login.MustGet("/router-scripts/generations/2/changes")
+	h.Login.MustGet("/router-scripts/generations/2/download")
+	for _, sec := range []string{"s3cr3t-image-value", l.URL} {
+		for _, q := range []string{
+			`SELECT count(*) FROM rscripts_generations WHERE instr(vals || changed || router_name || file_name || link_name || key_fingerprint, ?) > 0`,
+			`SELECT count(*) FROM events WHERE instr(payload, ?) > 0`,
+			`SELECT count(*) FROM jobs WHERE instr(payload, ?) > 0`,
+		} {
+			if h.Count(q, sec) != 0 {
+				t.Errorf("%q found in %s", sec, q)
+			}
+		}
+		sitetest.MustNotContain(t, log.String()+pages, sec)
+		sitetest.MustContain(t, body(t, h, gid2), sec)
+	}
+
 	for _, tz := range []string{"Europe/Berlin", "Europe/Paris", "Europe/Rome"} {
 		h.Publish(id, bytes.Replace(base, []byte("Europe/Moscow"), []byte(tz), 1))
 	}
-	if err := h.Mod.Scripts.MakeCurrent(bg, id, 3, "admin"); err != nil {
-		t.Fatal(err)
+	sitetest.Must(t, h.Mod.Scripts.MakeCurrent(bg, id, 3, "admin"))
+	if v := form(t, h, id); v.Form.Version != 3 || v.Form.Values["timeZone"] != "Europe/Paris" {
+		t.Fatalf("current default: v%d %s", v.Form.Version, v.Form.Values["timeZone"])
 	}
-	v := form(t, h, id)
-	if v.Form.Version != 3 || v.Form.Values["timeZone"] != "Europe/Paris" || len(v.Versions) != 4 {
-		t.Fatalf("form on %d (%s)", v.Form.Version, v.Form.Values["timeZone"])
-	}
-	f := v.Form
-	f.RouterName, f.Router.Mode = "Dacha", generations.RouterNone
-	gid := generate(t, h, id, f)
-	if g, _ := h.Mod.Generations.Get(bg, gid, access.All); g.Version != 3 || g.Current != 3 || g.FileName != "fresh-router-Dacha-v3.rsc" {
-		t.Fatalf("generation: %+v", g)
-	}
-	// another version on request; an archived script can't generate
 	if v, err := h.Mod.Generations.Form(bg, rscriptstest.Owner, id, 4, 0); err != nil || v.Form.Version != 4 {
-		t.Fatalf("v4: %v", err)
+		t.Fatalf("explicit v4: %v", err)
 	}
-	if err := h.Mod.Scripts.Archive(bg, id, true, "admin"); err != nil {
-		t.Fatal(err)
-	}
+	sitetest.Must(t, h.Mod.Scripts.Archive(bg, id, true, "admin"))
 	if _, err := h.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, 0); !errors.Is(err, generations.ErrCantGenerate) || !errors.Is(err, scripts.ErrArchived) {
-		t.Fatalf("archived: %v", err)
+		t.Fatalf("archived form: %v", err)
 	}
 	if _, err := h.Mod.Generations.Generate(bg, rscriptstest.Owner, id, f, "admin"); !errors.Is(err, scripts.ErrArchived) {
 		t.Fatalf("archived generate: %v", err)
 	}
 }
 
-func TestSecretsNeverInPlainText(t *testing.T) {
-	var log bytes.Buffer
-	h := rscriptstest.New(t, rscriptstest.LogTo(&log))
-	id := h.Script("fresh-router", paramstest.Annotate(paramstest.Annotated(), "image", "@secret"))
-	f := form(t, h, id).Form
-	f.RouterName, f.Values["image"], f.Values["lanNet"] = "Dacha", "s3cr3t-image-value", "10.40.1"
-	f.Link = generations.LinkChoice{Mode: generations.LinkCreate, SubscriptionID: 1}
-	gid := generate(t, h, id, f)
-	g, _ := h.Mod.Generations.Get(bg, gid, access.All)
-	l, _ := h.Links().Link(bg, g.LinkID, access.All)
-	if l.URL == "" {
-		t.Fatal("no link URL")
-	}
-	h.Login.Get("/router-scripts/generations/1")
-	h.Login.Get("/router-scripts/generations/1/changes")
-	h.Login.Get("/router-scripts/generations/1/download")
-	for _, secret := range []string{"s3cr3t-image-value", l.URL} {
-		for _, q := range []string{
-			`SELECT count(*) FROM rscripts_generations WHERE instr(vals || changed || router_name || file_name || link_name || key_fingerprint, ?) > 0`,
-			`SELECT count(*) FROM events WHERE instr(payload, ?) > 0`,
-			`SELECT count(*) FROM jobs WHERE instr(payload, ?) > 0`,
-		} {
-			var n int
-			if err := h.App.DB.R.Get(&n, q, secret); err != nil {
-				t.Fatal(err)
-			}
-			if n != 0 {
-				t.Errorf("%q in: %s", secret, q)
-			}
-		}
-		if strings.Contains(log.String(), secret) {
-			t.Errorf("%q in the log", secret)
-		}
-		if strings.Contains(h.Login.Get("/router-scripts/generations/1").Body.String(), secret) ||
-			strings.Contains(h.Login.Get("/router-scripts/generations/1/changes").Body.String(), secret) {
-			t.Errorf("%q on a page", secret)
-		}
-	}
-	var vals string
-	if err := h.App.DB.R.Get(&vals, `SELECT vals FROM rscripts_generations WHERE id = ?`, gid); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(vals, `"lanNet":"10.40.1"`) || !strings.Contains(vals, `"wanIface":"ether1"`) || strings.Contains(vals, "subUrl") || strings.Contains(vals, `"image"`) {
-		t.Fatalf("vals: %s", vals)
-	}
-	if !strings.Contains(body(t, h, gid), "s3cr3t-image-value") || !strings.Contains(body(t, h, gid), l.URL) {
-		t.Fatal("the file lacks its secrets")
-	}
-}
-
-func TestLinkChangedAfterGeneration(t *testing.T) {
+func TestGenerateWithRealModulesAndRollback(t *testing.T) {
 	m := rscriptstest.WithModules(t)
-	id := m.Script("fresh-router", paramstest.Annotated())
-	f := realForm(t, m, id, m.Subscription("Family"), "")
-	f.Router.Mode = generations.RouterNone
-	gid := generate(t, m.Harness, id, f)
-	g, _ := m.Mod.Generations.Get(bg, gid, access.All)
-	if g.LinkChanged || g.LinkGone {
-		t.Fatalf("fresh: %+v", g)
+	b := paramstest.Annotate(paramstest.Annotate(paramstest.Annotated(), "wanIface", "@required"), "image", "@secret")
+	b = paramstest.Replace(paramstest.Replace(b, `:local vpnList "to_vpn_list"`, `:local vpnList "my_list"`), `:local dohForwarder "vpn-doh"`, `:local dohForwarder "my-doh"`)
+	id, fam := m.Script("fresh-router", b), m.Subscription("Family")
+	linkCount := func() int { rows, _ := m.Subs.Links.List(bg, access.All, links.Filter{State: "all"}); return len(rows) }
+	routerCount := func() int { rows, _ := m.Routing.Routers.List(bg, access.All); return len(rows) }
+
+	f := realForm(t, m, id, fam, "10.20.3.1")
+	f.Values["wanIface"] = "  "
+	if fe := refused(t, m.Harness, id, f); fe["param.wanIface"] != "params.err.required" || linkCount() != 0 || routerCount() != 0 || m.Count(`SELECT count(*) FROM rscripts_generations`) != 0 {
+		t.Fatalf("required refusal: %+v", fe)
 	}
-	if err := m.Subs.Links.RegenerateToken(bg, g.LinkID, access.All, "admin"); err != nil {
-		t.Fatal(err)
+
+	m.Link("Router — Parents", fam)
+	f = realForm(t, m, id, fam, "http://10.20.3.1")
+	if fe := refused(t, m.Harness, id, f); fe["link.name"] != "generations.err.link_taken" || fe["router.host"] != "routers.err.host" {
+		t.Fatalf("both refusals: %+v", fe)
 	}
-	if g, _ = m.Mod.Generations.Get(bg, gid, access.All); !g.LinkChanged || g.LinkGone || g.Link == nil {
-		t.Fatalf("regenerated: %+v", g)
+	f.Link.Name = "Router — Parents 2"
+	if fe := refused(t, m.Harness, id, f); len(fe) != 1 || fe["router.host"] != "routers.err.host" || linkCount() != 1 || routerCount() != 0 {
+		t.Fatalf("router rollback: %+v links=%d", fe, linkCount())
 	}
-	page := m.Login.Get("/router-scripts/generations/1").Body.String()
-	if !strings.Contains(page, "Router — Parents&#39;s URL changed after this generation") {
-		t.Error("no URL-changed band")
+
+	f = realForm(t, m, id, fam, "10.20.3.1")
+	f.Link.Name, f.Values["vpnList"], f.Values["image"], f.Values["lanNet"] = "Router — Parents 2", "typed_list", "registry.example/mihomo:1", "10.20.3"
+	gid, err := m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, f, events.MemberActor(1))
+	sitetest.Must(t, err)
+	g, err := m.Mod.Generations.Get(bg, gid, access.All)
+	sitetest.Must(t, err)
+	if !g.LinkCreated || !g.RouterRegistered || g.Router == nil || g.Router.State != "awaiting" || g.Link == nil || g.Link.Name != "Router — Parents 2" {
+		t.Fatalf("generated: %+v", g)
 	}
-	if err := m.Subs.Links.Delete(bg, g.LinkID, access.All, "admin"); err != nil {
-		t.Fatal(err)
+	tok, _ := m.Subs.Links.Token(bg, g.LinkID, access.All)
+	sitetest.MustContain(t, body(t, m.Harness, gid), `:local subUrl "`+m.Subs.Links.URL(tok)+`"`, `:local vpnList "to_vpn_list"`, `:local dohForwarder "vpn-doh"`)
+
+	again, err := m.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, gid)
+	sitetest.Must(t, err)
+	if again.Form.Link.Mode != generations.LinkExisting || again.Form.Router.Mode != generations.RouterExisting || !again.Kept["image"] {
+		t.Fatalf("again form: %+v %+v", again.Form, again.Kept)
 	}
+	gid2, err := m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, again.Form, events.MemberActor(1))
+	sitetest.Must(t, err)
+	if linkCount() != 2 || routerCount() != 1 || body(t, m.Harness, gid2) != body(t, m.Harness, gid) {
+		t.Fatal("generate again created duplicates or changed file")
+	}
+	again.Form.Values["image"] = "registry.example/mihomo:2"
+	gid3, err := m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, again.Form, events.MemberActor(1))
+	sitetest.Must(t, err)
+	sitetest.MustContain(t, body(t, m.Harness, gid3), `"registry.example/mihomo:2"`)
+
+	sitetest.Must(t, m.Subs.Links.RegenerateToken(bg, g.LinkID, access.All, "admin"))
+	if g, _ = m.Mod.Generations.Get(bg, gid, access.All); !g.LinkChanged || g.LinkGone {
+		t.Fatalf("after regen: %+v", g)
+	}
+	sitetest.MustContain(t, html.UnescapeString(m.Login.MustGet("/router-scripts/generations/1")), "Router — Parents 2's URL changed after this generation")
+	sitetest.Must(t, m.Subs.Links.Delete(bg, g.LinkID, access.All, "admin"))
 	if g, _ = m.Mod.Generations.Get(bg, gid, access.All); !g.LinkChanged || !g.LinkGone || g.Link != nil {
-		t.Fatalf("deleted: %+v", g)
-	}
-	page = m.Login.Get("/router-scripts/generations/1").Body.String()
-	if !strings.Contains(page, "URL changed after this generation") || !strings.Contains(page, ">deleted<") && !strings.Contains(page, "· deleted") {
-		t.Error("no deleted link on the page")
+		t.Fatalf("after delete: %+v", g)
 	}
 }

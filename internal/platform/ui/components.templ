@@ -114,7 +114,7 @@ templ Dialog(id, title string) {
 
 // AutoDialog is a Dialog that opens immediately when swapped into the page.
 templ AutoDialog(id, title string) {
-	<dialog id={ id } class="pc-dialog" data-auto-open aria-labelledby={ id + "-h" }>
+	<dialog id={ id } class="pc-dialog" data-autoopen="true" aria-labelledby={ id + "-h" }>
 		<div class="dlg-title">
 			<h2 id={ id + "-h" }>{ title }</h2>
 			<button type="button" class="pc-seg pc-close" data-dialog-close aria-label={ i18n.T(ctx, "ui.close") }>×</button>
@@ -192,7 +192,11 @@ templ CancelLink(href string) {
 // FormActions draws a standard submit button + CancelLink action bar.
 templ FormActions(submitLabel, submitAction, cancelHref string, kind ActionKind) {
 	<div class="form-actions">
-		<button type="submit" class={ actionClass(Action{Kind: kind}) } data-action={ submitAction }>{ submitLabel }</button>
+		if submitAction != "" {
+			<button type="submit" class={ actionClass(Action{Kind: kind}) } data-action={ submitAction }>{ submitLabel }</button>
+		} else {
+			<button type="submit" class={ actionClass(Action{Kind: kind}) }>{ submitLabel }</button>
+		}
 		if cancelHref != "" {
 			@CancelLink(cancelHref)
 		}

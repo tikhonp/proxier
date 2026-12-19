@@ -10,39 +10,37 @@ import (
 func TestZoneByLongestSuffix(t *testing.T) {
 	zones := []string{"proxier.test", "hosts.proxier.test", "example.org"}
 	for name, want := range map[string]string{
-		"nl-1.hosts.proxier.test":  "hosts.proxier.test", // the longer wins
+		"nl-1.hosts.proxier.test":  "hosts.proxier.test",
 		"panel.proxier.test":       "proxier.test",
-		"proxier.test":             "proxier.test", // the zone's own apex
+		"proxier.test":             "proxier.test",
 		"NL-1.Hosts.Proxier.Test.": "hosts.proxier.test",
 		"deep.sub.example.org":     "example.org",
-		"notproxier.test":          "", // a suffix of the text is not a parent domain
+		"notproxier.test":          "",
 		"proxier.test.evil.net":    "",
 		"other.net":                "",
 		"":                         "",
 	} {
-		got, ok := dns.ZoneFor(name, zones)
-		if got != want || ok != (want != "") {
+		if got, ok := dns.ZoneFor(name, zones); got != want || ok != (want != "") {
 			t.Errorf("ZoneFor(%q) = %q, %v; want %q", name, got, ok, want)
 		}
 	}
 	if z, ok := dns.ZoneFor("a.example.org", nil); ok || z != "" {
-		t.Errorf("no zones allowed: %q %v", z, ok)
+		t.Errorf("empty zones: %q %v", z, ok)
 	}
 	if got := dns.SplitZones(" a.com, ,b.org ,"); len(got) != 2 || got[0] != "a.com" || got[1] != "b.org" {
 		t.Errorf("SplitZones: %q", got)
 	}
 
-	// the driver's form check applies it, and only to allowed zones
 	f := cloudflaretest.New(t, "tok", "proxier.test", "example.org")
 	drv, _ := f.Driver(t, "proxier.test")
 	if z, ok, err := drv.Covers(t.Context(), "nl-1.hosts.proxier.test"); err != nil || !ok || z != "proxier.test" {
-		t.Errorf("Covers: %q %v %v", z, ok, err)
+		t.Errorf("Covers allowed: %q %v %v", z, ok, err)
 	}
 	if _, ok, err := drv.Covers(t.Context(), "nl-1.example.org"); err != nil || ok {
-		t.Errorf("a zone the token sees but the admin did not allow: %v %v", ok, err)
+		t.Errorf("Covers disallowed: %v %v", ok, err)
 	}
-	if n := len(f.Calls()); n != 0 {
-		t.Errorf("Covers must not call Cloudflare: %v", f.Calls())
+	if len(f.Calls()) != 0 {
+		t.Errorf("Covers called API: %v", f.Calls())
 	}
 }
 
@@ -59,44 +57,35 @@ func TestRemoveOnlyOwnRecords(t *testing.T) {
 		return rec
 	}
 
-	// its own, unchanged: deleted
+	// Own unchanged -> deleted; second remove (404) -> still removed.
 	rec := ensure()
-	removed, kept, err := drv.Remove(t.Context(), rec, "nl-1", ip)
-	if err != nil || !removed || kept.Reason != "" || len(f.Records(zone)) != 0 {
-		t.Fatalf("own record: %v %+v %v (%d left)", removed, kept, err, len(f.Records(zone)))
+	if removed, kept, err := drv.Remove(t.Context(), rec, "nl-1", ip); err != nil || !removed || kept.Reason != "" || len(f.Records(zone)) != 0 {
+		t.Fatalf("own: %v %+v %v", removed, kept, err)
 	}
-
-	// 404: already gone counts as removed
-	removed, _, err = drv.Remove(t.Context(), rec, "nl-1", ip)
-	if err != nil || !removed {
+	if removed, _, err := drv.Remove(t.Context(), rec, "nl-1", ip); err != nil || !removed {
 		t.Errorf("gone: %v %v", removed, err)
 	}
 
-	// now pointing elsewhere: kept, with the address
+	// Moved / recommented / another server's -> kept with reason.
 	rec = ensure()
-	f.Change(rec.RecordID, func(r *cloudflaretest.Record) { r.Content = "203.0.113.99" })
-	removed, kept, err = drv.Remove(t.Context(), rec, "nl-1", ip)
-	if err != nil || removed || kept.Reason != "points to 203.0.113.99" || len(f.Records(zone)) != 1 {
-		t.Errorf("moved: %v %+v %v", removed, kept, err)
+	for _, tc := range []struct {
+		mut  func(*cloudflaretest.Record)
+		want string
+	}{
+		{func(r *cloudflaretest.Record) { r.Content = "203.0.113.99" }, "points to 203.0.113.99"},
+		{func(r *cloudflaretest.Record) { r.Content, r.Comment = ip, "mine now" }, "comment changed"},
+		{func(r *cloudflaretest.Record) { r.Comment = "proxier:de-2" }, "comment changed"},
+	} {
+		f.Change(rec.RecordID, tc.mut)
+		if removed, kept, err := drv.Remove(t.Context(), rec, "nl-1", ip); err != nil || removed || kept.Reason != tc.want || len(f.Records(zone)) != 1 {
+			t.Errorf("kept %q: got %v %+v %v", tc.want, removed, kept, err)
+		}
 	}
 
-	// the comment was changed: kept
-	f.Change(rec.RecordID, func(r *cloudflaretest.Record) { r.Content, r.Comment = ip, "mine now" })
-	removed, kept, err = drv.Remove(t.Context(), rec, "nl-1", ip)
-	if err != nil || removed || kept.Reason != "comment changed" || len(f.Records(zone)) != 1 {
-		t.Errorf("recommented: %v %+v %v", removed, kept, err)
-	}
-
-	// another server's name on the same record: kept
-	f.Change(rec.RecordID, func(r *cloudflaretest.Record) { r.Comment = "proxier:de-2" })
-	if removed, kept, _ := drv.Remove(t.Context(), rec, "nl-1", ip); removed || kept.Reason != "comment changed" {
-		t.Errorf("another server's: %v %+v", removed, kept)
-	}
-
-	// the delete itself racing with a deletion elsewhere is still success
+	// DELETE 404 race still succeeds.
 	f.Change(rec.RecordID, func(r *cloudflaretest.Record) { r.Comment = "proxier:nl-1" })
 	f.Fail("DELETE /zones/{zone}/dns_records/{id}", 404)
 	if removed, _, err := drv.Remove(t.Context(), rec, "nl-1", ip); err != nil || !removed {
-		t.Errorf("delete answered 404: %v %v", removed, err)
+		t.Errorf("delete 404: %v %v", removed, err)
 	}
 }

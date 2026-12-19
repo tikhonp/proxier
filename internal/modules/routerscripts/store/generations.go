@@ -2,116 +2,117 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"errors"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 )
 
-// Generation is a row of rscripts_generations; LinkID and RouterID are 0
-// for none.
 type Generation struct {
-	ID               int64   `db:"id"`
-	OwnerID          int64   `db:"owner_id"`
-	ScriptID         int64   `db:"script_id"`
-	Version          int     `db:"version"`
-	RouterName       string  `db:"router_name"`
-	FileName         string  `db:"file_name"`
-	Vals             string  `db:"vals"` // JSON {name: value}
-	Secrets          []byte  `db:"secrets"`
-	Changed          string  `db:"changed"`
-	LinkID           int64   `db:"link_id"`
-	LinkName         string  `db:"link_name"`
-	LinkCreated      bool    `db:"link_created"`
-	RouterID         int64   `db:"router_id"`
-	RouterRegistered bool    `db:"router_registered"`
-	KeyFingerprint   string  `db:"key_fingerprint"`
-	CreatedAt        db.Time `db:"created_at"`
-	CreatedBy        string  `db:"created_by"`
+	ID               int64                      `db:"id"`
+	OwnerID          int64                      `db:"owner_id"`
+	ScriptID         int64                      `db:"script_id"`
+	Version          int                        `db:"version"`
+	RouterName       string                     `db:"router_name"`
+	FileName         string                     `db:"file_name"`
+	Vals             db.JSON[map[string]string] `db:"vals"`
+	Secrets          []byte                     `db:"secrets"`
+	Changed          db.CSV                     `db:"changed"`
+	LinkID           int64                      `db:"link_id"`
+	LinkName         string                     `db:"link_name"`
+	LinkCreated      bool                       `db:"link_created"`
+	RouterID         int64                      `db:"router_id"`
+	RouterRegistered bool                       `db:"router_registered"`
+	KeyFingerprint   string                     `db:"key_fingerprint"`
+	CreatedAt        db.Time                    `db:"created_at"`
+	CreatedBy        string                     `db:"created_by"`
 }
 
 const generationSelect = `SELECT id, owner_id, script_id, version, router_name, file_name, vals, secrets, changed,
 	coalesce(link_id, 0) AS link_id, link_name, link_created, coalesce(router_id, 0) AS router_id, router_registered,
 	key_fingerprint, created_at, created_by FROM rscripts_generations`
 
-// InsertGeneration adds a generation with its script, version, names and
-// creation; UpdateGeneration writes the rest once its id is known (the
-// secrets' AAD names it).
 func InsertGeneration(ctx context.Context, x sqlx.ExtContext, g Generation) (int64, error) {
-	res, err := x.ExecContext(ctx, `INSERT INTO rscripts_generations (owner_id, script_id, version, router_name, file_name, created_at, created_by)
+	return db.Insert(ctx, x, `INSERT INTO rscripts_generations (owner_id, script_id, version, router_name, file_name, created_at, created_by)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`, g.OwnerID, g.ScriptID, g.Version, g.RouterName, g.FileName, g.CreatedAt, g.CreatedBy)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
 }
 
-func nullID(id int64) any {
-	if id == 0 {
-		return nil
-	}
-	return id
-}
-
-// UpdateGeneration writes a generation's values, link, router and key.
 func UpdateGeneration(ctx context.Context, x sqlx.ExtContext, g Generation) error {
 	var secrets any
 	if len(g.Secrets) > 0 {
 		secrets = g.Secrets
 	}
-	_, err := x.ExecContext(ctx, `UPDATE rscripts_generations SET vals = ?, secrets = ?, changed = ?, link_id = ?, link_name = ?,
+	return db.Exec(ctx, x, `UPDATE rscripts_generations SET vals = ?, secrets = ?, changed = ?, link_id = ?, link_name = ?,
 		link_created = ?, router_id = ?, router_registered = ?, key_fingerprint = ? WHERE id = ?`,
-		g.Vals, secrets, g.Changed, nullID(g.LinkID), g.LinkName, g.LinkCreated, nullID(g.RouterID), g.RouterRegistered, g.KeyFingerprint, g.ID)
-	return err
+		g.Vals, secrets, g.Changed, db.Nullable(g.LinkID), g.LinkName, g.LinkCreated, db.Nullable(g.RouterID), g.RouterRegistered, g.KeyFingerprint, g.ID)
 }
 
-// GetGeneration reads one generation within scope.
 func GetGeneration(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (Generation, error) {
-	var g Generation
-	err := sqlx.GetContext(ctx, q, &g, generationSelect+` WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
-	return g, notFound(err)
+	return db.Get[Generation](ctx, q, generationSelect+` WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
 }
 
-// ScriptGenerations reads a script's generations within scope, newest
-// first.
 func ScriptGenerations(ctx context.Context, q sqlx.QueryerContext, scriptID int64, scope access.Scope) ([]Generation, error) {
-	var out []Generation
-	err := sqlx.SelectContext(ctx, q, &out, generationSelect+` WHERE script_id = ? AND ? IN (0, owner_id) ORDER BY id DESC`, scriptID, scope)
-	return out, err
+	return db.Select[Generation](ctx, q, generationSelect+` WHERE script_id = ? AND ? IN (0, owner_id) ORDER BY id DESC`, scriptID, scope)
 }
 
-// AllGenerations reads every generation within scope, newest first
-// (search).
 func AllGenerations(ctx context.Context, q sqlx.QueryerContext, scope access.Scope) ([]Generation, error) {
-	var out []Generation
-	err := sqlx.SelectContext(ctx, q, &out, generationSelect+` WHERE ? IN (0, owner_id) ORDER BY id DESC`, scope)
-	return out, err
+	return db.Select[Generation](ctx, q, generationSelect+` WHERE ? IN (0, owner_id) ORDER BY id DESC`, scope)
 }
 
-// HandOver gives every generation of from to to.
-func HandOver(ctx context.Context, x sqlx.ExtContext, from, to int64) (int64, error) {
-	res, err := x.ExecContext(ctx, `UPDATE rscripts_generations SET owner_id = ? WHERE owner_id = ?`, to, from)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+type FetchURL struct {
+	ID           int64   `db:"id"`
+	GenerationID int64   `db:"generation_id"`
+	State        string  `db:"state"` // waiting, used, expired, replaced
+	CreatedAt    db.Time `db:"created_at"`
+	CreatedBy    string  `db:"created_by"`
+	ExpiresAt    db.Time `db:"expires_at"`
+	EndedAt      db.Time `db:"ended_at"`
+	IP           string  `db:"ip"`
+	UserAgent    string  `db:"user_agent"`
 }
 
-// GenerationOwner is the owner of a generation; ok is false for one that is
-// gone.
-func GenerationOwner(ctx context.Context, q sqlx.QueryerContext, id int64) (owner int64, ok bool, err error) {
-	err = sqlx.GetContext(ctx, q, &owner, `SELECT owner_id FROM rscripts_generations WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	return owner, err == nil, err
+func (u FetchURL) Live(now time.Time) bool {
+	return u.State == "waiting" && now.Before(u.ExpiresAt.Time)
 }
 
-// OwnedGenerations are the ids of owner's generations.
-func OwnedGenerations(ctx context.Context, q sqlx.QueryerContext, owner int64) ([]int64, error) {
-	var out []int64
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT id FROM rscripts_generations WHERE owner_id = ? ORDER BY id`, owner)
-	return out, err
+const fetchURLSelect = `SELECT id, generation_id, state, created_at, created_by, expires_at, ended_at, ip, user_agent FROM rscripts_fetch_urls`
+
+func InsertFetchURL(ctx context.Context, x sqlx.ExtContext, u FetchURL, lookup []byte) (int64, error) {
+	return db.Insert(ctx, x, `INSERT INTO rscripts_fetch_urls (generation_id, token, token_lookup, state, created_at, created_by, expires_at)
+		VALUES (?, X'', ?, 'waiting', ?, ?, ?)`, u.GenerationID, lookup, u.CreatedAt, u.CreatedBy, u.ExpiresAt)
+}
+
+func SetFetchToken(ctx context.Context, x sqlx.ExtContext, id int64, sealed []byte) error {
+	return db.Exec(ctx, x, `UPDATE rscripts_fetch_urls SET token = ? WHERE id = ? AND state = 'waiting'`, sealed, id)
+}
+
+func FetchToken(ctx context.Context, q sqlx.QueryerContext, id int64) ([]byte, error) {
+	return db.Get[[]byte](ctx, q, `SELECT token FROM rscripts_fetch_urls WHERE id = ? AND state = 'waiting'`, id)
+}
+
+func WaitingFetchURL(ctx context.Context, q sqlx.QueryerContext, generationID int64) (FetchURL, error) {
+	return db.Get[FetchURL](ctx, q, fetchURLSelect+` WHERE generation_id = ? AND state = 'waiting'`, generationID)
+}
+
+func FetchURLByLookup(ctx context.Context, q sqlx.QueryerContext, lookup []byte, now db.Time) (FetchURL, error) {
+	return db.Get[FetchURL](ctx, q, fetchURLSelect+` WHERE token_lookup = ? AND state = 'waiting' AND expires_at > ?`, lookup, now)
+}
+
+func EndFetchURL(ctx context.Context, x sqlx.ExtContext, id int64, state string, at db.Time) error {
+	return db.Exec(ctx, x, `UPDATE rscripts_fetch_urls SET state = ?, ended_at = ?, token = NULL, token_lookup = NULL
+		WHERE id = ? AND state = 'waiting'`, state, at, id)
+}
+
+func UseFetchURL(ctx context.Context, x sqlx.ExtContext, id int64, now db.Time, ip, ua string) (bool, error) {
+	return db.ExecChanged(ctx, x, `UPDATE rscripts_fetch_urls SET state = 'used', ended_at = ?, ip = ?, user_agent = ?, token = NULL, token_lookup = NULL
+		WHERE id = ? AND state = 'waiting' AND expires_at > ?`, now, ip, ua, id, now)
+}
+
+func ExpiredFetchURLs(ctx context.Context, q sqlx.QueryerContext, now db.Time) ([]FetchURL, error) {
+	return db.Select[FetchURL](ctx, q, fetchURLSelect+` WHERE state = 'waiting' AND expires_at <= ? ORDER BY id`, now)
+}
+
+func FetchURLs(ctx context.Context, q sqlx.QueryerContext, generationID int64) ([]FetchURL, error) {
+	return db.Select[FetchURL](ctx, q, fetchURLSelect+` WHERE generation_id = ? ORDER BY id DESC`, generationID)
 }

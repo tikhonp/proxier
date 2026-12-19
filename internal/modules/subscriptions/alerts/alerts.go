@@ -1,14 +1,12 @@
-// Package alerts notices links that have probably been passed on: it counts
-// who fetches each link (distinct networks and apps), raises at most one
-// shared-link alert per link a day over the limits, keeps the per-link limits
-// and mute, and looks up the country of each fetching network
-// (docs/processes/subscriptions/shared-link-alerts.md).
+// Package alerts detects shared links from distinct networks and apps,
+// manages per-link thresholds/mute, and looks up fetching network countries.
 package alerts
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -19,17 +17,20 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/geoip"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/settings"
 )
 
-// Window is what the counts and an alert cover: the last 24 hours.
-const Window = 24 * time.Hour
+const (
+	Window        = 24 * time.Hour
+	MaxLimit      = 1000
+	JobSharedScan = "subscriptions.shared_scan"
+	JobCountries  = "subscriptions.network_countries"
+	lookupSince   = 7 * 24 * time.Hour
+	lookupBatch   = 50
+)
 
-// MaxLimit bounds a per-link limit, like the settings.
-const MaxLimit = 1000
-
-// Deps are what the service uses.
 type Deps struct {
 	DB       *db.DB
 	Events   *events.Catalog
@@ -39,10 +40,8 @@ type Deps struct {
 	Log      *slog.Logger
 }
 
-// Service counts fetches, raises alerts and looks up countries.
 type Service struct{ d Deps }
 
-// New returns the service.
 func New(d Deps) *Service {
 	if d.Now == nil {
 		d.Now = time.Now
@@ -50,14 +49,25 @@ func New(d Deps) *Service {
 	return &Service{d: d}
 }
 
-// Limits are what a link is held to.
 type Limits struct {
-	Networks, Apps int // an alert when more than these fetched it in 24 h
-	Muted          bool
-	Default        bool // both come from the settings
+	Networks, Apps int
+	Muted, Default bool
 }
 
-func (s *Service) defaults(ctx context.Context) (networks, apps int, err error) {
+type Count = store.Group
+type Counts struct{ Networks, Apps []Count }
+
+func (s *Service) Counts(ctx context.Context, linkID int64, since time.Time) (Counts, error) {
+	at := db.At(since)
+	nets, err := store.FetchNetworks(ctx, s.d.DB.R, linkID, at)
+	if err != nil {
+		return Counts{}, err
+	}
+	apps, err := store.FetchApps(ctx, s.d.DB.R, linkID, at)
+	return Counts{Networks: nets, Apps: apps}, err
+}
+
+func (s *Service) defaults(ctx context.Context) (int, int, error) {
 	n, err := s.d.Settings.GetInt(ctx, conf.AlertNetworks)
 	if err != nil {
 		return 0, 0, err
@@ -66,37 +76,26 @@ func (s *Service) defaults(ctx context.Context) (networks, apps int, err error) 
 	return int(n), int(a), err
 }
 
-func limitsOf(networks, apps sql.NullInt64, muted bool, defNetworks, defApps int) Limits {
-	l := Limits{Networks: defNetworks, Apps: defApps, Muted: muted, Default: !networks.Valid && !apps.Valid}
-	if networks.Valid {
-		l.Networks = int(networks.Int64)
+func limitsOf(networks, apps db.NullInt64, muted bool, defNetworks, defApps int) Limits {
+	l := Limits{Networks: defNetworks, Apps: defApps, Muted: muted, Default: networks == 0 && apps == 0}
+	if networks != 0 {
+		l.Networks = int(networks)
 	}
-	if apps.Valid {
-		l.Apps = int(apps.Int64)
+	if apps != 0 {
+		l.Apps = int(apps)
 	}
 	return l
 }
 
-// Limits are the link's overrides, else the settings.
 func (s *Service) Limits(ctx context.Context, l links.Link) (Limits, error) {
 	n, a, err := s.defaults(ctx)
-	if err != nil {
-		return Limits{}, err
-	}
-	return limitsOf(nullInt(l.AlertNetworks), nullInt(l.AlertApps), l.AlertsMuted, n, a), nil
+	return limitsOf(db.NullInt64(l.AlertNetworks), db.NullInt64(l.AlertApps), l.AlertsMuted, n, a), err
 }
 
-func nullInt(n int) sql.NullInt64 { return sql.NullInt64{Int64: int64(n), Valid: n != 0} }
-
-// HasAlert: alerted within the last 24 hours and not muted. The Links list,
-// the link page and the dashboard show it.
 func (s *Service) HasAlert(l links.Link, now time.Time) bool {
 	return !l.AlertsMuted && !l.AlertedAt.IsZero() && now.Sub(l.AlertedAt) < Window
 }
 
-// SetLimits saves a link's limits (0 = the setting, else 1–1000) and mute;
-// link.changed names "alert limits" and/or "alerts muted". Raising the limits
-// leaves a raised alert as it is. Errors are store.FieldErrors.
 func (s *Service) SetLimits(ctx context.Context, linkID int64, scope access.Scope, networks, apps int, muted bool, actor string) error {
 	fe := store.FieldErrors{}
 	if networks < 0 || networks > MaxLimit {
@@ -113,7 +112,7 @@ func (s *Service) SetLimits(ctx context.Context, linkID int64, scope access.Scop
 		if err != nil {
 			return err
 		}
-		n, a := nullInt(networks), nullInt(apps)
+		n, a := db.NullInt64(networks), db.NullInt64(apps)
 		var fields []string
 		if n != l.AlertNetworks || a != l.AlertApps {
 			fields = append(fields, "alert limits")
@@ -133,4 +132,101 @@ func (s *Service) SetLimits(ctx context.Context, linkID int64, scope access.Scop
 		})
 		return err
 	})
+}
+
+func (s *Service) Scan(ctx context.Context, now time.Time, actor string) error {
+	at := db.At(now)
+	counts, err := store.WindowCounts(ctx, s.d.DB.R, db.At(now.Add(-Window)), at, 0)
+	if err != nil || len(counts) == 0 {
+		return err
+	}
+	defNetworks, defApps, err := s.defaults(ctx)
+	if err != nil {
+		return err
+	}
+	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		for _, c := range counts {
+			l, err := store.GetLink(ctx, tx, c.LinkID, access.All)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			lim := limitsOf(l.AlertNetworks, l.AlertApps, l.AlertsMuted, defNetworks, defApps)
+			if lim.Muted || (c.Networks <= lim.Networks && c.Apps <= lim.Apps) || (!l.AlertedAt.IsZero() && now.Sub(l.AlertedAt.Time) < Window) {
+				continue
+			}
+			if err := store.SetAlertedAt(ctx, tx, l.ID, at); err != nil {
+				return err
+			}
+			if _, err := s.d.Events.Record(ctx, tx, events.Event{
+				Time: at, Type: "link.shared_suspected", Subject: links.Subject(l.ID), Actor: actor,
+				Payload: map[string]any{"networks": c.Networks, "apps": c.Apps, "window": "24h"},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) QueueCountry(ctx context.Context, tx *sqlx.Tx, network string) error {
+	pattern, err := s.d.Settings.Get(ctx, conf.NetworkCountryURL)
+	if err != nil || pattern == "" || network == "" {
+		return err
+	}
+	if has, err := store.HasNetworkCountry(ctx, tx, network); err != nil || has {
+		return err
+	}
+	_, err = s.d.Jobs.Enqueue(ctx, tx, jobs.Request{Type: JobCountries, CoalescingKey: "network-countries", CreatedBy: events.ActorSystem})
+	return err
+}
+
+func FirstAddress(network string) (string, bool) {
+	p, err := netip.ParsePrefix(network)
+	if err != nil {
+		return "", false
+	}
+	return p.Masked().Addr().String(), true
+}
+
+func (s *Service) LookupCountries(ctx context.Context, now time.Time) error {
+	pattern, err := s.d.Settings.Get(ctx, conf.NetworkCountryURL)
+	if err != nil || pattern == "" {
+		return err
+	}
+	nets, err := store.NetworksToLookUp(ctx, s.d.DB.R, db.At(now.Add(-lookupSince)), lookupBatch)
+	if err != nil || len(nets) == 0 {
+		return err
+	}
+	found := make([]string, len(nets))
+	for i, n := range nets {
+		if addr, ok := FirstAddress(n); ok {
+			found[i] = geoip.Lookup(ctx, pattern, addr)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	at := db.At(now)
+	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		for i, n := range nets {
+			if err := store.PutNetworkCountry(ctx, tx, n, found[i], at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) JobTypes() []jobs.Type {
+	return []jobs.Type{
+		jobs.MaintenanceJob(JobSharedScan, jobs.Step{Name: "scan", Run: func(ctx context.Context, r *jobs.Run) error { return s.Scan(ctx, s.d.Now(), r.Info().Actor()) }}),
+		jobs.MaintenanceJob(JobCountries, jobs.Step{Name: "lookup", Run: func(ctx context.Context, _ *jobs.Run) error { return s.LookupCountries(ctx, s.d.Now()) }}),
+	}
+}
+
+func (s *Service) Schedules() []jobs.Schedule {
+	return []jobs.Schedule{jobs.Periodic(JobSharedScan, 15*time.Minute, time.Minute, "shared_scan")}
 }

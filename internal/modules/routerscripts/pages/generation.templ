@@ -1,46 +1,41 @@
 package pages
 
 import (
-	"strconv"
-
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/generations"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// generationPage is RP-Script-generation: the fetch areas on the left, the
-// generation and its values on the right, history and activity below.
+templ staleGenBand(msg, href string, canGen bool) {
+	@ui.Band("gold") {
+		<span class="gold bold">{ msg }</span>
+		<span class="flex1"></span>
+		if canGen {
+			<a href={ templ.SafeURL(href) } class="pc-btn pc-sm">{ i18n.T(ctx, "generations.band.again") }</a>
+		}
+	}
+}
+
 templ generationPage(s ui.Shell, v generationView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.G.ScriptID, v.G.Script, i18n.T(ctx, "generations.page.crumb", i18n.Args{"id": v.G.ID}))
-				<h1>{ v.G.RouterName }</h1>
-				<p class="subtle">{ v.Line }</p>
-			</div>
+		{{ againHref := GenerateHref(v.G.ScriptID) + "?from=" + i64(v.G.ID) }}
+		@ui.PageHead(ui.PageHeadView{
+			Crumbs: rsCrumbs(ctx, v.G.ScriptID, v.G.Script, i18n.T(ctx, "generations.page.crumb", i18n.Args{"id": v.G.ID})),
+			Title:  v.G.RouterName,
+			Note:   v.Line,
+		}) {
 			<div class="actions">
 				<a class="pc-btn pc-pri" href={ templ.SafeURL(GenerationHref(v.G.ID) + "/download") } download data-action="rs.gen_download" data-key="d">{ i18n.T(ctx, "generations.page.download") }</a>
 				if v.CanGenerate {
-					<a class="pc-btn" href={ templ.SafeURL(GenerateHref(v.G.ScriptID) + "?from=" + i64(v.G.ID)) } data-action="rs.gen_again" data-key="a">{ i18n.T(ctx, "generations.page.again") }</a>
+					<a class="pc-btn" href={ templ.SafeURL(againHref) } data-action="rs.gen_again" data-key="a">{ i18n.T(ctx, "generations.page.again") }</a>
 				}
 			</div>
-		</div>
+		}
 		if v.G.LinkChanged {
-			@ui.Band("gold") {
-				<span class="gold bold">{ i18n.T(ctx, "generations.band.link", i18n.Args{"name": v.G.LinkName}) }</span>
-				<span class="flex1"></span>
-				if v.CanGenerate {
-					<a href={ templ.SafeURL(GenerateHref(v.G.ScriptID) + "?from=" + i64(v.G.ID)) } class="pc-btn pc-sm">{ i18n.T(ctx, "generations.band.again") }</a>
-				}
-			}
+			@staleGenBand(i18n.T(ctx, "generations.band.link", i18n.Args{"name": v.G.LinkName}), againHref, v.CanGenerate)
 		}
 		if v.G.KeyChanged {
-			@ui.Band("gold") {
-				<span class="gold bold">{ i18n.T(ctx, "generations.band.key") }</span>
-				<span class="flex1"></span>
-				if v.CanGenerate {
-					<a href={ templ.SafeURL(GenerateHref(v.G.ScriptID) + "?from=" + i64(v.G.ID)) } class="pc-btn pc-sm">{ i18n.T(ctx, "generations.band.again") }</a>
-				}
-			}
+			@staleGenBand(i18n.T(ctx, "generations.band.key"), againHref, v.CanGenerate)
 		}
 		<div class="gen-cols">
 			<div class="gen-col">
@@ -52,9 +47,9 @@ templ generationPage(s ui.Shell, v generationView) {
 					<dl class="kv area-body gen-kv">
 						<dt>{ i18n.T(ctx, "generations.page.script") }</dt>
 						<dd>
-							<a href={ templ.SafeURL(ScriptHref(v.G.ScriptID) + "/versions/" + strconv.Itoa(v.G.Version)) }>{ v.G.Script } v{ strconv.Itoa(v.G.Version) }</a>
-							if v.Newer != "" {
-								<span class="gold">· { v.Newer }</span>
+							<a href={ templ.SafeURL(ScriptHref(v.G.ScriptID) + "/versions/" + itoa(v.G.Version)) }>{ v.G.Script } v{ itoa(v.G.Version) }</a>
+							if v.G.Current != v.G.Version {
+								<span class="gold">· { i18n.T(ctx, "generations.page.newer", i18n.Args{"version": v.G.Current}) }</span>
 							}
 						</dd>
 						if v.HasRouters {
@@ -62,7 +57,7 @@ templ generationPage(s ui.Shell, v generationView) {
 							<dd>
 								if v.G.Router != nil {
 									<a href={ templ.SafeURL("/routing/routers/" + i64(v.G.Router.ID)) }>{ v.G.Router.Name }</a>
-									<span class="subtle">· { v.RouterState } · { v.G.Router.List }</span>
+									<span class="subtle">· { i18n.T(ctx, "generations.router_state."+v.G.Router.State) } · { v.G.Router.List }</span>
 								} else if v.G.RouterGone {
 									<span class="subtle">{ i18n.T(ctx, "generations.page.router_removed") }</span>
 								} else {
@@ -75,7 +70,7 @@ templ generationPage(s ui.Shell, v generationView) {
 							<dd>
 								if v.G.Link != nil {
 									<a href={ templ.SafeURL("/links/" + i64(v.G.Link.ID)) }>{ v.G.Link.Name }</a>
-									<span class="subtle">· { v.G.Link.Subscription } · { v.LinkState }</span>
+									<span class="subtle">· { v.G.Link.Subscription } · { i18n.T(ctx, "generations.link_state."+v.G.Link.State) }</span>
 								} else {
 									{ v.G.LinkName }
 									<span class="love">· { i18n.T(ctx, "generations.page.link_deleted") }</span>
@@ -98,8 +93,8 @@ templ generationPage(s ui.Shell, v generationView) {
 						@valueLine(r)
 					}
 					<details class="gen-all">
-						<summary class="area-body">{ i18n.T(ctx, "generations.page.show_all", i18n.Args{"n": len(v.All)}) }</summary>
-						for _, r := range v.All {
+						<summary class="area-body">{ i18n.T(ctx, "generations.page.show_all", i18n.Args{"n": len(v.G.Values)}) }</summary>
+						for _, r := range v.G.Values {
 							@valueLine(r)
 						}
 					</details>
@@ -118,19 +113,11 @@ templ generationPage(s ui.Shell, v generationView) {
 				</div>
 			}
 		}
-		@ui.Area(i18n.T(ctx, "scripts.area.activity"), "") {
-			if len(v.Activity) == 0 {
-				<p class="subtle area-body">{ i18n.T(ctx, "scripts.activity.none") }</p>
-			}
-			for _, e := range v.Activity {
-				<div class="row evt"><span class="subtle">{ e.Time }</span><span>{ e.Text }</span></div>
-			}
-			<p class="area-body"><a href={ templ.SafeURL("/activity?subject=generation:" + i64(v.G.ID)) }>{ i18n.T(ctx, "scripts.activity.all") }</a></p>
-		}
+		@ui.ActivityArea(i18n.T(ctx, "scripts.area.activity"), i18n.T(ctx, "scripts.activity.none"), "/activity?subject=generation:"+i64(v.G.ID), i18n.T(ctx, "scripts.activity.all"), v.Activity)
 	}
 }
 
-templ valueLine(r valueRow) {
+templ valueLine(r generations.Value) {
 	<div class="row gen-val">
 		<span class={ "bold", templ.KV("rose", r.Changed) }>{ r.Name }</span>
 		<span class="gen-v">
@@ -140,8 +127,8 @@ templ valueLine(r valueRow) {
 			} else {
 				<span class="gold">{ r.Value }</span>
 			}
-			if r.Note != "" {
-				<span class="subtle">· { r.Note }</span>
+			if r.Source != "" {
+				<span class="subtle">· { i18n.T(ctx, "generations.source."+r.Source) }</span>
 			}
 		</span>
 	</div>
@@ -149,24 +136,16 @@ templ valueLine(r valueRow) {
 
 templ changesPage(s ui.Shell, v changesView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<nav class="crumbs" aria-label="Breadcrumb">
-					<a href={ templ.SafeURL(ListPath) }>{ i18n.T(ctx, "rscripts.title") }</a>
-					<span aria-hidden="true">/</span>
-					<a href={ templ.SafeURL(ScriptHref(v.G.ScriptID)) }>{ v.G.Script }</a>
-					<span aria-hidden="true">/</span>
-					<a href={ templ.SafeURL(GenerationHref(v.G.ID)) }>{ i18n.T(ctx, "generations.page.crumb", i18n.Args{"id": v.G.ID}) }</a>
-				</nav>
-				<h1>{ v.Title }</h1>
-				<p class="subtle">{ v.Summary } · { i18n.T(ctx, "generations.changes.masked") }</p>
-			</div>
-		</div>
-		<div class="filters">
-			<span class="flex1"></span>
-			<a href={ templ.SafeURL(GenerationHref(v.G.ID) + "/changes") } class="pc-chip" aria-pressed={ ui.BoolStr(!v.Split) }>{ i18n.T(ctx, "scripts.diff.unified") }</a>
-			<a href={ templ.SafeURL(GenerationHref(v.G.ID) + "/changes?view=split") } class="pc-chip" aria-pressed={ ui.BoolStr(v.Split) }>{ i18n.T(ctx, "scripts.diff.split") }</a>
-		</div>
+		@ui.PageHead(ui.PageHeadView{
+			Crumbs: []ui.Crumb{
+				{Label: i18n.T(ctx, "rscripts.title"), Href: ListPath},
+				{Label: v.G.Script, Href: ScriptHref(v.G.ScriptID)},
+				{Label: i18n.T(ctx, "generations.page.crumb", i18n.Args{"id": v.G.ID}), Href: GenerationHref(v.G.ID)},
+			},
+			Title: v.Title,
+			Note:  v.Summary + " · " + i18n.T(ctx, "generations.changes.masked"),
+		})
+		@ui.DiffToggle(GenerationHref(v.G.ID)+"/changes", GenerationHref(v.G.ID)+"/changes?view=split", i18n.T(ctx, "scripts.diff.unified"), i18n.T(ctx, "scripts.diff.split"), v.Split)
 		if v.Same {
 			<p class="subtle area-body">{ i18n.T(ctx, "scripts.diff.same") }</p>
 		} else {
@@ -175,7 +154,6 @@ templ changesPage(s ui.Shell, v changesView) {
 	}
 }
 
-// fetchArea is RP-Script-generation's "Fetch URL · works once".
 templ fetchArea(v fetchView) {
 	<section class="area" aria-label={ i18n.T(ctx, "generations.fetch") } id="fetch-url-area">
 		<div class="pc-title">
@@ -188,66 +166,45 @@ templ fetchArea(v fetchView) {
 			if v.Live {
 				@fetchURLBox(v)
 				if v.CanChange {
-				<div class="btns">
-					@ui.ActionButton(ui.Action{
-						ID: "rs.fetch_new", Label: "generations.fetch.new", Method: "POST", Small: true,
-						Href:    GenerationHref(v.GID) + "/fetch-url",
-						Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "generations.fetch.new.title"), Body: i18n.T(ctx, "generations.fetch.new.body")},
-					})
-				</div>
+					<div class="btns">
+						@ui.ActionButton(ui.Action{
+							ID: "rs.fetch_new", Label: "generations.fetch.new", Method: "POST", Small: true,
+							Href:    GenerationHref(v.GID) + "/fetch-url",
+							Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "generations.fetch.new.title"), Body: i18n.T(ctx, "generations.fetch.new.body")},
+						})
+					</div>
 				}
 			} else {
 				if !v.Expired {
 					<p class="subtle">{ i18n.T(ctx, "generations.fetch.what") }</p>
 				}
 				if v.CanChange {
-				<div class="btns">
-					@ui.ActionButton(ui.Action{ID: "rs.fetch_create", Label: "generations.fetch.create", Method: "POST", Href: GenerationHref(v.GID) + "/fetch-url", Kind: ui.Primary})
-				</div>
+					<div class="btns">
+						@ui.ActionButton(ui.Action{ID: "rs.fetch_create", Label: "generations.fetch.create", Method: "POST", Href: GenerationHref(v.GID) + "/fetch-url", Kind: ui.Primary})
+					</div>
 				}
 			}
 		</div>
 	</section>
 }
 
-// fetchStateLine is #fetch-url-state, swapped out of band while the After
-// the import area polls.
 templ fetchStateLine(v fetchView, oob bool) {
-	if oob {
-		<p id="fetch-url-state" class={ "gen-fstate", v.StateClass } hx-swap-oob="true">{ v.State }</p>
-	} else {
-		<p id="fetch-url-state" class={ "gen-fstate", v.StateClass }>{ v.State }</p>
-	}
+	<p id="fetch-url-state" class={ "gen-fstate", v.StateClass } if oob { hx-swap-oob="true" }>{ v.State }</p>
 }
 
-// fetchURLBox is the URL with Reveal / Hide and Copy, the note and the two
-// commands (the Reveal fragment, answered with no-store).
 templ fetchURLBox(v fetchView) {
 	<div id="fetch-url" class="gen-fetchbox">
 		if v.Live {
-			<div class="urlfield">
-				if v.Revealed {
-					<code>@ui.URLText(v.URL)</code>
-				} else {
-					<code class="masked">@ui.URLText(v.Masked)</code>
-				}
-				<span class="url-btns">
-					if v.Revealed {
-						<button type="button" class="pc-btn pc-sm" hx-get={ GenerationHref(v.GID) + "/fetch-url/reveal?hide=1" } hx-target="#fetch-url" hx-swap="outerHTML">{ i18n.T(ctx, "generations.fetch.hide") }</button>
-					} else {
-						<button type="button" class="pc-btn pc-sm" hx-get={ GenerationHref(v.GID) + "/fetch-url/reveal" } hx-target="#fetch-url" hx-swap="outerHTML" data-action="rs.fetch_reveal">{ i18n.T(ctx, "generations.fetch.reveal") }</button>
-					}
-					<button type="button" class="pc-btn pc-sm" data-copy={ v.URL }>{ i18n.T(ctx, "generations.fetch.copy") }</button>
-				</span>
-			</div>
+			@ui.SecretURL(ui.SecretURLView{
+				ID: "fetch-url-field", Target: "#fetch-url", Full: v.URL, Masked: v.Masked, Revealed: v.Revealed,
+				RevealHref: GenerationHref(v.GID) + "/fetch-url/reveal", HideHref: GenerationHref(v.GID) + "/fetch-url/reveal?hide=1",
+				RevealAction: "rs.fetch_reveal", RevealLabel: i18n.T(ctx, "generations.fetch.reveal"),
+				HideLabel: i18n.T(ctx, "generations.fetch.hide"), CopyLabel: i18n.T(ctx, "generations.fetch.copy"),
+			})
 			<p class="subtle">{ i18n.T(ctx, "generations.fetch.note") }</p>
 			<ol class="gen-cmds">
 				<li>
-					if v.Revealed {
-						<code>{ v.Fetch }</code>
-					} else {
-						<code>{ v.MFetch }</code>
-					}
+					<code>{ fetchCmd(v) }</code>
 					<button type="button" class="pc-btn pc-sm" data-copy={ v.Fetch }>{ i18n.T(ctx, "generations.fetch.copy") }</button>
 				</li>
 				<li>
@@ -262,20 +219,8 @@ templ fetchURLBox(v fetchView) {
 	</div>
 }
 
-// afterFragment is RP-Script-generation's "After the import": it polls only
-// while something waits, so the answer without a trigger stops it. A polled
-// answer (oob) also brings the Fetch URL area's state line.
 templ afterFragment(a afterView, oob bool) {
-	<section
-		class="area"
-		id="after-import"
-		aria-label={ i18n.T(ctx, "generations.after") }
-		if a.Poll {
-			hx-get={ GenerationHref(a.GID) + "/after" }
-			hx-trigger="every 10s"
-			hx-swap="outerHTML"
-		}
-	>
+	<section class="area" id="after-import" aria-label={ i18n.T(ctx, "generations.after") } if a.Poll { hx-get={ GenerationHref(a.GID) + "/after" } hx-trigger="every 10s" hx-swap="outerHTML" }>
 		<div class="pc-title">
 			<h2>{ i18n.T(ctx, "generations.after") }</h2>
 			<span class="flex1"></span>

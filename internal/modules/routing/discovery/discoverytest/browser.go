@@ -1,5 +1,4 @@
-// Package discoverytest is a fake discovery.Browser for tests: each URL
-// answers a scripted Result, per visit path.
+// Package discoverytest is a fake discovery.Browser for tests.
 package discoverytest
 
 import (
@@ -7,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,40 +15,42 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// Browser is a fake: each URL answers a scripted Result; Block holds visits
-// until released; Fail makes the next visit fail like an unreachable Chromium.
+var ErrUnreachable = errors.New("cdp: dial tcp 10.89.251.3:9222: connect: connection refused")
+
 type Browser struct {
-	mu      sync.Mutex
-	sites   map[string]discovery.Result // url + "|" + through
-	visits  []discovery.Visit
-	gate    chan struct{}
-	fail    error
-	probe   string
-	probes  []string
-	version string
-	entered chan struct{}
+	mu         sync.Mutex
+	sites      map[string]discovery.Result
+	visits     []discovery.Visit
+	gate       chan struct{}
+	fail       error
+	probe, ver string
+	probes     []string
+	entered    chan struct{}
 }
 
-// New returns a fake browser that knows no site: an unknown URL is a page
-// that never loads (ERR_NAME_NOT_RESOLVED).
 func New() *Browser {
-	return &Browser{sites: map[string]discovery.Result{}, version: "HeadlessChrome/131.0.6778.85", entered: make(chan struct{}, 64)}
+	return &Browser{sites: map[string]discovery.Result{}, ver: "HeadlessChrome/131.0.6778.85", entered: make(chan struct{}, 64)}
 }
 
-// Site scripts what a visit of url sees; through is "" for direct, or a
-// server's name.
 func (b *Browser) Site(url, through string, r discovery.Result) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.sites[url+"|"+through] = r
+	b.mu.Unlock()
 }
-
-// Block holds every visit until release is called.
-func (b *Browser) Block() (release func()) {
+func (b *Browser) Fail(err error)   { b.mu.Lock(); b.fail = err; b.mu.Unlock() }
+func (b *Browser) Probe(url string) { b.mu.Lock(); b.probe = url; b.mu.Unlock() }
+func (b *Browser) Probes() []string { b.mu.Lock(); defer b.mu.Unlock(); return slices.Clone(b.probes) }
+func (b *Browser) Visits() []discovery.Visit {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return slices.Clone(b.visits)
+}
+
+func (b *Browser) Block() (release func()) {
 	gate := make(chan struct{})
+	b.mu.Lock()
 	b.gate = gate
+	b.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -62,7 +64,6 @@ func (b *Browser) Block() (release func()) {
 	}
 }
 
-// Entered waits until a visit has started (and is perhaps held).
 func (b *Browser) Entered(timeout time.Duration) bool {
 	select {
 	case <-b.entered:
@@ -72,36 +73,6 @@ func (b *Browser) Entered(timeout time.Duration) bool {
 	}
 }
 
-// Fail makes the next visit, and Version, fail with err (nil heals it).
-func (b *Browser) Fail(err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.fail = err
-}
-
-// Probe makes every visit through a proxy fetch url through it; Probes
-// lists what each fetch answered ("200 body" or the error).
-func (b *Browser) Probe(url string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.probe = url
-}
-
-// Probes lists the probe answers, in visit order.
-func (b *Browser) Probes() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]string(nil), b.probes...)
-}
-
-// Visits lists the visits asked for, in order.
-func (b *Browser) Visits() []discovery.Visit {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]discovery.Visit(nil), b.visits...)
-}
-
-// Visit answers the scripted result, capped at MaxHosts distinct hosts.
 func (b *Browser) Visit(ctx context.Context, v discovery.Visit) (discovery.Result, error) {
 	b.mu.Lock()
 	b.visits = append(b.visits, v)
@@ -130,9 +101,9 @@ func (b *Browser) Visit(ctx context.Context, v discovery.Visit) (discovery.Resul
 		b.probes = append(b.probes, fetch(ctx, v.Proxy, probe))
 		b.mu.Unlock()
 	}
-	through := v.Path
-	if v.Proxy == "" {
-		through = ""
+	through := ""
+	if v.Proxy != "" {
+		through = v.Path
 	}
 	b.mu.Lock()
 	r, ok := b.sites[v.URL+"|"+through]
@@ -154,14 +125,13 @@ func (b *Browser) Visit(ctx context.Context, v discovery.Visit) (discovery.Resul
 	return r, nil
 }
 
-// Version answers a fixed HeadlessChrome version.
 func (b *Browser) Version(context.Context) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.fail != nil {
 		return "", b.fail
 	}
-	return b.version, nil
+	return b.ver, nil
 }
 
 func fetch(ctx context.Context, proxyURL, target string) string {
@@ -169,16 +139,11 @@ func fetch(ctx context.Context, proxyURL, target string) string {
 	if err != nil {
 		return err.Error()
 	}
-	cd, ok := d.(proxy.ContextDialer)
-	if !ok {
-		return "no context dialer"
-	}
-	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: cd.DialContext}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return err.Error()
 	}
-	resp, err := c.Do(req)
+	resp, err := (&http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: d.(proxy.ContextDialer).DialContext}}).Do(req)
 	if err != nil {
 		return err.Error()
 	}
@@ -186,8 +151,5 @@ func fetch(ctx context.Context, proxyURL, target string) string {
 	body, _ := io.ReadAll(resp.Body)
 	return resp.Status[:3] + " " + string(body)
 }
-
-// ErrUnreachable is what an unreachable Chromium looks like.
-var ErrUnreachable = errors.New("cdp: dial tcp 10.89.251.3:9222: connect: connection refused")
 
 var _ discovery.Browser = (*Browser)(nil)

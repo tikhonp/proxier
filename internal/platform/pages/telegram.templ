@@ -1,16 +1,15 @@
 package pages
 
 import (
+	"strconv"
+
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-templ integrationsPage(s ui.Shell, pages []ui.SettingsPage, rows []integrationRow) {
+templ integrationsPage(s ui.Shell, pages []ui.SettingsPage, rows []ui.IntegrationRow) {
 	@ui.SettingsLayout(s, pages, "integrations") {
-		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.integrations") }</h2>
-			<p>{ i18n.T(ctx, "settings.integrations.note") }</p>
-		</div>
+		@setHead(i18n.T(ctx, "settings.integrations"), i18n.T(ctx, "settings.integrations.note"))
 		for _, r := range rows {
 			<a class="row int" href={ templ.SafeURL(r.Href) } data-row={ r.Name } data-href={ r.Href }>
 				<span class="caret" aria-hidden="true">›</span>
@@ -35,24 +34,14 @@ func statusKind(on bool) string {
 
 templ telegramPage(s ui.Shell, pages []ui.SettingsPage, bot telegramBot) {
 	@ui.SettingsLayout(s, pages, "integrations") {
-		<div class="set-head">
-			<h2>Telegram</h2>
-			<p>{ i18n.T(ctx, "telegram.note") }</p>
-		</div>
-		if bot.Saved {
-			<div class="form">
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "telegram.saved.token") }
-				}
-			</div>
-		}
-		<form method="post" action="/settings/integrations/telegram/token" class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+		@setHead("Telegram", i18n.T(ctx, "telegram.note"))
+		@savedAlert(bot.Saved, "telegram.saved.token")
+		@ui.PostForm("/settings/integrations/telegram/token", "form") {
 			<div class="field">
 				<label for="tg-token" class="lbl">{ i18n.T(ctx, "telegram.token") }</label>
 				<input id="tg-token" name="token" type="password" class="pc-inp" autocomplete="off" aria-invalid?={ bot.TokenErr != "" }/>
 				if bot.TokenErr != "" {
-					<div class="err" role="alert">{ bot.TokenErr }</div>
+					@ui.FieldErr(bot.TokenErr)
 				} else if bot.TokenSet {
 					<div class="help">{ i18n.T(ctx, "telegram.token.set", i18n.Args{"bot": "@" + bot.Username}) }</div>
 				} else {
@@ -62,7 +51,7 @@ templ telegramPage(s ui.Shell, pages []ui.SettingsPage, bot telegramBot) {
 			<div class="form-actions">
 				<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "telegram.token.save") }</button>
 			</div>
-		</form>
+		}
 		<p class="foot subtle">
 			{ i18n.T(ctx, "telegram.chats_are_members") }
 			<a href="/settings/notifications">{ i18n.T(ctx, "telegram.your_chat") }</a>
@@ -70,16 +59,8 @@ templ telegramPage(s ui.Shell, pages []ui.SettingsPage, bot telegramBot) {
 	}
 }
 
-// chatForms is the member's own chat on Settings → Notifications: the chat,
-// Detect chat, a typed chat ID and Send test.
 templ chatForms(v chatView) {
-	if v.Saved {
-		<div class="form">
-			@ui.Alert("pine", "status") {
-				{ i18n.T(ctx, "telegram.saved.chat") }
-			}
-		</div>
-	}
+	@savedAlert(v.Saved, "telegram.saved.chat")
 	if v.Bot == "" {
 		<div class="form">
 			@ui.Alert("gold", "status") {
@@ -102,81 +83,51 @@ templ chatForms(v chatView) {
 		</div>
 		if v.Bot != "" {
 			<div class="form-actions">
-				<button
-					type="button"
-					class="pc-btn"
-					data-action="telegram.detect"
-					hx-post="/settings/notifications/telegram/detect"
-					hx-target="#detected"
-					hx-swap="innerHTML"
-				>{ i18n.T(ctx, "telegram.detect") }</button>
+				<button type="button" class="pc-btn" data-action="telegram.detect" hx-post="/settings/notifications/telegram/detect" hx-target="#detected" hx-swap="innerHTML">{ i18n.T(ctx, "telegram.detect") }</button>
 			</div>
 			<div id="detected" aria-live="polite"></div>
 		}
 	</div>
-	<form method="post" action="/settings/notifications/telegram/chat" class="form">
-		<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+	@ui.PostForm("/settings/notifications/telegram/chat", "form") {
 		<div class="field">
 			<label for="tg-chat" class="lbl">{ i18n.T(ctx, "telegram.chat.type") }</label>
 			<input id="tg-chat" name="chat_id" class="pc-inp" autocomplete="off" value={ v.ID } aria-invalid?={ v.Err != "" }/>
-			if v.Err != "" {
-				<div class="err" role="alert">{ v.Err }</div>
-			} else {
-				<div class="help">{ i18n.T(ctx, "telegram.chat.type.help") }</div>
-			}
+			@fieldErrOrHelp(v.Err, i18n.T(ctx, "telegram.chat.type.help"))
 		</div>
 		<div class="form-actions">
 			<button type="submit" class="pc-btn">{ i18n.T(ctx, "telegram.chat.save") }</button>
 		</div>
-	</form>
+	}
 	<div class="form">
 		<div class="form-actions">
-			<button
-				type="button"
-				class="pc-btn"
-				data-action="telegram.test"
-				hx-post="/settings/notifications/telegram/test"
-				hx-target="#test-result"
-				hx-swap="innerHTML"
-				disabled?={ v.Bot == "" || v.ID == "" }
-			>{ i18n.T(ctx, "telegram.test") }</button>
+			<button type="button" class="pc-btn" data-action="telegram.test" hx-post="/settings/notifications/telegram/test" hx-target="#test-result" hx-swap="innerHTML" disabled?={ v.Bot == "" || v.ID == "" }>{ i18n.T(ctx, "telegram.test") }</button>
 		</div>
 		<div id="test-result" aria-live="polite"></div>
 	</div>
 }
 
-// detectFragment lists the chats the bot has heard from.
 templ detectFragment(v detectView) {
 	if v.Err != "" {
-		@ui.Alert("gold", "alert") {
-			{ v.Err }
-		}
+		@optAlert("gold", "alert", v.Err)
 	} else if len(v.Chats) == 0 {
-		@ui.Alert("", "status") {
-			{ i18n.T(ctx, "telegram.detect.none", i18n.Args{"bot": "@" + v.Username}) }
-		}
+		@optAlert("", "status", i18n.T(ctx, "telegram.detect.none", i18n.Args{"bot": "@" + v.Username}))
 	} else {
 		for _, ch := range v.Chats {
-			<form method="post" action="/settings/notifications/telegram/chat" class="row chat">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-				<input type="hidden" name="chat_id" value={ chatIDString(ch.ID) }/>
+			@ui.PostForm("/settings/notifications/telegram/chat", "row chat") {
+				<input type="hidden" name="chat_id" value={ strconv.FormatInt(ch.ID, 10) }/>
 				<input type="hidden" name="chat_title" value={ ch.Title }/>
 				<span class="bold">{ ch.Title }</span>
-				<span class="muted">{ ch.Type } · { chatIDString(ch.ID) }</span>
+				<span class="muted">{ ch.Type } · { strconv.FormatInt(ch.ID, 10) }</span>
 				<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "telegram.chat.use") }</button>
-			</form>
+			}
 		}
 	}
 }
 
 templ testFragment(v testView) {
 	if v.OK {
-		@ui.Alert("pine", "status") {
-			{ i18n.T(ctx, "telegram.test.sent") }
-		}
+		@optAlert("pine", "status", i18n.T(ctx, "telegram.test.sent"))
 	} else {
-		@ui.Alert("love", "alert") {
-			{ v.Err }
-		}
+		@optAlert("love", "alert", v.Err)
 	}
 }

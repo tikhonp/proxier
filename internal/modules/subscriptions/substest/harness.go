@@ -1,33 +1,52 @@
+// Package substest runs the subscriptions module in tests on an in-memory
+// EndpointCatalog (New) or with the real servers module (WithServers).
 package substest
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers"
+	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/serverstest"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/conf"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/fetch"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/links"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/store"
+	"github.com/tikhonp/proxier/internal/modules/subscriptions/subs"
 	"github.com/tikhonp/proxier/internal/platform"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/module"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
-	"github.com/tikhonp/proxier/internal/platform/testwait"
 )
 
-// Harness is the app with the module on a fake catalog.
+const (
+	Tunnel     = "127.0.0.1:41000"
+	FakeRotate = "fake.rotate"
+)
+
+var (
+	Owner        = sitetest.Owner
+	HealthySince = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+)
+
 type Harness struct {
 	T       *testing.T
 	Site    *sitetest.Site
@@ -35,32 +54,17 @@ type Harness struct {
 	Mod     *subscriptions.Module
 	Login   *sitetest.Login
 	Catalog *Catalog
-	// Rotator is the fake servers.Rotator (nil with NoRotator).
 	Rotator *Rotator
-	Now     time.Time // the module's clock (starts 2026-10-07 12:00 UTC); Advance moves it
-
-	mu       sync.Mutex
-	stopJobs func()
-	fed      int64
+	Now     time.Time
+	mu      sync.Mutex
+	fed     int64
 }
 
-// Option changes New.
 type Option func(*options)
-
 type options struct{ noRotator bool }
 
-// NoRotator builds the module without a Rotator: Cut off is hidden.
 func NoRotator() Option { return func(o *options) { o.noRotator = true } }
 
-// Tunnel is the trusted proxy's address: requests from it carry the client's
-// X-Real-IP.
-const Tunnel = "127.0.0.1:41000"
-
-// New: the app with the module on a fake catalog holding nl-1 (🇳🇱 Netherlands 1,
-// id 1) and de-1 (🇩🇪 Germany 1, id 2), general.admin_contact "@example_admin", the
-// tunnel (127.0.0.1) trusted, and a fake Rotator whose job type FakeRotate is
-// registered. No job workers run. The public rate limiter runs on the harness
-// clock.
 func New(t *testing.T, opts ...Option) *Harness {
 	t.Helper()
 	var o options
@@ -78,96 +82,113 @@ func New(t *testing.T, opts ...Option) *Harness {
 	}
 	mod := subscriptions.New(ports)
 	site := sitetest.New(t, sitetest.Options{Modules: []module.Module{mod}, TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
-	if err := site.App.Jobs.Register("fake", fakeRotateType()); err != nil {
-		t.Fatal(err)
-	}
+	sitetest.Must(t, site.App.Jobs.Register("fake", jobs.Type{
+		Name: FakeRotate, Queue: jobs.Maintenance, MaxAttempts: 1,
+		Steps: []jobs.Step{{Name: "rotate", Run: func(context.Context, *jobs.Run) error { return nil }}},
+	}))
 	h := &Harness{T: t, Site: site, App: site.App, Mod: mod, Catalog: cat, Rotator: rot, Now: time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)}
-	mod.Now = func() time.Time { return h.Now }
-	h.App.PublicLimit.Now = func() time.Time { return h.Now }
-	if err := h.App.Settings.Set(context.Background(), "admin", "general", map[string]string{"general.admin_contact": "@example_admin"}); err != nil {
-		t.Fatal(err)
-	}
+	mod.Now, h.App.PublicLimit.Now = func() time.Time { return h.Now }, func() time.Time { return h.Now }
+	h.SetSetting("general", "general.admin_contact", "@example_admin")
 	h.Login = site.SignIn("")
 	return h
 }
 
-// CutOffRotates turns rotation on cut-off (subscriptions.cutoff_rotates) on
-// or off; it is off by default.
 func CutOffRotates(t testing.TB, app *platform.App, on bool) {
 	t.Helper()
-	if err := app.Settings.Set(context.Background(), "admin", "subscriptions", map[string]string{conf.CutOffRotates: fmt.Sprint(on)}); err != nil {
-		t.Fatal(err)
+	sitetest.Must(t, app.Settings.Set(context.Background(), "admin", "subscriptions", map[string]string{conf.CutOffRotates: fmt.Sprint(on)}))
+}
+
+func Check(t testing.TB, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Errorf(format, args...)
 	}
 }
 
-// Advance moves the module's clock.
-func (h *Harness) Advance(d time.Duration) { h.Now = h.Now.Add(d) }
+func MustCheck(t testing.TB, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
 
-// Events lists the recorded events of a type, oldest first.
-func (h *Harness) Events(typ string) []events.Event {
+func WantFieldErr(t testing.TB, err error, field, key string) {
+	t.Helper()
+	var fe store.FieldErrors
+	Check(t, errors.As(err, &fe) && ((key == "" && fe[field] != "") || (key != "" && fe[field] == key)), "want field error %s=%q, got %v", field, key, err)
+}
+
+func (h *Harness) Advance(d time.Duration)          { h.Now = h.Now.Add(d) }
+func (h *Harness) StartJobs()                       { h.Site.StartJobs() }
+func (h *Harness) Drain()                           { h.Site.Drain() }
+func (h *Harness) Events(typ string) []events.Event { return h.Site.Events(typ) }
+func (h *Harness) Exec(q string, args ...any)       { h.Site.Exec(q, args...) }
+func (h *Harness) Count(q string, args ...any) int  { return h.Site.Count(q, args...) }
+
+func (h *Harness) SetSetting(section, key, val string) {
 	h.T.Helper()
-	list, err := events.List(context.Background(), h.App.DB.R, events.Filter{Type: typ, Limit: 1000})
-	if err != nil {
-		h.T.Fatal(err)
-	}
-	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
-		list[i], list[j] = list[j], list[i]
-	}
-	return list
+	sitetest.Must(h.T, h.App.Settings.Set(context.Background(), "admin", section, map[string]string{key: val}))
 }
-
-// Owner is member 1 with the Owner preset: who the harness's things belong
-// to unless a test names another member.
-var Owner = access.Who{Member: 1, Grant: access.PresetOwner.Grant()}
-
-// Subscription creates one of Owner with the given servers, in order.
 func (h *Harness) Subscription(name string, serverIDs ...int64) int64 {
 	h.T.Helper()
 	return h.SubscriptionOf(Owner, name, serverIDs...)
 }
-
-// SubscriptionOf creates one of w with the given servers, in order.
 func (h *Harness) SubscriptionOf(w access.Who, name string, serverIDs ...int64) int64 {
 	h.T.Helper()
-	ctx := context.Background()
-	actor := events.MemberActor(w.Member)
+	ctx, actor := context.Background(), events.MemberActor(w.Member)
 	id, err := h.Mod.Subs.Create(ctx, w.Member, name, "", "", actor)
-	if err != nil {
-		h.T.Fatal(err)
-	}
-	for _, sid := range serverIDs { // one at a time: AddServers sorts by name
-		if err := h.Mod.Subs.AddServers(ctx, id, w.Scope(access.Subscriptions), []int64{sid}, actor); err != nil {
-			h.T.Fatal(err)
-		}
+	sitetest.Must(h.T, err)
+	for _, sid := range serverIDs {
+		sitetest.Must(h.T, h.Mod.Subs.AddServers(ctx, id, w.Scope(access.Subscriptions), []int64{sid}, actor))
 	}
 	return id
 }
-
-// Link creates a link of Owner through the service (language EN, no
-// expiry) and returns its id and token.
+func (h *Harness) UpdateSub(id int64, change func(*subs.Settings)) bool {
+	h.T.Helper()
+	s, err := h.Mod.Subs.Get(context.Background(), id, access.All)
+	sitetest.Must(h.T, err)
+	st := subs.Settings{
+		Name: s.Name, Title: s.Title, Description: s.Description, Formats: s.Formats, DefaultFormat: s.DefaultFormat,
+		ScoreNames: s.ScoreNames, UpdateHours: s.UpdateHours, HideOn: s.Hide.On, HideStates: s.Hide.States,
+		GraceMinutes: int(s.Hide.Grace / time.Minute), AutoAdd: s.AutoAdd,
+	}
+	change(&st)
+	changed, err := h.Mod.Subs.Update(context.Background(), id, access.All, st, "admin")
+	sitetest.Must(h.T, err)
+	return changed
+}
 func (h *Harness) Link(subID int64, name string) (int64, string) {
 	h.T.Helper()
 	return h.LinkOf(Owner, subID, name)
 }
-
-// LinkOf creates a link of w (language EN, no expiry) and returns its id
-// and token.
 func (h *Harness) LinkOf(w access.Who, subID int64, name string) (int64, string) {
 	h.T.Helper()
 	ctx := context.Background()
 	id, err := h.Mod.Links.Create(ctx, w, links.New{Name: name, SubscriptionID: subID, Lang: "en"}, events.MemberActor(w.Member))
-	if err != nil {
-		h.T.Fatal(err)
-	}
+	sitetest.Must(h.T, err)
 	token, err := h.Mod.Links.Token(ctx, id, access.All)
-	if err != nil {
-		h.T.Fatal(err)
-	}
+	sitetest.Must(h.T, err)
 	return id, token
 }
-
-// Fetch requests path from addr ("198.51.100.23:5000" when empty) with a
-// user agent.
+func (h *Harness) EditLink(id int64, change func(*links.Edit)) {
+	h.T.Helper()
+	l, err := h.Mod.Links.Get(context.Background(), id, access.All)
+	sitetest.Must(h.T, err)
+	e := links.Edit{Name: l.Name, Note: l.Note, Lang: l.Lang, Format: l.Format}
+	change(&e)
+	sitetest.Must(h.T, h.Mod.Links.Edit(context.Background(), id, access.All, e, "admin"))
+}
+func (h *Harness) SubMembers(id int64) string {
+	h.T.Helper()
+	ms, err := h.Mod.Subs.Members(context.Background(), id, access.All)
+	sitetest.Must(h.T, err)
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		Check(h.T, m.Position == i+1, "%s at position %d, want %d", m.Name, m.Position, i+1)
+		out[i] = m.Name
+	}
+	return strings.Join(out, ",")
+}
 func (h *Harness) Fetch(method, path, addr, ua string) *httptest.ResponseRecorder {
 	h.T.Helper()
 	if addr == "" {
@@ -179,17 +200,16 @@ func (h *Harness) Fetch(method, path, addr, ua string) *httptest.ResponseRecorde
 	}
 	return h.Site.Do(sitetest.Req{Method: strings.ToUpper(method), Path: path, Addr: addr, Header: hd})
 }
-
-// Exec runs SQL on the write connection, for rows a test sets up by hand.
-func (h *Harness) Exec(q string, args ...any) {
+func (h *Harness) FetchAt(linkID int64, at time.Time, ip, ua string) {
 	h.T.Helper()
-	if _, err := h.App.DB.W.ExecContext(context.Background(), q, args...); err != nil {
-		h.T.Fatalf("%s: %v", q, err)
-	}
+	addr, err := netip.ParseAddr(ip)
+	sitetest.Must(h.T, err)
+	_, err = store.InsertFetch(context.Background(), h.App.DB.W, store.Fetch{
+		LinkID: linkID, At: db.At(at), IP: ip, Network: fetch.Network(addr), UserAgent: fetch.TrimUA(ua), App: fetch.Detect(ua), Format: "uri-plain", Outcome: "ok",
+	})
+	sitetest.Must(h.T, err)
 }
 
-// WithServers: the real servers module (serverstest, stubbed proxy) plus this
-// module wired as main.go wires it.
 func WithServers(t *testing.T) (*serverstest.Harness, *subscriptions.Module) {
 	t.Helper()
 	var sm *subscriptions.Module
@@ -201,64 +221,121 @@ func WithServers(t *testing.T) (*serverstest.Harness, *subscriptions.Module) {
 	return h, sm
 }
 
-// StartJobs runs the job workers with fast polls until the test ends. Job
-// steps read the module's clock, so tests still move time with Advance.
-func (h *Harness) StartJobs() {
+type Rotator struct {
+	mu      sync.Mutex
+	refused map[int64]error
+}
+
+func (r *Rotator) Refuse(serverID int64, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refused == nil {
+		r.refused = map[int64]error{}
+	}
+	r.refused[serverID] = err
+}
+func (r *Rotator) RotationRequest(_ context.Context, serverID int64, actor string) (jobs.Request, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.refused[serverID]; err != nil {
+		return jobs.Request{}, err
+	}
+	return jobs.Request{Type: FakeRotate, Payload: map[string]any{"server_id": serverID}, ResourceKey: "server:" + strconv.FormatInt(serverID, 10), CreatedBy: actor}, nil
+}
+
+func (h *Harness) Rotated(jobID, serverID int64) {
+	h.T.Helper()
+	h.feed(events.Event{Type: "server.credentials_rotated", Payload: map[string]any{"keys": []any{"client_uuid"}}}, jobID, serverID)
+}
+func (h *Harness) RotationFailed(jobID, serverID int64, msg string) {
+	h.T.Helper()
+	h.feed(events.Event{Type: "server.redeploy_failed", Payload: map[string]any{"kind": "rotate", "step": "proxy-test", "error": msg, "restored": true}}, jobID, serverID)
+}
+func (h *Harness) Feed(e events.Event) {
+	h.T.Helper()
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stopJobs != nil {
-		return
-	}
-	h.App.Jobs.Poll, h.App.Jobs.SchedulerPoll, h.App.Jobs.Grace = 100*time.Millisecond, time.Hour, 300*time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = h.App.Jobs.Start(ctx) }()
-	h.stopJobs = func() { cancel(); <-done }
-	h.T.Cleanup(func() {
-		h.mu.Lock()
-		stop := h.stopJobs
-		h.stopJobs = nil
-		h.mu.Unlock()
-		if stop != nil {
-			stop()
-		}
-	})
+	h.fed++
+	e.ID, e.Module = 100000+h.fed, "servers"
+	h.mu.Unlock()
+	sub := h.Mod.Links.CutOffSubscriber()
+	sitetest.Must(h.T, h.App.DB.Write(context.Background(), func(tx *sqlx.Tx) error { return sub.Handle(context.Background(), tx, e) }))
+}
+func (h *Harness) feed(e events.Event, jobID, serverID int64) {
+	h.T.Helper()
+	e.Actor, e.Subject = events.JobActor(jobID), events.IntSubject("server", serverID)
+	h.Feed(e)
 }
 
-// Drain waits until no job is queued or running.
-func (h *Harness) Drain() {
-	h.T.Helper()
-	deadline := testwait.Deadline(60 * time.Second)
-	calm := 0
-	for time.Now().Before(deadline) {
-		var n int
-		if err := h.App.DB.R.Get(&n, `SELECT count(*) FROM jobs WHERE state IN ('running', 'interrupted', 'queued')`); err != nil {
-			h.T.Fatal(err)
-		}
-		if n == 0 {
-			if calm++; calm >= 3 {
-				return
-			}
-		} else {
-			calm = 0
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.T.Fatal("jobs did not become idle")
+type Catalog struct {
+	mu      sync.Mutex
+	servers map[int64]servers.ServerEndpoints
 }
 
-// FetchAt inserts a fetch row directly (link, time, IP, user agent), with the
-// network and app computed as a real fetch would, outcome ok.
-func (h *Harness) FetchAt(linkID int64, at time.Time, ip, ua string) {
-	h.T.Helper()
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		h.T.Fatal(err)
+func NewCatalog() *Catalog { return &Catalog{servers: map[int64]servers.ServerEndpoints{}} }
+
+func cloneServer(s servers.ServerEndpoints) servers.ServerEndpoints {
+	s.Endpoints = slices.Clone(s.Endpoints)
+	for i := range s.Endpoints {
+		s.Endpoints[i].Params = maps.Clone(s.Endpoints[i].Params)
 	}
-	if _, err := store.InsertFetch(context.Background(), h.App.DB.W, store.Fetch{
-		LinkID: linkID, At: db.At(at), IP: ip, Network: fetch.Network(addr), UserAgent: fetch.TrimUA(ua),
-		App: fetch.Detect(ua), Format: "uri-plain", Outcome: "ok",
-	}); err != nil {
-		h.T.Fatal(err)
+	return s
+}
+
+func (c *Catalog) Put(s servers.ServerEndpoints) {
+	c.mu.Lock()
+	c.servers[s.ServerID] = cloneServer(s)
+	c.mu.Unlock()
+}
+func (c *Catalog) Drop(id int64) { c.mu.Lock(); delete(c.servers, id); c.mu.Unlock() }
+func (c *Catalog) SetHealth(id int64, health string, since time.Time) {
+	c.mu.Lock()
+	s := c.servers[id]
+	s.Health, s.HealthSince = health, since
+	c.servers[id] = s
+	c.mu.Unlock()
+}
+func (c *Catalog) SetCredential(id int64, credential string) {
+	c.mu.Lock()
+	s := c.servers[id]
+	for i := range s.Endpoints {
+		s.Endpoints[i].Credential = credential
+	}
+	c.servers[id] = s
+	c.mu.Unlock()
+}
+func (c *Catalog) Active(context.Context) ([]servers.ServerEndpoints, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]servers.ServerEndpoints, 0, len(c.servers))
+	for _, s := range c.servers {
+		out = append(out, cloneServer(s))
+	}
+	slices.SortFunc(out, func(a, b servers.ServerEndpoints) int { return cmp.Compare(a.ServerID, b.ServerID) })
+	return out, nil
+}
+func (c *Catalog) Server(_ context.Context, id int64) (servers.ServerEndpoints, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.servers[id]
+	if !ok {
+		return servers.ServerEndpoints{}, false, nil
+	}
+	return cloneServer(s), true, nil
+}
+
+func Server(id int64, name, flag, country string, number int) servers.ServerEndpoints {
+	host := name + ".hosts.proxier.test"
+	return servers.ServerEndpoints{
+		ServerID: id, Name: name, Flag: flag, Health: "healthy", HealthSince: HealthySince,
+		Endpoints: []endpoint.Endpoint{{
+			Key: "main", Type: endpoint.VlessXHTTPTLS, Host: host, Port: 443, Credential: Credential(id),
+			Params:      map[string]string{"path": Path(id), "sni": host, "mode": "stream-up", "fp": "chrome", "alpn": "h2"},
+			DisplayName: endpoint.DisplayName(flag, country, number, "main", false),
+		}},
 	}
 }
+
+func Credential(id int64) string { return fmt.Sprintf("6f1c2b7e-0d3a-4c8e-9a51-%012x", id) }
+func Path(id int64) string       { return fmt.Sprintf("/%016x", uint64(id)*0x9e3779b97f4a7c15) }
+
+var _ servers.Rotator = (*Rotator)(nil)

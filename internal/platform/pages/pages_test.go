@@ -9,47 +9,40 @@ import (
 
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
-	"golang.org/x/net/html"
 )
 
 func TestSignInFlow(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
-	form := func(pw, next string) url.Values {
-		return url.Values{"username": {sitetest.Username}, "password": {pw}, "next": {next}}
+	login := func(pw, next string) (int, string, string, int) {
+		rec := s.Do(sitetest.Req{Method: "POST", Path: "/login",
+			Form: url.Values{"username": {sitetest.Username}, "password": {pw}, "next": {next}}})
+		return rec.Code, rec.Header().Get("Location"), rec.Body.String(), len(rec.Result().Cookies())
 	}
-	rec := s.Do(sitetest.Req{Method: "POST", Path: "/login", Form: form("nope nope nope", "")})
-	if rec.Code != 401 || !strings.Contains(rec.Body.String(), "Wrong username or password.") || len(rec.Result().Cookies()) != 0 {
-		t.Fatalf("wrong password: %d", rec.Code)
+	if code, _, body, ck := login("nope nope nope", ""); code != 401 || !strings.Contains(body, "Wrong username or password.") || ck != 0 {
+		t.Fatalf("wrong password: %d cookies=%d", code, ck)
 	}
-	rec = s.Do(sitetest.Req{Method: "POST", Path: "/login", Form: form(sitetest.Password, "/settings/security")})
-	if rec.Code != 303 || rec.Header().Get("Location") != "/settings/security" {
-		t.Fatalf("sign in: %d %q", rec.Code, rec.Header().Get("Location"))
+	if code, loc, _, _ := login(sitetest.Password, "/settings/security"); code != 303 || loc != "/settings/security" {
+		t.Fatalf("sign in: %d %q", code, loc)
 	}
-	rec = s.Do(sitetest.Req{Method: "POST", Path: "/login", Form: form(sitetest.Password, "https://evil.example/")})
-	if rec.Header().Get("Location") != "/" {
-		t.Errorf("open redirect: %q", rec.Header().Get("Location"))
+	if _, loc, _, _ := login(sitetest.Password, "https://evil.example/"); loc != "/" {
+		t.Errorf("open redirect: %q", loc)
 	}
-	// the dashboard shows the shell
-	l := s.SignIn("")
-	body := l.Get("/").Body.String()
-	for _, want := range []string{"Dashboard", `class="hdr"`, `class="side pc-side"`, `id="keyline"`, "hx-headers",
-		`<span class="bold nowrap">⌃N ⌃P</span><span class="subtle">Move, in search and actions too</span>`} {
-		if !strings.Contains(body, want) {
-			t.Errorf("dashboard lacks %q", want)
-		}
-	}
+	sitetest.MustContain(t, s.SignIn("").MustGet("/"),
+		"Dashboard", `class="hdr"`, `class="side pc-side"`, `id="keyline"`, "hx-headers",
+		`<span class="bold nowrap">⌃N ⌃P</span><span class="subtle">Move, in search and actions too</span>`)
 }
 
 func TestSignInPageAnswersHead(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
 	rec := s.Do(sitetest.Req{Method: "HEAD", Path: "/login"})
-	if rec.Code != 200 || rec.Header().Get("Location") != "" {
-		t.Fatalf("HEAD /login: %d %q", rec.Code, rec.Header().Get("Location"))
+	sitetest.ExpectCode(t, rec, 200)
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("HEAD /login redirected to %q", loc)
 	}
-	// an admin page still sends a HEAD to sign in, not to itself
 	rec = s.Do(sitetest.Req{Method: "HEAD", Path: "/servers"})
-	if rec.Code != 303 || rec.Header().Get("Location") != "/login?next=%2Fservers" {
-		t.Fatalf("HEAD /servers: %d %q", rec.Code, rec.Header().Get("Location"))
+	sitetest.ExpectCode(t, rec, 303)
+	if loc := rec.Header().Get("Location"); loc != "/login?next=%2Fservers" {
+		t.Fatalf("HEAD /servers: %q", loc)
 	}
 }
 
@@ -59,35 +52,29 @@ func TestSignInLockoutPage(t *testing.T) {
 		s.Do(sitetest.Req{Method: "POST", Path: "/login", Form: url.Values{"username": {"admin"}, "password": {"wrong wrong wrong"}}})
 	}
 	rec := s.Do(sitetest.Req{Method: "POST", Path: "/login", Form: url.Values{"username": {"admin"}, "password": {sitetest.Password}}})
-	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "Too many attempts. Try again in 15 min.") {
-		t.Fatalf("status %d\n%s", rec.Code, rec.Body.String())
-	}
+	sitetest.ExpectCode(t, rec, 429)
+	sitetest.MustContain(t, rec.Body.String(), "Too many attempts. Try again in 15 min.")
 }
 
 func TestSignInIgnoresRealIPFromUntrustedPeer(t *testing.T) {
-	s := sitetest.New(t, sitetest.Options{})
-	rec := s.Do(sitetest.Req{Method: "POST", Path: "/login", Addr: "203.0.113.9:555",
-		Header: http.Header{"X-Real-IP": {"10.9.9.9"}},
-		Form:   url.Values{"username": {"admin"}, "password": {sitetest.Password}}})
-	if rec.Code != 303 {
-		t.Fatalf("status %d", rec.Code)
-	}
-	var ip string
-	if err := s.App.DB.R.GetContext(t.Context(), &ip, `SELECT created_ip FROM sessions`); err != nil {
-		t.Fatal(err)
-	}
-	if ip != "203.0.113.9" {
-		t.Errorf("session IP %q, want the socket address", ip)
-	}
-
-	// from a trusted peer the header counts
-	s = sitetest.New(t, sitetest.Options{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}})
-	s.Do(sitetest.Req{Method: "POST", Path: "/login", Addr: "203.0.113.9:555",
-		Header: http.Header{"X-Real-IP": {"10.9.9.9"}},
-		Form:   url.Values{"username": {"admin"}, "password": {sitetest.Password}}})
-	_ = s.App.DB.R.GetContext(t.Context(), &ip, `SELECT created_ip FROM sessions`)
-	if ip != "10.9.9.9" {
-		t.Errorf("trusted peer: session IP %q", ip)
+	for _, tc := range []struct {
+		name    string
+		trusted []netip.Prefix
+		want    string
+	}{
+		{"untrusted", nil, "203.0.113.9"},
+		{"trusted", []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, "10.9.9.9"},
+	} {
+		s := sitetest.New(t, sitetest.Options{TrustedProxies: tc.trusted})
+		rec := s.Do(sitetest.Req{Method: "POST", Path: "/login", Addr: "203.0.113.9:555",
+			Header: http.Header{"X-Real-IP": {"10.9.9.9"}},
+			Form:   url.Values{"username": {"admin"}, "password": {sitetest.Password}}})
+		sitetest.ExpectCode(t, rec, 303)
+		var ip string
+		sitetest.Must(t, s.App.DB.R.GetContext(t.Context(), &ip, `SELECT created_ip FROM sessions`))
+		if ip != tc.want {
+			t.Errorf("%s: session IP %q, want %q", tc.name, ip, tc.want)
+		}
 	}
 }
 
@@ -96,78 +83,39 @@ func TestSignInPageLanguage(t *testing.T) {
 	get := func(al string) string {
 		return s.Do(sitetest.Req{Path: "/login", Header: http.Header{"Accept-Language": {al}}}).Body.String()
 	}
-	if !strings.Contains(get("ru-RU,ru;q=0.9"), "Вход") {
-		t.Error("ru browser should see Russian")
-	}
-	if !strings.Contains(get("en-US"), "Sign in") {
-		t.Error("en browser should see English")
-	}
-	// no match: the default language, not a member's
-	if err := s.App.Auth.SetLanguage(t.Context(), 1, "ru"); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(get("de"), "Sign in") {
-		t.Error("an unmatched browser should get the default language (en), not the member's")
-	}
-	if err := s.App.Settings.Set(t.Context(), events.ActorCLI, "general", map[string]string{"general.language": "ru"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(get("de"), "Вход") {
-		t.Error("an unmatched browser should get the default language (ru)")
-	}
-	if !strings.Contains(get("en-US"), "Sign in") {
-		t.Error("the browser's language wins over the default while signed out")
-	}
-	// signed in: the member's language
-	l := s.SignIn("")
-	if !strings.Contains(l.Get("/", http.Header{"Accept-Language": {"en"}}).Body.String(), "Настройки") {
-		t.Error("signed in, the member's language applies")
-	}
+	sitetest.MustContain(t, get("ru-RU,ru;q=0.9"), "Вход")
+	sitetest.MustContain(t, get("en-US"), "Sign in")
+	// Unmatched browser uses default language, not a member's own.
+	sitetest.Must(t, s.App.Auth.SetLanguage(t.Context(), 1, "ru"))
+	sitetest.MustContain(t, get("de"), "Sign in")
+	sitetest.Must(t, s.App.Settings.Set(t.Context(), events.ActorCLI, "general", map[string]string{"general.language": "ru"}))
+	sitetest.MustContain(t, get("de"), "Вход")
+	sitetest.MustContain(t, get("en-US"), "Sign in")
+	// Signed in: member's language applies.
+	sitetest.MustContain(t, s.SignIn("").MustGet("/", http.Header{"Accept-Language": {"en"}}), "Настройки")
 }
 
 func TestLanguageChangesInSettings(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
 	l := s.SignIn("")
-	page := l.Get("/settings/general").Body.String()
-	for _, want := range []string{`action="/settings/general/language"`, `<option value="en" selected>English</option>`, `<option value="ru">Русский</option>`} {
-		if !strings.Contains(page, want) {
-			t.Errorf("Settings → General lacks %s", want)
-		}
-	}
-	rec := l.Post("/settings/general/language", url.Values{"lang": {"ru"}, "next": {"/settings/security"}})
-	if rec.Code != 303 || rec.Header().Get("Location") != "/settings/general?language=saved" {
-		t.Fatalf("%d %q", rec.Code, rec.Header().Get("Location"))
-	}
-	page = l.Get("/settings/general?language=saved").Body.String()
-	for _, want := range []string{"Ваш язык", `<option value="ru" selected>Русский</option>`, "Сохранено."} {
-		if !strings.Contains(page, want) {
-			t.Errorf("after the change the page lacks %s", want)
-		}
-	}
+	sitetest.MustContain(t, l.MustGet("/settings/general"),
+		`action="/settings/general/language"`, `<option value="en" selected>English</option>`, `<option value="ru">Русский</option>`)
+	l.MustRedirect("/settings/general/language", url.Values{"lang": {"ru"}, "next": {"/settings/security"}}, "/settings/general?language=saved")
+	sitetest.MustContain(t, l.MustGet("/settings/general?language=saved"),
+		"Ваш язык", `<option value="ru" selected>Русский</option>`, "Сохранено.")
 	if a, _ := s.App.Auth.Member(t.Context(), 1); a.Language != "ru" {
 		t.Errorf("admin language = %q", a.Language)
 	}
-	if rec := l.Post("/settings/general/language", url.Values{"lang": {"fr"}}); rec.Code != 400 {
-		t.Errorf("unknown language: %d", rec.Code)
-	}
+	l.MustPost("/settings/general/language", url.Values{"lang": {"fr"}}, 400)
 }
 
-// Settings → General is the only place that changes the language: the header
-// has no switch, so neither has the : pop-up, which lists the buttons on the
-// page.
 func TestNoLanguageSwitchOutsideSettings(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
 	l := s.SignIn("")
 	for _, path := range []string{"/", "/settings/general", "/settings/security", "/jobs", "/activity"} {
-		page := l.Get(path).Body.String()
-		for _, bad := range []string{`data-action="me.language`, "/me/language", ">Русский</button>"} {
-			if strings.Contains(page, bad) {
-				t.Errorf("%s holds %s", path, bad)
-			}
-		}
-		if !strings.Contains(page, `data-action="auth.sign_out"`) {
-			t.Errorf("%s: the header lost Sign out", path)
-		}
+		page := l.MustGet(path)
+		sitetest.MustNotContain(t, page, `data-action="me.language`, "/me/language", ">Русский</button>")
+		sitetest.MustContain(t, page, `data-action="auth.sign_out"`)
 	}
 	if rec := l.Post("/me/language", url.Values{"lang": {"ru"}}); rec.Code == 303 {
 		t.Errorf("the old switch still answers: %d", rec.Code)
@@ -177,94 +125,30 @@ func TestNoLanguageSwitchOutsideSettings(t *testing.T) {
 	}
 }
 
-// The header ends with the admin's name as plain text and Sign out, an
-// icon cell, one click (a POST with the CSRF token, no dialog); there is no account menu.
-// Settings, which the menu held, is in the sidebar (g ,) and stays in the
-// : pop-up through a hidden action.
 func TestHeaderShowsNameAndSignOut(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
 	l := s.SignIn("")
 	for _, path := range []string{"/", "/settings/general", "/jobs"} {
-		page := l.Get(path).Body.String()
-		hdr := page[strings.Index(page, `<header class="hdr">`):strings.Index(page, "</header>")]
-		if !strings.Contains(hdr, `<div class="hdr-cell hdr-admin"><span class="admin-name" title="admin">admin</span></div>`) {
-			t.Errorf("%s: the admin's name is not plain text in the header", path)
-		}
-		out := hdr[strings.Index(hdr, `<form method="post" action="/logout" class="hdr-out">`):]
-		// an icon alone; the label, screen-reader text, is also its title in the : pop-up
-		for _, want := range []string{
-			`name="_csrf" value="` + l.CSRF + `"`,
+		page := l.MustGet(path)
+		hdr := sitetest.Between(page, `<header class="hdr">`, "</header>")
+		sitetest.MustContain(t, hdr,
+			`<div class="hdr-cell hdr-admin"><span class="admin-name" title="admin">admin</span></div>`,
+			`<form method="post" action="/logout" class="hdr-out">`,
+			`name="_csrf" value="`+l.CSRF+`"`,
 			`<button type="submit" class="hdr-out-btn pc-seg" data-action="auth.sign_out" data-key="" title="Sign out"><svg`,
 			`</svg><span class="sr">Sign out</span></button>`,
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("%s: the header's Sign out cell lacks %s", path, want)
-			}
-		}
-		for _, bad := range []string{"data-menu-toggle", "admin-pop", "aria-haspopup", "▾", "data-dialog-open"} {
-			if strings.Contains(hdr, bad) {
-				t.Errorf("%s: the header still holds %s", path, bad)
-			}
-		}
-		if !strings.Contains(hdr, `<a href="/settings" class="pc-btn hidden" data-action="nav.settings" data-key="">Settings</a>`) {
-			t.Errorf("%s: Settings left the : pop-up", path)
-		}
-		if !strings.Contains(page, `href="/settings" data-goto=","`) {
-			t.Errorf("%s: the sidebar has no Settings", path)
-		}
+			`<a href="/settings" class="pc-btn hidden" data-action="nav.settings" data-key="">Settings</a>`)
+		sitetest.MustNotContain(t, hdr, "data-menu-toggle", "admin-pop", "aria-haspopup", "▾", "data-dialog-open")
+		sitetest.MustContain(t, page, `href="/settings" data-goto=","`)
 	}
-	// without the token nothing ends
-	if rec := s.Do(sitetest.Req{Method: http.MethodPost, Path: "/logout", Cookies: []*http.Cookie{l.Cookie}}); rec.Code != 403 {
-		t.Errorf("sign out without CSRF: %d", rec.Code)
+	sitetest.ExpectCode(t, s.Do(sitetest.Req{Method: http.MethodPost, Path: "/logout", Cookies: []*http.Cookie{l.Cookie}}), 403)
+	l.MustGet("/")
+	l.MustRedirect("/logout", nil, "/login")
+	rec := l.Get("/")
+	sitetest.ExpectCode(t, rec, 303)
+	if !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+		t.Errorf("session outlived Sign out: %q", rec.Header().Get("Location"))
 	}
-	if rec := l.Get("/"); rec.Code != 200 {
-		t.Fatalf("the session ended without CSRF: %d", rec.Code)
-	}
-	rec := l.Post("/logout", nil)
-	if rec.Code != 303 || rec.Header().Get("Location") != "/login" {
-		t.Fatalf("sign out: %d %q", rec.Code, rec.Header().Get("Location"))
-	}
-	if rec := l.Get("/"); rec.Code != 303 || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
-		t.Errorf("the session outlived Sign out: %d %q", rec.Code, rec.Header().Get("Location"))
-	}
-}
-
-// parse walks a page and fails on anything the CSP would block.
-func checkNoInline(t *testing.T, name, page string) {
-	t.Helper()
-	doc, err := html.Parse(strings.NewReader(page))
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
-	}
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode {
-			if n.Data == "style" {
-				t.Errorf("%s: <style> element", name)
-			}
-			if n.Data == "script" {
-				src := false
-				for _, a := range n.Attr {
-					if a.Key == "src" {
-						src = true
-					}
-				}
-				if !src {
-					t.Errorf("%s: inline <script>", name)
-				}
-			}
-			for _, a := range n.Attr {
-				if a.Key == "style" || strings.HasPrefix(a.Key, "on") || strings.HasPrefix(a.Key, "hx-on") ||
-					((a.Key == "href" || a.Key == "src") && strings.HasPrefix(strings.ToLower(a.Val), "javascript:")) {
-					t.Errorf("%s: <%s %s=…>", name, n.Data, a.Key)
-				}
-			}
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
-	}
-	walk(doc)
 }
 
 func TestPagesHaveNoInlineScriptOrStyle(t *testing.T) {
@@ -272,31 +156,26 @@ func TestPagesHaveNoInlineScriptOrStyle(t *testing.T) {
 	l := s.SignIn("")
 	s.SignIn("198.51.100.4:1")
 	pages := map[string]string{
-		"/": l.Get("/").Body.String(), "/settings/general": l.Get("/settings/general").Body.String(),
-		"/settings/security": l.Get("/settings/security").Body.String(), "/404": l.Get("/nope").Body.String(),
-		"/search": l.Get("/search?q=").Body.String(),
+		"/": l.MustGet("/"), "/settings/general": l.MustGet("/settings/general"),
+		"/settings/security": l.MustGet("/settings/security"), "/404": l.Get("/nope").Body.String(),
+		"/search": l.MustGet("/search?q="),
 		"/login":  s.Do(sitetest.Req{Path: "/login?ended=idle&next=/settings"}).Body.String(),
 	}
 	for name, body := range pages {
 		if len(body) < 50 {
 			t.Errorf("%s: empty page", name)
 		}
-		checkNoInline(t, name, body)
+		sitetest.AssertNoInline(t, name, body)
 	}
 }
 
 func TestSearchFindsPages(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{})
 	l := s.SignIn("")
-	body := l.Get("/search?q=sec").Body.String()
-	if !strings.Contains(body, `href="/settings/security"`) || !strings.Contains(body, "Security") || strings.Contains(body, "General") {
-		t.Errorf("en:\n%s", body)
-	}
-	if all := l.Get("/search?q=").Body.String(); !strings.Contains(all, `href="/"`) || !strings.Contains(all, `href="/settings/general"`) {
-		t.Errorf("empty query lists every page:\n%s", all)
-	}
+	body := l.MustGet("/search?q=sec")
+	sitetest.MustContain(t, body, `href="/settings/security"`, "Security")
+	sitetest.MustNotContain(t, body, "General")
+	sitetest.MustContain(t, l.MustGet("/search?q="), `href="/"`, `href="/settings/general"`)
 	_ = s.App.Auth.SetLanguage(t.Context(), 1, "ru")
-	if body := l.Get("/search?q=" + url.QueryEscape("безоп")).Body.String(); !strings.Contains(body, "Безопасность") {
-		t.Errorf("ru:\n%s", body)
-	}
+	sitetest.MustContain(t, l.MustGet("/search?q="+url.QueryEscape("безоп")), "Безопасность")
 }

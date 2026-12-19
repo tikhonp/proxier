@@ -1,12 +1,12 @@
 // Package proxy embeds xray-core: the proxy test connects through an endpoint
 // exactly as a real client does, Dialer keeps such a connection open for
 // callers that browse through a server, and ValidateConfig asks xray whether
-// it accepts a template's config (ADR 0009). This is the only package that
-// imports xray's full distribution, so no other package's tests link it.
+// it accepts a template's config (ADR 0009).
 package proxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -39,58 +40,64 @@ const (
 
 // Options of a proxy test or a dialer.
 type Options struct {
-	// URL is the test object. The caller picks the template's or the setting's.
-	URL string
-	// Timeout is the whole third step (default 15 s); Stall is how long no
-	// data may arrive (default 5 s); Probe is each of the two direct probes
-	// (default 5 s).
+	URL                   string
 	Timeout, Stall, Probe time.Duration
-
-	// The rest exists for tests and is never set from settings.
-
-	// Resolve maps "host:port" of the endpoint to where to really connect.
+	// Test-only overrides:
 	Resolve map[string]string
-	// PinCert is the SHA-256 (hex) of the one certificate to trust: xray has
-	// no "allow insecure" any more, and the test server's is self-signed.
 	PinCert string
-	// Dial replaces the direct TCP probe's dialer (to simulate a blackhole).
-	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	Dial    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (o Options) withDefaults() Options {
-	if o.Timeout <= 0 {
-		o.Timeout = 15 * time.Second
-	}
-	if o.Stall <= 0 {
-		o.Stall = 5 * time.Second
-	}
-	if o.Probe <= 0 {
-		o.Probe = 5 * time.Second
-	}
+	o.Timeout = cmp.Or(o.Timeout, 15*time.Second)
+	o.Stall = cmp.Or(o.Stall, 5*time.Second)
+	o.Probe = cmp.Or(o.Probe, 5*time.Second)
 	return o
 }
 
-// target is where to connect for e: the endpoint's own address unless a test
-// maps it elsewhere.
-func (o Options) target(e endpoint.Endpoint) (host string, port int) {
-	host, port = e.Host, e.Port
-	to, ok := o.Resolve[net.JoinHostPort(e.Host, strconv.Itoa(e.Port))]
-	if !ok {
-		return host, port
+func (o Options) target(e endpoint.Endpoint) (string, int) {
+	if to, ok := o.Resolve[net.JoinHostPort(e.Host, strconv.Itoa(e.Port))]; ok {
+		if h, p, err := net.SplitHostPort(to); err == nil {
+			if n, err := strconv.Atoi(p); err == nil {
+				return h, n
+			}
+		}
 	}
-	h, p, err := net.SplitHostPort(to)
-	if err != nil {
-		return host, port
-	}
-	n, err := strconv.Atoi(p)
-	if err != nil {
-		return host, port
-	}
-	return h, n
+	return e.Host, e.Port
 }
 
-// instance builds and starts an xray client for e: one outbound, nothing
-// listening.
+// DialFunc opens a TCP connection to addr through the endpoint.
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// Dialer starts an xray client for e and keeps it until the closer is closed.
+func Dialer(_ context.Context, e endpoint.Endpoint, o Options) (DialFunc, io.Closer, error) {
+	inst, err := instance(e, o)
+	if err != nil {
+		return nil, nil, err
+	}
+	return dialThrough(inst), inst, nil
+}
+
+func dialThrough(inst *core.Instance) DialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch network {
+		case "tcp", "tcp4", "tcp6":
+		default:
+			return nil, fmt.Errorf("proxy: %s connections are not supported through an endpoint", network)
+		}
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("proxy: bad port in %q", addr)
+		}
+		// Keep the xray link alive past a single http.Transport request context.
+		return core.Dial(context.WithoutCancel(ctx), inst, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
+	}
+}
+
 func instance(e endpoint.Endpoint, o Options) (*core.Instance, error) {
 	t, ok := endpoint.Lookup(e.Type)
 	if !ok {
@@ -116,8 +123,7 @@ func instance(e endpoint.Endpoint, o Options) (*core.Instance, error) {
 	return inst, nil
 }
 
-// xrayMu serialises building instances: core.New sets xray's process-wide
-// system dialer, so two proxy tests or validations at once race on it.
+// xrayMu serialises core.New, which touches xray's global system dialer.
 var xrayMu sync.Mutex
 
 func newInstance(cfg *core.Config) (*core.Instance, error) {
@@ -126,14 +132,11 @@ func newInstance(cfg *core.Config) (*core.Instance, error) {
 	return core.New(cfg)
 }
 
-// ValidateConfig asks xray whether it accepts config: it is loaded as JSON and
-// an instance is built (never started, so nothing listens) and closed. The
-// template's own log section is replaced: building an instance installs a
-// process-wide log handler that would write to stdout in xray's own format.
+// ValidateConfig checks whether xray accepts config without starting it or
+// letting its log section install a stdout handler.
 func ValidateConfig(config []byte) error {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(config, &top); err != nil {
-		// xray's own reader says where the syntax breaks (line and character).
 		if _, xerr := serial.LoadJSONConfig(bytes.NewReader(config)); xerr != nil && !json.Valid(config) {
 			return trimXray(xerr)
 		}
@@ -158,11 +161,6 @@ func ValidateConfig(config []byte) error {
 	return inst.Close()
 }
 
-// xrayNoise is the package prefixes of xray's errors.
 var xrayNoise = strings.NewReplacer("infra/conf/serial: ", "", "infra/conf: ", "", "app/log: ", "")
 
-// trimXray drops the package prefixes of xray's error chain
-// ("a > b > the reason") and keeps the chain, whose last link is the reason.
 func trimXray(err error) error { return errors.New(xrayNoise.Replace(err.Error())) }
-
-var _ io.Closer = (*core.Instance)(nil)

@@ -15,13 +15,8 @@ import (
 
 // Subscriber reacts to committed events (ADR 0002).
 type Subscriber struct {
-	Name  string   // cursor key, "<module>.<what>", e.g. "platform.notifier"
-	Types []string // nil: every type
-	// Handle runs inside the write transaction that advances the cursor, so a
-	// reaction that only writes locally (enqueue a job, update a row) happens
-	// exactly once. Nothing remote: enqueue a job instead. It must tolerate
-	// seeing an event twice, because a handler that does anything else is
-	// delivered at least once.
+	Name   string   // cursor key, "<module>.<what>", e.g. "platform.notifier"
+	Types  []string // nil: every type
 	Handle func(ctx context.Context, tx *sqlx.Tx, e Event) error
 }
 
@@ -36,23 +31,18 @@ const (
 // cursor each. A subscriber never skips an event: a failing handler gets the
 // same event again, with backoff, and later events wait.
 type Dispatcher struct {
-	// Poll is how often an idle subscriber looks for new events.
-	Poll func() time.Duration
-	// Now is the clock for health; tests replace it.
-	Now func() time.Time
-	// RetryDelay is the first retry wait (1 s); it doubles up to a minute.
+	Poll       func() time.Duration
+	Now        func() time.Time
 	RetryDelay time.Duration
 
-	d   *db.DB
-	log *slog.Logger
-
+	d     *db.DB
+	log   *slog.Logger
 	mu    sync.Mutex
 	subs  []Subscriber
 	ticks map[string]time.Time
 	begun bool
 }
 
-// NewDispatcher returns a dispatcher with no subscribers.
 func NewDispatcher(d *db.DB, log *slog.Logger) *Dispatcher {
 	return &Dispatcher{
 		Poll: func() time.Duration { return 500 * time.Millisecond }, Now: time.Now, RetryDelay: minRetryDelay,
@@ -60,7 +50,6 @@ func NewDispatcher(d *db.DB, log *slog.Logger) *Dispatcher {
 	}
 }
 
-// Subscribe adds a subscriber; call it before Start.
 func (d *Dispatcher) Subscribe(s Subscriber) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -79,7 +68,6 @@ func (d *Dispatcher) Subscribe(s Subscriber) error {
 	return nil
 }
 
-// Start runs every subscriber until ctx ends.
 func (d *Dispatcher) Start(ctx context.Context) error {
 	d.mu.Lock()
 	d.begun = true
@@ -87,7 +75,12 @@ func (d *Dispatcher) Start(ctx context.Context) error {
 	d.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, s := range subs {
-		if err := d.register(ctx, s); err != nil {
+		if err := d.d.Write(ctx, func(tx *sqlx.Tx) error {
+			return db.Exec(ctx, tx, `
+				INSERT INTO event_cursors (subscriber, last_event_id, updated_at)
+				VALUES (?, COALESCE((SELECT MAX(id) FROM events), 0), ?)
+				ON CONFLICT (subscriber) DO NOTHING`, s.Name, db.Now())
+		}); err != nil {
 			if ctx.Err() != nil {
 				break
 			}
@@ -101,18 +94,6 @@ func (d *Dispatcher) Start(ctx context.Context) error {
 	return nil
 }
 
-// register gives a subscriber seen for the first time the newest event as its
-// cursor: it reacts to the future, not to history.
-func (d *Dispatcher) register(ctx context.Context, s Subscriber) error {
-	return d.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO event_cursors (subscriber, last_event_id, updated_at)
-			VALUES (?, COALESCE((SELECT MAX(id) FROM events), 0), ?)
-			ON CONFLICT (subscriber) DO NOTHING`, s.Name, db.Now())
-		return err
-	})
-}
-
 func (d *Dispatcher) tick(name string) {
 	d.mu.Lock()
 	d.ticks[name] = d.Now()
@@ -120,7 +101,7 @@ func (d *Dispatcher) tick(name string) {
 }
 
 func (d *Dispatcher) loop(ctx context.Context, s Subscriber) {
-	delay := time.Duration(0)
+	var delay time.Duration
 	for {
 		d.tick(s.Name)
 		n, err := d.step(ctx, s)
@@ -138,7 +119,7 @@ func (d *Dispatcher) loop(ctx context.Context, s Subscriber) {
 		case err == nil:
 			delay = 0
 			if n == batchSize {
-				wait = 0 // more waiting
+				wait = 0
 			}
 		}
 		if wait > 0 {
@@ -159,31 +140,28 @@ func (d *Dispatcher) recordFailure(ctx context.Context, s Subscriber, err error)
 		msg = msg[:1000]
 	}
 	_ = d.d.Write(context.WithoutCancel(ctx), func(tx *sqlx.Tx) error {
-		_, e := tx.ExecContext(ctx, `
-			UPDATE event_cursors SET failing_since = COALESCE(failing_since, ?), last_error = ? WHERE subscriber = ?`,
+		return db.Exec(ctx, tx, `UPDATE event_cursors SET failing_since = COALESCE(failing_since, ?), last_error = ? WHERE subscriber = ?`,
 			db.Now(), msg, s.Name)
-		return e
 	})
 }
 
-// step delivers one batch and returns how many events it read.
 func (d *Dispatcher) step(ctx context.Context, s Subscriber) (int, error) {
-	var cursor int64
-	if err := d.d.R.GetContext(ctx, &cursor, `SELECT last_event_id FROM event_cursors WHERE subscriber = ?`, s.Name); err != nil {
+	cursor, err := db.Get[int64](ctx, d.d.R, `SELECT last_event_id FROM event_cursors WHERE subscriber = ?`, s.Name)
+	if err != nil {
 		return 0, err
 	}
 	evs, err := After(ctx, d.d.R, cursor, batchSize)
 	if err != nil || len(evs) == 0 {
 		return 0, err
 	}
-	var skipped int64 // last event of a run that doesn't match, not yet written
+	var skipped int64
 	flush := func() error {
 		if skipped == 0 {
 			return nil
 		}
-		err := d.d.Write(ctx, func(tx *sqlx.Tx) error { return advance(ctx, tx, s.Name, skipped) })
+		id := skipped
 		skipped = 0
-		return err
+		return d.d.Write(ctx, func(tx *sqlx.Tx) error { return advance(ctx, tx, s.Name, id) })
 	}
 	for _, e := range evs {
 		if s.Types != nil && !slices.Contains(s.Types, e.Type) {
@@ -212,14 +190,11 @@ func (d *Dispatcher) step(ctx context.Context, s Subscriber) (int, error) {
 }
 
 func advance(ctx context.Context, tx *sqlx.Tx, name string, id int64) error {
-	_, err := tx.ExecContext(ctx, `
+	return db.Exec(ctx, tx, `
 		UPDATE event_cursors SET last_event_id = ?, updated_at = ?, failing_since = NULL, last_error = '' WHERE subscriber = ?`,
 		id, db.Now(), name)
-	return err
 }
 
-// Health fails when a subscriber's loop stopped ticking. A failing handler
-// still ticks.
 func (d *Dispatcher) Health() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

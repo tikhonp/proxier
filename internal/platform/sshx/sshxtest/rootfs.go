@@ -7,31 +7,23 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
 	"github.com/pkg/sftp"
 )
 
-// rootFS serves a directory as if it were the whole file system: an absolute
-// path like /opt/proxier/x lands in <root>/opt/proxier/x, so a test can upload
-// to the paths a real server would have. Like OpenSSH, a plain rename refuses
-// to replace and posix-rename replaces.
 type rootFS struct {
 	root    string
-	refuse  func() bool       // writes fail while it says so
-	onWrite func(path string) // called as each write starts
+	refuse  func() bool
+	onWrite func(path string)
 }
 
 func (r *rootFS) handlers() sftp.Handlers {
 	return sftp.Handlers{FileGet: r, FilePut: r, FileCmd: r, FileList: r}
 }
 
-// real maps a path of the fake file system to the host's.
 func (r *rootFS) real(p string) string {
-	// A path already inside the root is the host's own (what Server.Dir()
-	// returned to the test), not one of the fake file system.
 	if p == r.root || strings.HasPrefix(p, r.root+"/") {
 		return filepath.Clean(p)
 	}
@@ -39,11 +31,7 @@ func (r *rootFS) real(p string) string {
 }
 
 func (r *rootFS) Fileread(req *sftp.Request) (io.ReaderAt, error) {
-	f, err := os.Open(r.real(req.Filepath))
-	if err != nil {
-		return nil, err
-	}
-	return f, nil
+	return os.Open(r.real(req.Filepath))
 }
 
 func (r *rootFS) Filewrite(req *sftp.Request) (io.WriterAt, error) {
@@ -64,11 +52,7 @@ func (r *rootFS) Filewrite(req *sftp.Request) (io.WriterAt, error) {
 	if fl.Excl {
 		flags |= os.O_EXCL
 	}
-	f, err := os.OpenFile(r.real(req.Filepath), flags, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	return f, nil
+	return os.OpenFile(r.real(req.Filepath), flags, 0o600)
 }
 
 func (r *rootFS) Filecmd(req *sftp.Request) error {
@@ -121,7 +105,6 @@ func (r *rootFS) Filelist(req *sftp.Request) (sftp.ListerAt, error) {
 		if err != nil {
 			return nil, err
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		out := make(lister, 0, len(entries))
 		for _, e := range entries {
 			if info, err := e.Info(); err == nil {

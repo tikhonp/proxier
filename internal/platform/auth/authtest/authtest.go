@@ -66,6 +66,12 @@ func (a *Authenticator) authData(extra []byte, flags byte) []byte {
 	return append(out, extra...)
 }
 
+func (a *Authenticator) wrap(resp map[string]any) []byte {
+	id := b64.EncodeToString(a.id)
+	body, _ := json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": resp})
+	return body
+}
+
 // Create answers navigator.credentials.create's options.
 func (a *Authenticator) Create(options []byte) []byte {
 	a.t.Helper()
@@ -92,21 +98,15 @@ func (a *Authenticator) Create(options []byte) []byte {
 	if err != nil {
 		a.t.Fatal(err)
 	}
-	cred := make([]byte, 16) // AAGUID: none
-	cred = binary.BigEndian.AppendUint16(cred, uint16(len(a.id)))
-	cred = append(append(cred, a.id...), cose...)
+	cred := append(append(binary.BigEndian.AppendUint16(make([]byte, 16), uint16(len(a.id))), a.id...), cose...)
 	att, err := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": a.authData(cred, a.Flags|flagAT)})
 	if err != nil {
 		a.t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]any{
-		"id": b64.EncodeToString(a.id), "rawId": b64.EncodeToString(a.id), "type": "public-key",
-		"response": map[string]any{
-			"clientDataJSON":    b64.EncodeToString(a.clientData("webauthn.create", o.PublicKey.Challenge)),
-			"attestationObject": b64.EncodeToString(att),
-		},
+	return a.wrap(map[string]any{
+		"clientDataJSON":    b64.EncodeToString(a.clientData("webauthn.create", o.PublicKey.Challenge)),
+		"attestationObject": b64.EncodeToString(att),
 	})
-	return body
 }
 
 // Get answers navigator.credentials.get's options.
@@ -123,20 +123,15 @@ func (a *Authenticator) Get(options []byte) []byte {
 	cd := a.clientData("webauthn.get", o.PublicKey.Challenge)
 	ad := a.authData(nil, a.Flags)
 	h := sha256.Sum256(cd)
-	sig, err := ecdsa.SignASN1(rand.Reader, a.key, sha256Sum(append(append([]byte{}, ad...), h[:]...)))
+	sum := sha256.Sum256(append(append([]byte{}, ad...), h[:]...))
+	sig, err := ecdsa.SignASN1(rand.Reader, a.key, sum[:])
 	if err != nil {
 		a.t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]any{
-		"id": b64.EncodeToString(a.id), "rawId": b64.EncodeToString(a.id), "type": "public-key",
-		"response": map[string]any{
-			"clientDataJSON":    b64.EncodeToString(cd),
-			"authenticatorData": b64.EncodeToString(ad),
-			"signature":         b64.EncodeToString(sig),
-			"userHandle":        b64.EncodeToString(a.User),
-		},
+	return a.wrap(map[string]any{
+		"clientDataJSON":    b64.EncodeToString(cd),
+		"authenticatorData": b64.EncodeToString(ad),
+		"signature":         b64.EncodeToString(sig),
+		"userHandle":        b64.EncodeToString(a.User),
 	})
-	return body
 }
-
-func sha256Sum(b []byte) []byte { h := sha256.Sum256(b); return h[:] }

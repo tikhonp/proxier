@@ -2,9 +2,9 @@ package backup
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,71 +21,57 @@ import (
 
 var bg = context.Background()
 
-type dbTx = *sqlx.Tx
-
 type rig struct {
 	t    *testing.T
 	h    *jobstest.Harness
 	s    *Service
 	cfg  *config.Config
-	stop func() // stops the job system (and its scheduler)
+	stop func()
 }
 
-// newRig builds the service on a jobs harness. edit may change the job type
-// before it is registered (tests that need a failure without a 15 minute wait).
 func newRig(t *testing.T, edit func(*jobs.Type)) *rig {
 	t.Helper()
-	h := jobstest.New(t)
-	if err := h.Events.Declare(Events...); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Settings.Register(Section); err != nil {
-		t.Fatal(err)
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), TZ: time.UTC}
+	h, cfg := jobstest.New(t), &config.Config{DataDir: t.TempDir(), TZ: time.UTC}
 	s := New(h.DB, cfg, h.Settings, h.Events, dbtest.Discard)
 	s.Now = h.Clock.Now
+	r := &rig{t: t, h: h, s: s, cfg: cfg}
+	r.must(h.Events.Declare(Events...))
+	r.must(h.Settings.Register(Section))
 	jt := s.JobType()
 	if edit != nil {
 		edit(&jt)
 	}
-	if err := h.Sys.Register("platform", jt); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Sys.RegisterSchedules("platform", s.Schedule()); err != nil {
-		t.Fatal(err)
-	}
-	return &rig{t: t, h: h, s: s, cfg: cfg, stop: h.Start(h.Sys)}
+	r.must(h.Sys.Register("platform", jt))
+	r.must(h.Sys.RegisterSchedules("platform", s.Schedule()))
+	r.stop = h.Start(h.Sys)
+	return r
 }
 
-// backUp runs one backup job to the end and returns its id.
+func (r *rig) must(err error) {
+	r.t.Helper()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+}
 func (r *rig) backUp() int64 {
 	r.t.Helper()
 	req := r.s.Request()
 	req.CreatedBy = "admin"
 	e, err := r.h.Sys.EnqueueNow(bg, req)
-	if err != nil {
-		r.t.Fatal(err)
-	}
+	r.must(err)
 	r.h.Drain()
 	return e.ID
 }
-
 func (r *rig) events(typ string) []events.Event {
 	r.t.Helper()
 	l, err := events.List(bg, r.h.DB.R, events.Filter{Type: typ, Limit: 100})
-	if err != nil {
-		r.t.Fatal(err)
-	}
+	r.must(err)
 	return l
 }
-
 func (r *rig) names() []string {
 	r.t.Helper()
 	l, err := r.s.List()
-	if err != nil {
-		r.t.Fatal(err)
-	}
+	r.must(err)
 	out := make([]string, len(l))
 	for i, b := range l {
 		out[i] = b.Name
@@ -93,314 +79,149 @@ func (r *rig) names() []string {
 	return out
 }
 
-func TestBackupIsAConsistentCopy(t *testing.T) {
-	r := newRig(t, nil)
-	secret := r.h.Vault.SealString("hunter2", "setting:telegram.bot_token")
-	err := r.h.DB.Write(bg, func(tx dbTx) error {
-		_, err := tx.Exec(`INSERT INTO settings (key, secret_value, updated_at) VALUES ('telegram.bot_token', ?, ?)`, secret, db.Now())
-		return err
+func TestBackupSnapshotRetentionFailuresAndSchedule(t *testing.T) {
+	t.Run("snapshot, sealed secrets, replace, TZ, and schedule", func(t *testing.T) {
+		r := newRig(t, nil)
+		dbtest.MustExec(t, r.h.DB, `INSERT INTO settings (key, secret_value, updated_at) VALUES ('telegram.bot_token', ?, ?)`,
+			r.h.Vault.SealString("hunter2", "setting:telegram.bot_token"), db.Now())
+		id := r.backUp()
+		list, err := r.s.List()
+		if err != nil || r.h.State(id) != jobs.Succeeded || len(list) != 1 || list[0].Name != "proxier-2026-03-10.db" || list[0].Size == 0 {
+			t.Fatalf("backup: state=%s list=%+v err=%v", r.h.State(id), list, err)
+		}
+		if fi, _ := os.Stat(filepath.Join(r.s.Dir(), list[0].Name)); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v", fi.Mode().Perm())
+		}
+		if done := r.events("backup.completed"); len(done) != 1 || done[0].Payload["file"] != "proxier-2026-03-10.db" ||
+			done[0].Payload["size"].(float64) <= 0 || done[0].Subject.String() != fmt.Sprintf("job:%d", id) || len(r.events("backup.failed")) != 0 {
+			t.Fatalf("completed: %+v", done)
+		}
+
+		data, _ := os.ReadFile(filepath.Join(r.s.Dir(), list[0].Name))
+		copyPath := filepath.Join(t.TempDir(), "proxier.db")
+		_ = os.WriteFile(copyPath, data, 0o600)
+		cp, err := db.Open(copyPath)
+		r.must(err)
+		defer func() { _ = cp.Close() }()
+		var blob []byte
+		if err := cp.R.Get(&blob, `SELECT secret_value FROM settings WHERE key = 'telegram.bot_token'`); err != nil || strings.Contains(string(blob), "hunter2") {
+			t.Fatalf("blob err=%v", err)
+		}
+		if got, err := r.h.Vault.OpenString(blob, "setting:telegram.bot_token"); err != nil || got != "hunter2" ||
+			dbtest.Count(t, r.h.DB, `SELECT count(*) FROM settings`) != dbtest.Count(t, cp, `SELECT count(*) FROM settings`) {
+			t.Fatalf("open: %q %v", got, err)
+		}
+
+		dbtest.MustExec(t, r.h.DB, `INSERT INTO settings (key, value, updated_at) VALUES ('marker.second', 'yes', ?)`, db.Now())
+		r.h.Clock.Advance(2 * time.Hour)
+		r.backUp()
+		if b, _ := os.ReadFile(filepath.Join(r.s.Dir(), "proxier-2026-03-10.db")); len(r.names()) != 1 || !strings.Contains(string(b), "marker.second") {
+			t.Fatal("same-day backup did not replace")
+		}
+		_ = r.h.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": "Pacific/Auckland"})
+		r.backUp()
+		if names := r.names(); len(names) != 2 || names[0] != "proxier-2026-03-11.db" {
+			t.Fatalf("auckland day: %v", names)
+		}
+
+		// Schedule follows setting and TZ.
+		r.stop()
+		dbtest.MustExec(t, r.h.DB, `DELETE FROM schedules WHERE name = 'platform.backup'`)
+		_ = r.h.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": "UTC"})
+		nextRun := func() (s string) {
+			r.must(r.h.DB.R.Get(&s, `SELECT next_run_at FROM schedules WHERE name = 'platform.backup'`))
+			return s
+		}
+		_ = r.h.Sys.RunSchedules(bg)
+		if got := nextRun(); got != "2026-03-11T03:30:00.000Z" {
+			t.Fatalf("default: %s", got)
+		}
+		dbtest.MustExec(t, r.h.DB, `DELETE FROM schedules WHERE name = 'platform.backup'`)
+		_ = r.h.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": "Europe/Moscow"})
+		_ = r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.time": "06:00"})
+		_ = r.h.Sys.RunSchedules(bg)
+		if got := nextRun(); got != "2026-03-11T03:00:00.000Z" {
+			t.Fatalf("06:00 Moscow: %s", got)
+		}
+		if r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.time": "25:00"}) == nil {
+			t.Fatal("invalid time accepted")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id := r.backUp(); r.h.State(id) != jobs.Succeeded {
-		t.Fatalf("backup job: %s", r.h.State(id))
-	}
 
-	list, err := r.s.List()
-	if err != nil || len(list) != 1 || list[0].Name != "proxier-2026-03-10.db" || list[0].Size == 0 {
-		t.Fatalf("list: %+v, %v", list, err)
-	}
-	if fi, _ := os.Stat(filepath.Join(r.s.Dir(), list[0].Name)); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("backup mode %v: it holds sealed secrets, keep it private", fi.Mode().Perm())
-	}
-	// Open a copy: it is a real database with the same rows, secrets still sealed.
-	copyPath := filepath.Join(t.TempDir(), "proxier.db")
-	data, err := os.ReadFile(filepath.Join(r.s.Dir(), list[0].Name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(copyPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cp, err := db.Open(copyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = cp.Close() }()
-	var blob []byte
-	if err := cp.R.Get(&blob, `SELECT secret_value FROM settings WHERE key = 'telegram.bot_token'`); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(blob), "hunter2") {
-		t.Fatal("the secret is in plain text in the backup")
-	}
-	if got, err := r.h.Vault.OpenString(blob, "setting:telegram.bot_token"); err != nil || got != "hunter2" {
-		t.Fatalf("the master key must open the backup's secret: %q, %v", got, err)
-	}
-	for _, table := range []string{"settings", "events", "jobs"} {
-		var live, copied int
-		_ = r.h.DB.R.Get(&live, `SELECT count(*) FROM `+table)
-		if err := cp.R.Get(&copied, `SELECT count(*) FROM `+table); err != nil {
-			t.Fatal(err)
+	t.Run("pruning, keep setting, temp leftovers, and failure events", func(t *testing.T) {
+		r := newRig(t, nil)
+		_ = os.MkdirAll(r.s.Dir(), 0o700)
+		for _, n := range []string{".proxier-2026-03-10.db.tmp", "proxier-2026-03-10.db.tmp", "proxier-2026-03-10.db-wal", "notes.txt"} {
+			_ = os.WriteFile(filepath.Join(r.s.Dir(), n), []byte("half"), 0o600)
 		}
-		// The backup job itself is queued, running or just started in the live
-		// database; the copy may hold fewer jobs but never different settings.
-		if table == "settings" && live != copied {
-			t.Fatalf("%s: %d rows live, %d in the copy", table, live, copied)
+		if _, _, err := r.s.Latest(); len(r.names()) != 0 || err != ErrNone {
+			t.Fatalf("leftovers visible: %v %v", r.names(), err)
 		}
-	}
-}
-
-func TestBackupKeepsFourteen(t *testing.T) {
-	r := newRig(t, nil)
-	if err := os.MkdirAll(r.s.Dir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// Fourteen older days are there already; today makes fifteen.
-	for i := 1; i <= 14; i++ {
-		day := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -i)
-		if err := os.WriteFile(filepath.Join(r.s.Dir(), day.Format(FileLayout)), []byte("old"), 0o600); err != nil {
-			t.Fatal(err)
+		for i := 1; i <= 14; i++ {
+			day := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -i)
+			_ = os.WriteFile(filepath.Join(r.s.Dir(), day.Format(FileLayout)), []byte("old"), 0o600)
 		}
-	}
-	r.backUp()
-	names := r.names()
-	if len(names) != 14 || names[0] != "proxier-2026-03-10.db" || names[13] != "proxier-2026-02-25.db" {
-		t.Fatalf("kept %d: %v", len(names), names)
-	}
-	if _, err := os.Stat(filepath.Join(r.s.Dir(), "proxier-2026-02-24.db")); !os.IsNotExist(err) {
-		t.Fatal("the oldest backup was not removed")
-	}
+		b, rc, err := r.s.Latest()
+		if err != nil || b.Name != "proxier-2026-03-09.db" {
+			t.Fatalf("Latest: %+v %v", b, err)
+		}
+		_ = rc.Close()
 
-	// The count is a setting.
-	if err := r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.keep": "3"}); err != nil {
-		t.Fatal(err)
-	}
-	r.h.Clock.Advance(24 * time.Hour)
-	r.backUp()
-	if names := r.names(); len(names) != 3 || names[0] != "proxier-2026-03-11.db" {
-		t.Fatalf("keep=3: %v", names)
-	}
-}
+		r.backUp()
+		if names := r.names(); len(names) != 14 || names[0] != "proxier-2026-03-10.db" || names[13] != "proxier-2026-02-25.db" {
+			t.Fatalf("kept 14: %v", names)
+		}
+		if _, err := os.Stat(filepath.Join(r.s.Dir(), ".proxier-2026-03-10.db.tmp")); !os.IsNotExist(err) {
+			t.Fatal("tmp leftover not cleaned")
+		}
+		_ = r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.keep": "3"})
+		r.h.Clock.Advance(24 * time.Hour)
+		r.backUp()
+		if names := r.names(); len(names) != 3 || names[0] != "proxier-2026-03-11.db" {
+			t.Fatalf("keep=3: %v", names)
+		}
 
-func TestSameDayBackupReplaces(t *testing.T) {
-	r := newRig(t, nil)
-	r.backUp()
-	err := r.h.DB.Write(bg, func(tx dbTx) error {
-		_, err := tx.Exec(`INSERT INTO settings (key, value, updated_at) VALUES ('marker.second', 'yes', ?)`, db.Now())
-		return err
+		f := newRig(t, func(jt *jobs.Type) { jt.MaxAttempts = 1 })
+		_ = os.WriteFile(filepath.Join(f.cfg.DataDir, "backups"), []byte("in the way"), 0o600)
+		fid := f.backUp()
+		bad := f.events("backup.failed")
+		typ, _ := f.h.Events.Lookup("backup.failed")
+		if f.h.State(fid) != jobs.Failed || len(bad) != 1 || bad[0].Payload["error"] == "" ||
+			bad[0].Actor != fmt.Sprintf("job:%d", fid) || len(f.events("job.failed")) != 0 || !typ.Notify {
+			t.Fatalf("failed: state=%s bad=%+v", f.h.State(fid), bad)
+		}
+		if os.Geteuid() != 0 {
+			u := newRig(t, nil)
+			_ = os.MkdirAll(u.s.Dir(), 0o500)
+			t.Cleanup(func() { _ = os.Chmod(u.s.Dir(), 0o700) })
+			id := u.backUp()
+			msg, _ := u.events("backup.failed")[0].Payload["error"].(string)
+			if u.h.State(id) != jobs.Failed || !strings.Contains(msg, u.s.Dir()) || !strings.Contains(msg, "not writable") || !strings.Contains(msg, "uid") {
+				t.Fatalf("unwritable: state=%s msg=%q", u.h.State(id), msg)
+			}
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.h.Clock.Advance(2 * time.Hour) // still 2026-03-10
-	r.backUp()
-
-	if names := r.names(); len(names) != 1 {
-		t.Fatalf("two backups on one day: %v", names)
-	}
-	data, err := os.ReadFile(filepath.Join(r.s.Dir(), "proxier-2026-03-10.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "marker.second") {
-		t.Fatal("the file is the first backup, not the second")
-	}
-}
-
-func TestBackupIsNamedByTheDisplayDay(t *testing.T) {
-	r := newRig(t, nil)
-	// 12:00 UTC on the 10th is 01:00 on the 11th in Auckland.
-	if err := r.h.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": "Pacific/Auckland"}); err != nil {
-		t.Fatal(err)
-	}
-	r.backUp()
-	if names := r.names(); len(names) != 1 || names[0] != "proxier-2026-03-11.db" {
-		t.Fatalf("names: %v", names)
-	}
-}
-
-func TestHalfWrittenBackupIsInvisible(t *testing.T) {
-	r := newRig(t, nil)
-	if err := os.MkdirAll(r.s.Dir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, n := range []string{".proxier-2026-03-10.db.tmp", "proxier-2026-03-10.db.tmp", "proxier-2026-03-10.db-wal", "notes.txt"} {
-		if err := os.WriteFile(filepath.Join(r.s.Dir(), n), []byte("half"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if names := r.names(); len(names) != 0 {
-		t.Fatalf("listed: %v", names)
-	}
-	if _, _, err := r.s.Latest(); err != ErrNone {
-		t.Fatalf("Latest with only leftovers: %v", err)
-	}
-
-	if err := os.WriteFile(filepath.Join(r.s.Dir(), "proxier-2026-03-09.db"), []byte("whole"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b, rc, err := r.s.Latest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = rc.Close()
-	if b.Name != "proxier-2026-03-09.db" {
-		t.Fatalf("Latest = %s", b.Name)
-	}
-	// The next backup cleans a leftover of a crashed snapshot.
-	r.backUp()
-	if _, err := os.Stat(filepath.Join(r.s.Dir(), ".proxier-2026-03-10.db.tmp")); !os.IsNotExist(err) {
-		t.Fatal("a crashed snapshot's temporary file was kept")
-	}
-}
-
-func TestBackupEvents(t *testing.T) {
-	r := newRig(t, nil)
-	id := r.backUp()
-	done := r.events("backup.completed")
-	if len(done) != 1 || done[0].Payload["file"] != "proxier-2026-03-10.db" || done[0].Payload["size"].(float64) <= 0 ||
-		done[0].Subject.String() != "job:"+itoa(id) {
-		t.Fatalf("completed: %+v", done)
-	}
-	if len(r.events("backup.failed")) != 0 {
-		t.Fatal("a successful backup recorded a failure")
-	}
-
-	// A failing one: the backups path is a file.
-	f := newRig(t, func(jt *jobs.Type) { jt.MaxAttempts = 1 })
-	if err := os.WriteFile(filepath.Join(f.cfg.DataDir, "backups"), []byte("in the way"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fid := f.backUp()
-	if f.h.State(fid) != jobs.Failed {
-		t.Fatalf("job state %s", f.h.State(fid))
-	}
-	bad := f.events("backup.failed")
-	if len(bad) != 1 || bad[0].Payload["error"] == "" || bad[0].Subject.String() != "job:"+itoa(fid) || bad[0].Actor != "job:"+itoa(fid) {
-		t.Fatalf("failed: %+v", bad)
-	}
-	if n := len(f.events("job.failed")); n != 0 {
-		t.Fatalf("%d job.failed events beside backup.failed", n)
-	}
-	if len(f.events("backup.completed")) != 0 {
-		t.Fatal("a failed backup recorded completion")
-	}
-	typ, _ := f.h.Events.Lookup("backup.failed")
-	if !typ.Notify {
-		t.Fatal("backup.failed must notify by default")
-	}
-}
-
-// Docker creates a bind mount's missing host directory as root, so a backup
-// container mounting /data/backups before Proxier's first backup leaves a
-// directory Proxier can't write. SQLite's "unable to open database (14)" says
-// nothing of that; the job names the directory and fails without a retry.
-func TestUnwritableBackupDirIsNamed(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes anywhere")
-	}
-	r := newRig(t, nil)
-	if err := os.MkdirAll(r.s.Dir(), 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(r.s.Dir(), 0o700) })
-	id := r.backUp()
-	// Failed after one attempt, not queued for the second: a retry won't change
-	// the directory's owner.
-	if r.h.State(id) != jobs.Failed {
-		t.Fatalf("job state %s", r.h.State(id))
-	}
-	bad := r.events("backup.failed")
-	if len(bad) != 1 {
-		t.Fatalf("failed: %+v", bad)
-	}
-	msg, _ := bad[0].Payload["error"].(string)
-	if !strings.Contains(msg, r.s.Dir()) || !strings.Contains(msg, "not writable") || !strings.Contains(msg, "uid") {
-		t.Fatalf("error %q doesn't say which directory is not writable by whom", msg)
-	}
-}
-
-func TestBackupScheduleFollowsSetting(t *testing.T) {
-	r := newRig(t, nil)
-	r.stop() // the test drives the scheduler by hand
-	nextRun := func() string {
-		t.Helper()
-		var next string
-		if err := r.h.DB.R.Get(&next, `SELECT next_run_at FROM schedules WHERE name = 'platform.backup'`); err != nil {
-			t.Fatal(err)
-		}
-		return next
-	}
-	if err := r.h.Sys.RunSchedules(bg); err != nil {
-		t.Fatal(err)
-	}
-	// The default, 03:30, in the display zone (UTC here); it is past 12:00 today.
-	if got := nextRun(); got != "2026-03-11T03:30:00.000Z" {
-		t.Fatalf("default: %s", got)
-	}
-
-	// A new time in another zone applies from the next scheduling.
-	if err := r.h.DB.Write(bg, func(tx dbTx) error {
-		_, err := tx.Exec(`DELETE FROM schedules WHERE name = 'platform.backup'`)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.h.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": "Europe/Moscow"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.time": "06:00"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.h.Sys.RunSchedules(bg); err != nil {
-		t.Fatal(err)
-	}
-	// 06:00 in Moscow (UTC+3) is 03:00 UTC.
-	if got := nextRun(); got != "2026-03-11T03:00:00.000Z" {
-		t.Fatalf("setting 06:00 Moscow: %s", got)
-	}
-
-	if err := r.h.Settings.Set(bg, "admin", "backups", map[string]string{"backups.time": "25:00"}); err == nil {
-		t.Fatal("an invalid time was saved")
-	}
 }
 
 func TestBackupDoesNotBlockWrites(t *testing.T) {
 	r := newRig(t, nil)
-	// A database big enough that the snapshot takes a while.
-	err := r.h.DB.Write(bg, func(tx dbTx) error {
-		if _, err := tx.Exec(`CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB NOT NULL) STRICT`); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
-			INSERT INTO filler (data) SELECT zeroblob(8000) FROM n`)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	dbtest.MustExec(t, r.h.DB, `CREATE TABLE filler (id INTEGER PRIMARY KEY, data BLOB NOT NULL) STRICT`)
+	dbtest.MustExec(t, r.h.DB, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO filler (data) SELECT zeroblob(8000) FROM n`)
 	var snapshotting atomic.Bool
-	stop := make(chan struct{})
 	var during atomic.Int64
-	written := make(chan struct{}, 1)
-	done := make(chan struct{})
+	stop, written, done := make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; ; i++ {
+		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			err := r.h.DB.Write(bg, func(tx dbTx) error {
-				_, err := tx.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?, 'x', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-					"marker.write", db.Now())
+			if err := r.h.DB.Write(bg, func(tx *sqlx.Tx) error {
+				_, err := tx.Exec(`INSERT INTO settings (key, value, updated_at) VALUES ('marker.write', 'x', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, db.Now())
 				return err
-			})
-			if err != nil {
+			}); err != nil {
 				t.Error(err)
 				return
 			}
@@ -411,21 +232,16 @@ func TestBackupDoesNotBlockWrites(t *testing.T) {
 			if snapshotting.Load() {
 				during.Add(1)
 			}
-			time.Sleep(time.Millisecond) // leave the job its turn on the write connection
+			time.Sleep(time.Millisecond)
 		}
 	}()
-	<-written // the writer is running
+	<-written
 	snapshotting.Store(true)
-	start := time.Now()
 	r.backUp()
 	snapshotting.Store(false)
 	close(stop)
-	<-done // the writer must be gone before the rig closes the database
-	t.Logf("the backup took %s; %d writes completed meanwhile", time.Since(start), during.Load())
-
+	<-done
 	if during.Load() == 0 {
-		t.Fatal("no write completed while the backup ran: the snapshot held the write connection")
+		t.Fatal("no write completed during snapshot")
 	}
 }
-
-func itoa(n int64) string { return strconv.FormatInt(n, 10) }

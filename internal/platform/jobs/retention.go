@@ -9,11 +9,10 @@ import (
 )
 
 const (
-	JobRetention       = 30 * 24 * time.Hour
-	FailedJobRetention = 90 * 24 * time.Hour
-	SignInRetention    = 30 * 24 * time.Hour
-	// NotificationRetention keeps a notification, sent or not, with its text.
-	NotificationRetention = 90 * 24 * time.Hour
+	JobRetention          = 30 * 24 * time.Hour
+	FailedJobRetention    = 90 * 24 * time.Hour
+	SignInRetention       = 30 * 24 * time.Hour
+	NotificationRetention = 90 * 24 * time.Hour // keeps a notification, sent or not, with its text
 )
 
 // PlatformTypes are the job types and schedules the platform itself owns.
@@ -49,17 +48,13 @@ func (s *System) PlatformTypes() ([]Type, []Schedule) {
 func (s *System) PruneJobs(ctx context.Context) (n int64, err error) {
 	now := s.Now()
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `
+		n, err = db.ExecAffected(ctx, tx, `
 			DELETE FROM jobs WHERE
 			  (state = 'failed' AND finished_at < ?)
 			  OR (state IN ('succeeded', 'cancelled') AND finished_at < ?)
 			  OR (quiet = 1 AND state = 'succeeded' AND attempt <= 1 AND finished_at < ?)`,
 			db.At(now.Add(-FailedJobRetention)), db.At(now.Add(-JobRetention)), db.At(now.Add(-QuietRetention)))
-		if err != nil {
-			return err
-		}
-		n, _ = res.RowsAffected()
-		return nil
+		return err
 	})
 	return n, err
 }
@@ -68,12 +63,8 @@ func (s *System) PruneJobs(ctx context.Context) (n int64, err error) {
 // state.
 func (s *System) PruneNotifications(ctx context.Context) (n int64, err error) {
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM notifications WHERE created_at < ?`, db.At(s.Now().Add(-NotificationRetention)))
-		if err != nil {
-			return err
-		}
-		n, _ = res.RowsAffected()
-		return nil
+		n, err = db.ExecAffected(ctx, tx, `DELETE FROM notifications WHERE created_at < ?`, db.At(s.Now().Add(-NotificationRetention)))
+		return err
 	})
 	return n, err
 }
@@ -83,17 +74,11 @@ func (s *System) PruneNotifications(ctx context.Context) (n int64, err error) {
 func (s *System) PruneSignIn(ctx context.Context) (attempts, sessions int64, err error) {
 	cutoff := db.At(s.Now().Add(-SignInRetention))
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM sign_in_attempts WHERE time < ?`, cutoff)
-		if err != nil {
+		if attempts, err = db.ExecAffected(ctx, tx, `DELETE FROM sign_in_attempts WHERE time < ?`, cutoff); err != nil {
 			return err
 		}
-		attempts, _ = res.RowsAffected()
-		res, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE (ended_at IS NOT NULL AND ended_at < ?) OR expires_at < ?`, cutoff, cutoff)
-		if err != nil {
-			return err
-		}
-		sessions, _ = res.RowsAffected()
-		return nil
+		sessions, err = db.ExecAffected(ctx, tx, `DELETE FROM sessions WHERE (ended_at IS NOT NULL AND ended_at < ?) OR expires_at < ?`, cutoff, cutoff)
+		return err
 	})
 	return
 }

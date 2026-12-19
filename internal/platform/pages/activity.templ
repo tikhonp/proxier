@@ -7,17 +7,11 @@ import (
 
 templ activityPage(s ui.Shell, v activityView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "nav.activity") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "activity.note") }</p>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Title: i18n.T(ctx, "nav.activity"), Note: i18n.T(ctx, "activity.note")})
 		@ui.FilterBar(v.Chips, v.Form, v.Clear)
 		if len(v.Days) == 0 {
 			@ui.EmptyState(i18n.T(ctx, "activity.empty"), "")
-		}
-		if len(v.Days) > 0 {
+		} else {
 			<div class="actfeed">
 				for _, d := range v.Days {
 					<div class="dayhead">{ d.Day }</div>

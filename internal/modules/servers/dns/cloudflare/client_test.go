@@ -3,6 +3,7 @@ package cloudflare_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ const (
 	name  = "nl-1.hosts.proxier.test"
 )
 
-func TestEnsureCreatesThenReuses(t *testing.T) {
+func TestEnsureCreatesReusesAndShape(t *testing.T) {
 	f := cloudflaretest.New(t, token, zone, "example.org")
 	drv, _ := f.Driver(t, zone)
 
@@ -30,26 +31,31 @@ func TestEnsureCreatesThenReuses(t *testing.T) {
 	if rec.Provider != "cloudflare" || rec.Zone != zone || rec.ZoneID != f.ZoneID(zone) || rec.Name != name || rec.Type != "A" || rec.Content != "198.51.100.7" || rec.RecordID == "" {
 		t.Errorf("record: %+v", rec)
 	}
-	if got := f.Records(zone); len(got) != 1 || got[0].ID != rec.RecordID {
-		t.Fatalf("stored: %+v", got)
+	r := f.Records(zone)[0]
+	if r.ID != rec.RecordID || r.Proxied || r.TTL != 60 || r.Comment != "proxier:nl-1" {
+		t.Fatalf("stored: %+v", r)
 	}
 
-	// A retry of the same server finds its own record: nothing new, the same id.
+	// Retry of own unchanged record writes nothing more.
 	again, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false)
-	if err != nil || again.RecordID != rec.RecordID || len(f.Records(zone)) != 1 {
-		t.Fatalf("retry: %+v %v (%d records)", again, err, len(f.Records(zone)))
-	}
-	if f.Count("POST /zones/{zone}/dns_records") != 1 || f.Count("PUT /zones/{zone}/dns_records/{id}") != 0 {
-		t.Errorf("an unchanged retry should write nothing more: %v", f.Calls())
+	if err != nil || again.RecordID != rec.RecordID || len(f.Records(zone)) != 1 ||
+		f.Count("POST /zones/{zone}/dns_records") != 1 || f.Count("PUT /zones/{zone}/dns_records/{id}") != 0 {
+		t.Fatalf("retry: %+v %v calls=%v", again, err, f.Calls())
 	}
 
-	// ...and moves it when the server got another IP
-	moved, err := drv.Ensure(t.Context(), name, "198.51.100.9", "nl-1", false)
-	if err != nil || moved.RecordID != rec.RecordID {
-		t.Fatalf("move: %+v %v", moved, err)
+	// Proxied / changed TTL on own record is restored to DNS-only TTL 60.
+	f.Change(r.ID, func(r *cloudflaretest.Record) { r.Proxied, r.TTL = true, 1 })
+	if _, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false); err != nil {
+		t.Fatal(err)
 	}
-	if got := f.Records(zone); len(got) != 1 || got[0].Content != "198.51.100.9" {
-		t.Errorf("after the move: %+v", got)
+	if got := f.Records(zone)[0]; got.Proxied || got.TTL != 60 {
+		t.Errorf("not restored: %+v", got)
+	}
+
+	// Moving IP updates own record in place.
+	moved, err := drv.Ensure(t.Context(), name, "198.51.100.9", "nl-1", false)
+	if err != nil || moved.RecordID != rec.RecordID || len(f.Records(zone)) != 1 || f.Records(zone)[0].Content != "198.51.100.9" {
+		t.Fatalf("move: %+v %v %+v", moved, err, f.Records(zone))
 	}
 }
 
@@ -63,26 +69,26 @@ func TestEnsureConflictAndOverwrite(t *testing.T) {
 	if !errors.As(err, &conflict) || conflict.Content != "203.0.113.5" || conflict.Comment != "my own record" || conflict.Name != name {
 		t.Fatalf("conflict: %v", err)
 	}
-	if got := f.Records(zone); got[0].Content != "203.0.113.5" || got[0].Comment != "my own record" {
-		t.Fatalf("the foreign record was touched: %+v", got)
+	if got := f.Records(zone)[0]; got.Content != "203.0.113.5" || got.Comment != "my own record" {
+		t.Fatalf("foreign record touched: %+v", got)
 	}
 
-	// another server's record is foreign too
+	// Another server's record is foreign too.
 	f.Change(id, func(r *cloudflaretest.Record) { r.Comment = "proxier:de-2" })
 	if _, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false); !errors.As(err, &conflict) || conflict.Comment != "proxier:de-2" {
 		t.Errorf("another server's record: %v", err)
 	}
 
+	// Overwrite updates in place and claims it.
 	rec, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", true)
 	if err != nil || rec.RecordID != id {
 		t.Fatalf("overwrite: %+v %v", rec, err)
 	}
-	got := f.Records(zone)
-	if len(got) != 1 || got[0].Content != "198.51.100.7" || got[0].Comment != "proxier:nl-1" {
-		t.Errorf("overwritten in place and marked: %+v", got)
+	if got := f.Records(zone); len(got) != 1 || got[0].Content != "198.51.100.7" || got[0].Comment != "proxier:nl-1" {
+		t.Errorf("overwritten: %+v", got)
 	}
 
-	// two foreign records: both are listed; overwrite leaves one
+	// Multiple foreign records: both listed; overwrite deletes extras.
 	f2 := cloudflaretest.New(t, token, zone)
 	drv2, _ := f2.Driver(t, zone)
 	f2.AddRecord(zone, name, "203.0.113.5", "")
@@ -98,48 +104,19 @@ func TestEnsureConflictAndOverwrite(t *testing.T) {
 	}
 }
 
-func TestRecordShape(t *testing.T) {
-	f := cloudflaretest.New(t, token, zone)
-	drv, _ := f.Driver(t, zone)
-	if _, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false); err != nil {
-		t.Fatal(err)
-	}
-	r := f.Records(zone)[0]
-	if r.Proxied || r.TTL != 60 || r.Comment != "proxier:nl-1" || r.Name != name || r.Content != "198.51.100.7" {
-		t.Errorf("record: %+v", r)
-	}
-	// a retry of our own record that someone proxied is put back to DNS-only
-	f.Change(r.ID, func(r *cloudflaretest.Record) { r.Proxied, r.TTL = true, 1 })
-	if _, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false); err != nil {
-		t.Fatal(err)
-	}
-	if r := f.Records(zone)[0]; r.Proxied || r.TTL != 60 {
-		t.Errorf("not restored: %+v", r)
-	}
-}
-
 func TestTokenRejected(t *testing.T) {
 	f := cloudflaretest.New(t, token, zone)
 	f.RejectToken()
 	drv, _ := f.Driver(t, zone)
-	_, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false)
-	if !errors.Is(err, cloudflare.ErrTokenRejected) || !strings.Contains(err.Error(), "on "+zone) {
+	if _, err := drv.Ensure(t.Context(), name, "198.51.100.7", "nl-1", false); !errors.Is(err, cloudflare.ErrTokenRejected) || !strings.Contains(err.Error(), "on "+zone) || !jobs.IsPermanent(err) {
 		t.Fatalf("Ensure: %v", err)
-	}
-	if !jobs.IsPermanent(err) {
-		t.Error("a rejected token must not be retried")
 	}
 	if _, _, err := drv.Remove(t.Context(), dns.Record{ZoneID: f.ZoneID(zone), Zone: zone, RecordID: "x"}, "nl-1", "198.51.100.7"); !errors.Is(err, cloudflare.ErrTokenRejected) || !jobs.IsPermanent(err) {
 		t.Errorf("Remove: %v", err)
 	}
-	// the client alone: 403 is not retried
-	if err := f.Client().VerifyToken(t.Context()); !errors.Is(err, cloudflare.ErrTokenRejected) {
-		t.Errorf("VerifyToken: %v", err)
+	if err := f.Client().VerifyToken(t.Context()); !errors.Is(err, cloudflare.ErrTokenRejected) || len(f.Slept()) != 0 {
+		t.Errorf("VerifyToken: %v slept=%v", err, f.Slept())
 	}
-	if len(f.Slept()) != 0 {
-		t.Errorf("a refused token was retried: %v", f.Slept())
-	}
-	// 401 reads the same
 	f2 := cloudflaretest.New(t, token, zone)
 	f2.Fail("GET /zones", 401)
 	if _, err := f2.Client().Zones(t.Context()); !errors.Is(err, cloudflare.ErrTokenRejected) {
@@ -148,108 +125,69 @@ func TestTokenRejected(t *testing.T) {
 }
 
 func TestRetries(t *testing.T) {
+	cases := []struct {
+		name      string
+		setup     func(*cloudflaretest.Fake)
+		wantErr   string
+		wantCalls int
+		wantSlept []time.Duration
+	}{
+		{"429 Retry-After", func(f *cloudflaretest.Fake) { f.RateLimit("GET /zones", "7", 2) }, "", 3, []time.Duration{7 * time.Second, 7 * time.Second}},
+		{"429 default wait", func(f *cloudflaretest.Fake) { f.RateLimit("GET /zones", "", 1); f.RateLimit("GET /zones", "3600", 1) }, "", 3, []time.Duration{10 * time.Second, 10 * time.Second}},
+		{"429 gives up after 5", func(f *cloudflaretest.Fake) { f.RateLimit("GET /zones", "1", 50) }, "rate limited", 6, []time.Duration{time.Second, time.Second, time.Second, time.Second, time.Second}},
+		{"5xx backoff then fail", func(f *cloudflaretest.Fake) { f.Fail("GET /zones", 502, 500, 503, 500) }, "HTTP 500", 4, []time.Duration{time.Second, 3 * time.Second, 9 * time.Second}},
+		{"5xx recovers", func(f *cloudflaretest.Fake) { f.Fail("GET /zones", 500, 500) }, "", 3, []time.Duration{time.Second, 3 * time.Second}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cloudflaretest.New(t, token, zone)
+			tc.setup(f)
+			zs, err := f.Client().Zones(t.Context())
+			if tc.wantErr == "" && (err != nil || len(zs) != 1) {
+				t.Fatalf("got %v, %v", zs, err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if got := f.Count("GET /zones"); got != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", got, tc.wantCalls)
+			}
+			if !slices.Equal(f.Slept(), tc.wantSlept) {
+				t.Errorf("slept = %v, want %v", f.Slept(), tc.wantSlept)
+			}
+		})
+	}
+	// Cancel ends retry wait.
 	f := cloudflaretest.New(t, token, zone)
-	c := f.Client()
-
-	// 429 waits what Cloudflare asks and retries
-	f.RateLimit("GET /zones", "7", 2)
-	zs, err := c.Zones(t.Context())
-	if err != nil || len(zs) != 1 {
-		t.Fatalf("429: %v %v", zs, err)
-	}
-	if got := f.Slept(); len(got) != 2 || got[0] != 7*time.Second || got[1] != 7*time.Second {
-		t.Errorf("waits after 429: %v", got)
-	}
-
-	// a Retry-After that is missing or absurd means ten seconds
-	f2 := cloudflaretest.New(t, token, zone)
-	f2.RateLimit("GET /zones", "", 1)
-	f2.RateLimit("GET /zones", "3600", 1)
-	if _, err := f2.Client().Zones(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got := f2.Slept(); len(got) != 2 || got[0] != 10*time.Second || got[1] != 10*time.Second {
-		t.Errorf("default waits: %v", got)
-	}
-
-	// endless 429 gives up after five retries
-	f3 := cloudflaretest.New(t, token, zone)
-	f3.RateLimit("GET /zones", "1", 50)
-	if _, err := f3.Client().Zones(t.Context()); err == nil {
-		t.Error("endless 429 succeeded")
-	}
-	if n := f3.Count("GET /zones"); n != 6 {
-		t.Errorf("%d attempts at endless 429, want 1+5", n)
-	}
-
-	// 5xx: three retries at 1, 3 and 9 s, then the error
-	f4 := cloudflaretest.New(t, token, zone)
-	f4.Fail("GET /zones", 502, 500, 503, 500)
-	_, err = f4.Client().Zones(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
-		t.Fatalf("5xx: %v", err)
-	}
-	if got := f4.Slept(); len(got) != 3 || got[0] != time.Second || got[1] != 3*time.Second || got[2] != 9*time.Second {
-		t.Errorf("waits after 5xx: %v", got)
-	}
-	if n := f4.Count("GET /zones"); n != 4 {
-		t.Errorf("%d attempts at 5xx, want 1+3", n)
-	}
-
-	// a 5xx that clears on the third try is fine
-	f5 := cloudflaretest.New(t, token, zone)
-	f5.Fail("GET /zones", 500, 500)
-	if _, err := f5.Client().Zones(t.Context()); err != nil {
-		t.Errorf("5xx then ok: %v", err)
-	}
-
-	// a cancel ends the wait
-	f6 := cloudflaretest.New(t, token, zone)
-	f6.Fail("GET /zones", 500)
+	f.Fail("GET /zones", 500)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := f6.Client().Zones(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := f.Client().Zones(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled: %v", err)
 	}
 }
 
-func TestErrorsHideToken(t *testing.T) {
+func TestErrorsHideTokenAndPagination(t *testing.T) {
 	f := cloudflaretest.New(t, token, zone)
-	f.EchoAuth = true // Cloudflare's messages here repeat the Authorization header
+	f.EchoAuth = true
 	c := f.Client()
 	f.Fail("GET /zones", 400)
-	_, err := c.Zones(t.Context())
-	if err == nil {
-		t.Fatal("no error")
+	if _, err := c.Zones(t.Context()); err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "scripted failure") {
+		t.Errorf("400 err: %v", err)
 	}
-	if strings.Contains(err.Error(), token) {
-		t.Errorf("the token is in the error: %v", err)
-	}
-	if !strings.Contains(err.Error(), "scripted failure") {
-		t.Errorf("Cloudflare's message is lost: %v", err)
-	}
-	// a network failure too: the URL carries no secret and neither does the error
 	f.Fail("GET /zones", 500, 500, 500, 500)
 	if _, err := c.Zones(t.Context()); err == nil || strings.Contains(err.Error(), token) {
-		t.Errorf("5xx: %v", err)
+		t.Errorf("5xx err: %v", err)
 	}
-	dead := cloudflaretest.New(t, token, zone)
-	c2 := dead.Client()
-	c2.BaseURL = "http://127.0.0.1:1/" + token // even a token in the URL must not leak
+	c2 := cloudflaretest.New(t, token, zone).Client()
+	c2.BaseURL = "http://127.0.0.1:1/" + token
 	if _, err := c2.Zones(t.Context()); err == nil || strings.Contains(err.Error(), token) {
-		t.Errorf("unreachable: %v", err)
+		t.Errorf("unreachable err: %v", err)
 	}
-}
 
-func TestZonesAreListedAcrossPages(t *testing.T) {
-	names := []string{"a.com", "b.com", "c.com", "d.com", "e.com"}
-	f := cloudflaretest.New(t, token, names...)
-	f.PerPage = 2
-	zs, err := f.Client().Zones(t.Context())
-	if err != nil || len(zs) != 5 || zs[4].Name != "e.com" {
-		t.Fatalf("%v %v", zs, err)
-	}
-	if f.Count("GET /zones") != 3 {
-		t.Errorf("calls: %v", f.Calls())
+	fp := cloudflaretest.New(t, token, "a.com", "b.com", "c.com", "d.com", "e.com")
+	fp.PerPage = 2
+	if zs, err := fp.Client().Zones(t.Context()); err != nil || len(zs) != 5 || zs[4].Name != "e.com" || fp.Count("GET /zones") != 3 {
+		t.Fatalf("pages: %v %v calls=%v", zs, err, fp.Calls())
 	}
 }

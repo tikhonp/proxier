@@ -3,7 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
-	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -15,31 +15,25 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
+	"github.com/tikhonp/proxier/internal/platform/sshx"
 )
 
-// selfCheckAttempts is how often a change's self-check is tried.
-const selfCheckAttempts = 4
+const (
+	selfCheckAttempts = 4
+	paramSecretPrefix = "param:"
+)
 
-// paramSecretPrefix names the job secrets that hold secret parameter values.
-const paramSecretPrefix = "param:"
-
-// deployPayload is the payload of servers.deploy.
 type deployPayload struct {
 	base
-	ToVersion int `json:"to_version"`
-	// Params are the public values the admin gave; the secret ones are job
-	// secrets named param:<key>, listed in SecretParams.
+	ToVersion    int               `json:"to_version"`
 	Params       map[string]string `json:"params,omitempty"`
 	SecretParams []string          `json:"secret_params,omitempty"`
 	Force        bool              `json:"force,omitempty"`
 	PlanHash     string            `json:"plan_hash,omitempty"`
-	// Noop: the plan step found nothing to change; the rest of the job does nothing.
-	Noop bool `json:"noop,omitempty"`
+	Noop         bool              `json:"noop,omitempty"`
 }
 
-// Apply queues the job that carries out the target. planHash is the hash of
-// the plan the admin saw; the job logs when its own plan differs. Nothing is
-// queued when there is nothing to change, unless the target is forced.
+// Apply queues the job that carries out the target.
 func (s *Service) Apply(ctx context.Context, serverID int64, t Target, planHash, actor string) (int64, error) {
 	c, err := s.computeFor(ctx, serverID, t)
 	if err != nil {
@@ -64,7 +58,6 @@ func (s *Service) Apply(ctx context.Context, serverID int64, t Target, planHash,
 	return id, nil
 }
 
-// enqueueDeploy queues servers.deploy for a computed target inside tx.
 func (s *Service) enqueueDeploy(ctx context.Context, tx *sqlx.Tx, c *computed, planHash string, rollout int64, actor string) (int64, error) {
 	p := deployPayload{
 		base:      base{ServerID: c.Srv.ID, Kind: c.Plan.Kind, Rollout: rollout},
@@ -89,23 +82,18 @@ func (s *Service) enqueueDeploy(ctx context.Context, tx *sqlx.Tx, c *computed, p
 	return e.ID, err
 }
 
-// loadDeploy reads the job's payload and renders its target for the server as
-// it is now, registering every secret for redaction before anything is logged.
 func (s *Service) loadDeploy(ctx context.Context, r *jobs.Run) (*computed, deployPayload, error) {
 	var p deployPayload
 	if err := r.Payload(&p); err != nil {
 		return nil, p, err
 	}
-	srv, err := s.activeServer(ctx, s.DB.R, p.ServerID)
-	if errors.Is(err, ErrNotActive) {
-		return nil, p, jobs.Permanent(fmt.Errorf("the server is not active any more"))
-	}
+	srv, err := s.activeServerForJob(ctx, p.ServerID)
 	if err != nil {
 		return nil, p, err
 	}
-	t := Target{Kind: p.Kind, Version: p.ToVersion, Params: map[string]string{}, Force: p.Force}
-	for k, v := range p.Params {
-		t.Params[k] = v
+	t := Target{Kind: p.Kind, Version: p.ToVersion, Params: maps.Clone(p.Params), Force: p.Force}
+	if t.Params == nil {
+		t.Params = map[string]string{}
 	}
 	for _, k := range p.SecretParams {
 		if v, ok, _ := r.Secret(paramSecretPrefix + k); ok {
@@ -121,7 +109,6 @@ func (s *Service) loadDeploy(ctx context.Context, r *jobs.Run) (*computed, deplo
 	return c, p, nil
 }
 
-// redact registers every secret a rendered target holds.
 func (s *Service) redact(r *jobs.Run, c *computed) {
 	for _, v := range c.Gen {
 		r.Log().Redact(v)
@@ -131,24 +118,26 @@ func (s *Service) redact(r *jobs.Run, c *computed) {
 	}
 }
 
+func (s *Service) uploadedStep(name string, fn func(context.Context, *jobs.Run, *computed, deployPayload, store.Deployment) error) jobs.Step {
+	return jobs.CancellableStep(name, func(ctx context.Context, r *jobs.Run) error {
+		c, p, dep, err := s.loadUploaded(ctx, r)
+		if err != nil || p.Noop {
+			return err
+		}
+		return fn(ctx, r, c, p, dep)
+	})
+}
+
 func (s *Service) deployConnect(ctx context.Context, r *jobs.Run) error {
 	var p deployPayload
 	if err := r.Payload(&p); err != nil {
 		return err
 	}
-	srv, err := s.activeServer(ctx, s.DB.R, p.ServerID)
-	if errors.Is(err, ErrNotActive) {
-		return jobs.Permanent(errors.New("the server is not active any more"))
-	}
+	srv, err := s.activeServerForJob(ctx, p.ServerID)
 	if err != nil {
 		return err
 	}
-	c, err := s.connect(ctx, r, srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	return remote.VerifyAccess(ctx, s.env(r.Log(), srv), c)
+	return s.withSSH(ctx, r, srv, func(c *sshx.Client, env remote.Env) error { return remote.VerifyAccess(ctx, env, c) })
 }
 
 func (s *Service) deployPlan(ctx context.Context, r *jobs.Run) error {
@@ -181,28 +170,25 @@ func (s *Service) deployGenerated(ctx context.Context, r *jobs.Run) error {
 		r.Log().Info("No generated value to create")
 		return nil
 	}
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		for _, k := range c.Created {
-			if err := store.PutGenerated(ctx, tx, c.Srv.ID, k, sealed.SealGen(s.Vault, c.Srv.ID, k, c.Gen[k]), db.At(s.now())); err != nil {
+			if err := store.PutGenerated(ctx, tx, c.Srv.ID, k, sealed.SealGen(s.Vault, c.Srv.ID, k, c.Gen[k]), db.At(s.Now())); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	r.Log().Info("Generated %d values: %s", len(c.Created), strings.Join(c.Created, ", "))
 	return nil
 }
 
-// openDeployment returns the running deployment of kind for the job's server,
-// made on the first run of the step; a resumed job reuses it.
-func (s *Service) openDeployment(ctx context.Context, r *jobs.Run, c *computed, kind string) (int64, error) {
-	if dep, ok, err := store.RunningDeployment(ctx, s.DB.R, c.Srv.ID, kind); err != nil {
+func (s *Service) openDeploymentRecord(ctx context.Context, r *jobs.Run, serverID int64, kind string, version int, params string, secrets sealed.DeploymentSecrets, checkOwner bool) (int64, error) {
+	if dep, ok, err := store.RunningDeployment(ctx, s.DB.R, serverID, kind); err != nil {
 		return 0, err
 	} else if ok {
-		if dep.JobID.Int64 != r.Info().ID {
+		if checkOwner && dep.JobID.Int64 != r.Info().ID {
 			return 0, jobs.Permanent(errors.New("another job has an unfinished deployment on this server"))
 		}
 		return dep.ID, nil
@@ -211,14 +197,12 @@ func (s *Service) openDeployment(ctx context.Context, r *jobs.Run, c *computed, 
 	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		var err error
 		id, err = store.InsertDeployment(ctx, tx, store.Deployment{
-			ServerID: c.Srv.ID, Kind: kind, TemplateVersion: c.Plan.ToVersion, Params: marshalParams(c.Public),
-			JobID: nullInt(r.Info().ID),
-		}, db.At(s.now()))
+			ServerID: serverID, Kind: kind, TemplateVersion: version, Params: params, JobID: nullInt(r.Info().ID),
+		}, db.At(s.Now()))
 		if err != nil {
 			return err
 		}
-		blob := sealed.SealDeploymentSecrets(s.Vault, id, sealed.DeploymentSecrets{Params: c.Secret, Gen: c.Gen})
-		if blob != nil {
+		if blob := sealed.SealDeploymentSecrets(s.Vault, id, secrets); blob != nil {
 			return store.SetDeploymentParamsSecret(ctx, tx, id, blob)
 		}
 		return nil
@@ -226,12 +210,14 @@ func (s *Service) openDeployment(ctx context.Context, r *jobs.Run, c *computed, 
 	return id, err
 }
 
-// storeFiles records the rendered files as the deployment's and marks it as
-// one that uploaded.
-func (s *Service) storeFiles(ctx context.Context, dep int64, c *computed, changed int) error {
+func (s *Service) openDeployment(ctx context.Context, r *jobs.Run, c *computed, kind string) (int64, error) {
+	return s.openDeploymentRecord(ctx, r, c.Srv.ID, kind, c.Plan.ToVersion, marshalParams(c.Public), sealed.DeploymentSecrets{Params: c.Secret, Gen: c.Gen}, true)
+}
+
+func (s *Service) writeDeployedFiles(ctx context.Context, dep int64, files []remote.File, changed int) error {
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		rows := make([]store.DeployedFile, len(c.Rendered.Files))
-		for i, f := range c.Rendered.Files {
+		rows := make([]store.DeployedFile, len(files))
+		for i, f := range files {
 			rows[i] = store.DeployedFile{DeploymentID: dep, Path: f.Path, Mode: int(f.Mode.Perm()), SHA256: sum(f.Content),
 				Content: sealed.SealFile(s.Vault, dep, f.Path, f.Content)}
 		}
@@ -240,6 +226,14 @@ func (s *Service) storeFiles(ctx context.Context, dep int64, c *computed, change
 		}
 		return store.SetDeploymentUploaded(ctx, tx, dep, changed)
 	})
+}
+
+func (s *Service) storeFiles(ctx context.Context, dep int64, c *computed, changed int) error {
+	files := make([]remote.File, len(c.Rendered.Files))
+	for i, f := range c.Rendered.Files {
+		files[i] = remote.File{Path: f.Path, Mode: f.Mode, Content: f.Content}
+	}
+	return s.writeDeployedFiles(ctx, dep, files, changed)
 }
 
 func (s *Service) deployUpload(ctx context.Context, r *jobs.Run) error {
@@ -251,52 +245,37 @@ func (s *Service) deployUpload(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
+	if err := s.withSSH(ctx, r, c.Srv, func(conn *sshx.Client, env remote.Env) error {
+		_, err := remote.UploadFiles(ctx, env, conn, c.Man.Dir, c.Upload, c.Remove)
 		return err
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := remote.UploadFiles(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir, c.Upload, c.Remove); err != nil {
+	}); err != nil {
 		return err
 	}
 	changed := c.filesChanged
-	if p.Force && len(c.Upload) > changed {
-		changed = len(c.Upload)
+	if p.Force {
+		changed = max(changed, len(c.Upload))
 	}
 	return s.storeFiles(ctx, dep, c, changed)
 }
 
-// redeploySteps are the version's redeploy steps that are not job steps of
-// their own (upload-files is; base-bootstrap belongs to provisioning).
-func redeploySteps(c *computed) []manifest.Step {
-	var out []manifest.Step
+func (s *Service) runSteps(ctx context.Context, r *jobs.Run, c *computed) error {
+	var steps []manifest.Step
 	for _, st := range c.Rendered.Redeploy {
 		if st.Kind != "base-bootstrap" && st.Kind != "upload-files" {
-			out = append(out, st)
+			steps = append(steps, st)
 		}
 	}
-	return out
-}
-
-func (s *Service) runSteps(ctx context.Context, r *jobs.Run, c *computed) error {
-	steps := redeploySteps(c)
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	for i, st := range steps {
-		r.Log().Info("Template step %d of %d: %s", i+1, len(steps), st.Kind)
-		if err := remote.RunStep(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir, st); err != nil {
-			return err
+	return s.withSSH(ctx, r, c.Srv, func(conn *sshx.Client, env remote.Env) error {
+		for i, st := range steps {
+			r.Log().Info("Template step %d of %d: %s", i+1, len(steps), st.Kind)
+			if err := remote.RunStep(ctx, env, conn, c.Man.Dir, st); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// Retry carries over a successful upload, so any later step can be the
-// first to run under the new job. Reopen its deployment only once the job
-// holds the server's resource key. A newer deployment supersedes the upload.
 func (s *Service) loadUploaded(ctx context.Context, r *jobs.Run) (*computed, deployPayload, store.Deployment, error) {
 	c, p, err := s.loadDeploy(ctx, r)
 	if err != nil || p.Noop {
@@ -317,9 +296,6 @@ func (s *Service) loadUploaded(ctx context.Context, r *jobs.Run) (*computed, dep
 	if d.State != "failed" {
 		return nil, p, d, stale
 	}
-
-	// A retry cancelled in the queue carries the upload without taking
-	// ownership. Follow its parents back to the job that owns the files.
 	parent := j.RetryOf
 	for parent > d.JobID.Int64 {
 		prev, err := s.Jobs.Job(ctx, parent)
@@ -331,91 +307,44 @@ func (s *Service) loadUploaded(ctx context.Context, r *jobs.Run) (*computed, dep
 	if parent != d.JobID.Int64 {
 		return nil, p, d, stale
 	}
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		return store.ReopenDeploymentByID(ctx, tx, d.ID, j.ID)
-	})
+	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error { return store.ReopenDeploymentByID(ctx, tx, d.ID, j.ID) })
 	d.State = "running"
 	return c, p, d, err
 }
 
-func (s *Service) deployRedeploy(ctx context.Context, r *jobs.Run) error {
-	c, p, _, err := s.loadUploaded(ctx, r)
-	if err != nil || p.Noop {
-		return err
-	}
-	return s.runSteps(ctx, r, c)
-}
-
-func (s *Service) deployEndpoints(ctx context.Context, r *jobs.Run) error {
-	c, p, _, err := s.loadUploaded(ctx, r)
-	if err != nil || p.Noop {
-		return err
-	}
+func (s *Service) deployEndpoints(ctx context.Context, r *jobs.Run, c *computed, _ deployPayload, _ store.Deployment) error {
 	rows := sealed.SealEndpoints(s.Vault, c.Srv.ID, c.Eps)
 	for _, row := range rows {
 		r.Log().Info("Endpoint %s: %s:%d (%s)", row.Key, row.Host, row.Port, row.DisplayName)
 	}
-	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		return store.ReplaceEndpoints(ctx, tx, c.Srv.ID, rows, db.At(s.now()))
+	return s.DB.Write(ctx, func(tx *sqlx.Tx) error { return store.ReplaceEndpoints(ctx, tx, c.Srv.ID, rows, db.At(s.Now())) })
+}
+
+func (s *Service) selfCheck(ctx context.Context, r *jobs.Run, c *computed, attempts int) error {
+	return s.withSSH(ctx, r, c.Srv, func(conn *sshx.Client, env remote.Env) error {
+		for attempt := 1; ; attempt++ {
+			err := remote.SelfCheckReport(ctx, env, conn, c.Man.Dir, c.Rendered.Checks, remote.DefaultThresholds)
+			var exit *remote.ExitError
+			if err == nil || attempt >= attempts || ctx.Err() != nil || errors.As(err, &exit) {
+				return err
+			}
+			r.Log().Warn("Self-check attempt %d of %d failed; trying again in %s", attempt, attempts, s.CheckGap)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(s.CheckGap):
+			}
+		}
 	})
 }
 
-func (s *Service) deploySelfCheck(ctx context.Context, r *jobs.Run) error {
-	c, p, _, err := s.loadUploaded(ctx, r)
-	if err != nil || p.Noop {
-		return err
-	}
-	return s.selfCheck(ctx, r, c, selfCheckAttempts)
-}
-
-// selfCheck runs the version's checks, trying again a few times (containers
-// that were just recreated or restarted need a moment) before it reports the
-// ones that fail.
-func (s *Service) selfCheck(ctx context.Context, r *jobs.Run, c *computed, attempts int) error {
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	gap := s.CheckGap
-	for attempt := 1; ; attempt++ {
-		err = remote.SelfCheckReport(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir, c.Rendered.Checks, remote.DefaultThresholds)
-		if err == nil || attempt >= attempts || ctx.Err() != nil {
-			return err
-		}
-		var exit *remote.ExitError
-		if errors.As(err, &exit) {
-			return err
-		}
-		r.Log().Warn("Self-check attempt %d of %d failed; trying again in %s", attempt, attempts, gap)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(gap):
-		}
-	}
-}
-
-func (s *Service) deployProxyTest(ctx context.Context, r *jobs.Run) error {
-	c, p, _, err := s.loadUploaded(ctx, r)
-	if err != nil || p.Noop {
-		return err
-	}
-	return s.proxyTest(ctx, r, c.Eps, c.Rendered.ProxyTestURL)
-}
-
-func (s *Service) deployRecord(ctx context.Context, r *jobs.Run) error {
-	c, p, dep, err := s.loadUploaded(ctx, r)
-	if err != nil || p.Noop {
-		return err
-	}
+func (s *Service) deployRecord(ctx context.Context, r *jobs.Run, c *computed, p deployPayload, dep store.Deployment) error {
 	if dep.State == "succeeded" {
 		r.Log().Info("The deployment is recorded already")
 		return nil
 	}
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		now := db.At(s.now())
-		if err := store.FinishDeployment(ctx, tx, dep.ID, "succeeded", "", now); err != nil {
+		if err := store.FinishDeployment(ctx, tx, dep.ID, "succeeded", "", db.At(s.Now())); err != nil {
 			return err
 		}
 		if err := store.SetServerParams(ctx, tx, c.Srv.ID, c.Plan.ToVersion, marshalParams(c.Public), sealed.SealParams(s.Vault, c.Srv.ID, c.Secret)); err != nil {

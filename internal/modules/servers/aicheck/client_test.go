@@ -11,10 +11,27 @@ import (
 	"time"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func memClient(fn func(*http.Request) (int, http.Header, string)) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		code, hdr, body := fn(r)
+		if hdr == nil {
+			hdr = http.Header{}
+		}
+		return &http.Response{StatusCode: code, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+}
+
 func TestReputationUsesHTTP1WhenServerOffersHTTP2(t *testing.T) {
 	h := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 1 {
-			t.Errorf("reputation request negotiated %s", r.Proto)
+			t.Errorf("negotiated %s", r.Proto)
 		}
 		_, _ = io.WriteString(w, `{"ip":"8.8.8.8","trust_score":63,"countryCode":"us"}`)
 	}))
@@ -23,45 +40,43 @@ func TestReputationUsesHTTP1WhenServerOffersHTTP2(t *testing.T) {
 	defer h.Close()
 
 	hc := New(Deps{}).HTTP
-	transport := hc.Transport.(*http.Transport)
-	transport.TLSClientConfig = h.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	defer transport.CloseIdleConnections()
+	tr := hc.Transport.(*http.Transport)
+	tr.TLSClientConfig = h.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	defer tr.CloseIdleConnections()
 	for range 2 {
-		r, _, err := lookup(t.Context(), hc, h.URL, netip.MustParseAddr("8.8.8.8"), time.Now)
-		if err != nil || r.Score == nil || *r.Score != 63 {
+		if r, _, err := lookup(t.Context(), hc, h.URL, netip.MustParseAddr("8.8.8.8"), time.Now); err != nil || r.Score == nil || *r.Score != 63 {
 			t.Fatalf("%+v %v", r, err)
 		}
 	}
 }
 
-func TestLookupValidation(t *testing.T) {
+func TestLookupAndTraceValidation(t *testing.T) {
 	for _, body := range []string{
 		`{`, `null`, `{}`, `{"ip":"8.8.8.8"}`, `{"ip":"8.8.8.8","trust_score":null}`,
 		`{"ip":"8.8.8.8","trust_score":"63"}`, `{"ip":"8.8.8.8","trust_score":-1}`, `{"ip":"8.8.8.8","trust_score":101}`,
 		`{"ip":"1.1.1.1","trust_score":63}`, `{"ip":"8.8.8.8","trust_score":63} {}`, strings.Repeat("x", (64<<10)+1),
 	} {
-		t.Run(body[:min(len(body), 60)], func(t *testing.T) {
-			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
-			defer h.Close()
-			if _, _, err := lookup(t.Context(), h.Client(), h.URL, netip.MustParseAddr("8.8.8.8"), time.Now); err == nil {
-				t.Fatal("invalid reputation accepted")
-			}
-		})
+		hc := memClient(func(*http.Request) (int, http.Header, string) { return 200, nil, body })
+		if _, _, err := lookup(t.Context(), hc, "http://rep.test", netip.MustParseAddr("8.8.8.8"), time.Now); err == nil {
+			t.Errorf("invalid reputation accepted: %q", body[:min(len(body), 60)])
+		}
 	}
 	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111"} {
-		t.Run(ip, func(t *testing.T) {
-			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/iprisk/"+ip {
-					t.Errorf("path %s", r.URL.Path)
-				}
-				_, _ = io.WriteString(w, `{"ip":"`+ip+`","trust_score":0,"countryCode":"ru","is_vpn":null,"is_proxy":false}`)
-			}))
-			defer h.Close()
-			r, _, err := lookup(t.Context(), h.Client(), h.URL, netip.MustParseAddr(ip), time.Now)
-			if err != nil || r.Score == nil || *r.Score != 0 || r.Country != "RU" || r.VPN != nil || r.Proxy == nil || *r.Proxy {
-				t.Fatalf("%+v %v", r, err)
+		hc := memClient(func(r *http.Request) (int, http.Header, string) {
+			if r.URL.Path != "/api/iprisk/"+ip {
+				t.Errorf("path %s", r.URL.Path)
 			}
+			return 200, nil, `{"ip":"` + ip + `","trust_score":0,"countryCode":"ru","is_vpn":null,"is_proxy":false}`
 		})
+		if r, _, err := lookup(t.Context(), hc, "http://rep.test", netip.MustParseAddr(ip), time.Now); err != nil || r.Score == nil || *r.Score != 0 || r.Country != "RU" || r.VPN != nil || r.Proxy == nil || *r.Proxy {
+			t.Fatalf("%s: %+v %v", ip, r, err)
+		}
+	}
+	for _, body := range []string{"", "ip=", "ip=bad", "ip=127.0.0.1", "ip=10.0.0.1", "ip=100.64.0.1", "ip=::1", "ip=fe80::1%en0", "ip=192.0.2.1", "ip=240.1.1.1", "ip=2001:db8::1", "ip=8.8.8.8\nip=1.1.1.1", strings.Repeat("x", 8193)} {
+		hc := memClient(func(*http.Request) (int, http.Header, string) { return 200, nil, body })
+		if _, _, err := observe(t.Context(), hc, "http://trace.test"); err == nil {
+			t.Errorf("invalid trace accepted: %q", body[:min(len(body), 60)])
+		}
 	}
 }
 
@@ -83,32 +98,16 @@ func TestLookupCIDRCachedResponse(t *testing.T) {
 		{"unspecified range", "8.8.8.8", "1.1.1.1", "0.0.0.0/0", false},
 		{"wrong address family", "8.8.8.8", "8.8.8.8", "2606:4700:4700::/48", false},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, `{"ip":"`+tt.returned+`","cidr":"`+tt.cidr+`","trust_score":86,"countryCode":"fi"}`)
-			}))
-			defer h.Close()
-			r, _, err := lookup(t.Context(), h.Client(), h.URL, netip.MustParseAddr(tt.queried), time.Now)
-			if !tt.valid {
-				if err == nil {
-					t.Fatal("unrelated reputation accepted")
-				}
-				return
-			}
-			if err != nil || r.IP != tt.queried || r.CIDR != tt.cidr || r.Score == nil || *r.Score != 86 {
-				t.Fatalf("%+v %v", r, err)
-			}
+		hc := memClient(func(*http.Request) (int, http.Header, string) {
+			return 200, nil, `{"ip":"` + tt.returned + `","cidr":"` + tt.cidr + `","trust_score":86,"countryCode":"fi"}`
 		})
-	}
-}
-
-func TestTraceValidation(t *testing.T) {
-	for _, body := range []string{"", "ip=", "ip=bad", "ip=127.0.0.1", "ip=10.0.0.1", "ip=100.64.0.1", "ip=::1", "ip=fe80::1%en0", "ip=192.0.2.1", "ip=240.1.1.1", "ip=2001:db8::1", "ip=8.8.8.8\nip=1.1.1.1", strings.Repeat("x", 8193)} {
-		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }))
-		_, _, err := observe(t.Context(), h.Client(), h.URL)
-		h.Close()
-		if err == nil {
-			t.Errorf("accepted %q", body[:min(len(body), 60)])
+		r, _, err := lookup(t.Context(), hc, "http://rep.test", netip.MustParseAddr(tt.queried), time.Now)
+		if !tt.valid {
+			if err == nil {
+				t.Errorf("%s: unrelated reputation accepted", tt.name)
+			}
+		} else if err != nil || r.IP != tt.queried || r.CIDR != tt.cidr || r.Score == nil || *r.Score != 86 {
+			t.Errorf("%s: %+v %v", tt.name, r, err)
 		}
 	}
 }
@@ -117,31 +116,27 @@ func TestLookupRateLimitAndBoundedRetries(t *testing.T) {
 	now := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
 	for _, header := range []string{"7200", now.Add(2 * time.Hour).Format(http.TimeFormat), "bad"} {
 		calls := 0
-		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hc := memClient(func(*http.Request) (int, http.Header, string) {
 			calls++
-			w.Header().Set("Retry-After", header)
-			w.WriteHeader(429)
-		}))
-		_, until, err := lookup(t.Context(), h.Client(), h.URL, netip.MustParseAddr("8.8.8.8"), func() time.Time { return now })
-		h.Close()
+			return 429, http.Header{"Retry-After": {header}}, ""
+		})
+		_, until, err := lookup(t.Context(), hc, "http://rep.test", netip.MustParseAddr("8.8.8.8"), func() time.Time { return now })
 		want := now.Add(2 * time.Hour)
 		if header == "bad" {
 			want = now.Add(time.Hour)
 		}
 		if err == nil || calls != 1 || !until.Equal(want) {
-			t.Fatalf("429: %d %v %v", calls, until, err)
+			t.Fatalf("429 (%s): calls=%d until=%v err=%v", header, calls, until, err)
 		}
 	}
 	calls := 0
-	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(503) }))
-	defer h.Close()
-	_, _, err := lookup(t.Context(), h.Client(), h.URL, netip.MustParseAddr("8.8.8.8"), time.Now)
-	if err == nil || calls != 2 {
+	hc := memClient(func(*http.Request) (int, http.Header, string) { calls++; return 503, nil, "" })
+	if _, _, err := lookup(t.Context(), hc, "http://rep.test", netip.MustParseAddr("8.8.8.8"), time.Now); err == nil || calls != 2 {
 		t.Fatalf("503 calls=%d err=%v", calls, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := lookup(ctx, h.Client(), h.URL, netip.MustParseAddr("8.8.8.8"), time.Now); err == nil {
+	if _, _, err := lookup(ctx, hc, "http://rep.test", netip.MustParseAddr("8.8.8.8"), time.Now); err == nil {
 		t.Fatal("cancel ignored")
 	}
 }

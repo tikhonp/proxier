@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,10 +18,9 @@ import (
 )
 
 const (
-	// CeremonyTTL is how long a passkey prompt may stay open.
 	CeremonyTTL    = 5 * time.Minute
 	maxCeremonies  = 64
-	MaxPasskeyName = 64 // characters
+	MaxPasskeyName = 64
 )
 
 var (
@@ -33,36 +31,31 @@ var (
 	ErrNoPasskey       = errors.New("auth: no such passkey")
 )
 
-// ceremony is a passkey prompt between its options and the browser's answer.
 type ceremony struct {
-	session int64 // adding a passkey: the session that asked; 0 when signing in
+	session int64 // >0 when registering; 0 when signing in
 	name    string
 	data    webauthn.SessionData
 }
 
-// Passkey is one passkey as Settings → Security lists it.
+// Passkey is a stored WebAuthn credential.
 type Passkey struct {
-	ID         int64
-	Name       string
-	CreatedAt  db.Time
-	LastUsedAt db.Time // zero: never used
-	Synced     bool    // kept in a password manager or a platform keychain
+	ID         int64   `db:"id"`
+	Name       string  `db:"name"`
+	CreatedAt  db.Time `db:"created_at"`
+	LastUsedAt db.Time `db:"last_used_at"`
+	Synced     bool    `db:"-"`
 }
 
-// EnablePasskeys makes the base URL the relying party: its host is the RP ID
-// and its origin the only one a passkey answer may come from. Without it the
-// passkey methods return ErrPasskeysOff.
+// EnablePasskeys configures base as the WebAuthn relying party.
 func (s *Service) EnablePasskeys(base *url.URL) error {
-	sel := protocol.AuthenticatorSelection{
-		ResidentKey:        protocol.ResidentKeyRequirementRequired,
-		RequireResidentKey: protocol.ResidentKeyRequired(),
-		// A passkey signs in alone, so the device must check who holds it.
-		UserVerification: protocol.VerificationRequired,
-	}
 	rp, err := webauthn.New(&webauthn.Config{
 		RPID: base.Hostname(), RPDisplayName: "Proxier",
-		RPOrigins:              []string{base.Scheme + "://" + base.Host},
-		AuthenticatorSelection: sel,
+		RPOrigins: []string{base.Scheme + "://" + base.Host},
+		AuthenticatorSelection: protocol.AuthenticatorSelection{
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			UserVerification:   protocol.VerificationRequired,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("auth: passkeys: %w", err)
@@ -71,7 +64,7 @@ func (s *Service) EnablePasskeys(base *url.URL) error {
 	return nil
 }
 
-// PasskeysOn reports whether EnablePasskeys ran.
+// PasskeysOn reports whether passkeys are enabled.
 func (s *Service) PasskeysOn() bool { return s.rp != nil }
 
 type webauthnUser struct {
@@ -86,23 +79,17 @@ func (u webauthnUser) WebAuthnName() string                       { return u.nam
 func (u webauthnUser) WebAuthnDisplayName() string                { return u.name }
 func (u webauthnUser) WebAuthnCredentials() []webauthn.Credential { return u.creds }
 
-// webauthnUser loads the member whose column col equals key, with their
-// passkeys, or ErrNoMember (for a removed member too).
 func (s *Service) webauthnUser(ctx context.Context, col string, key any) (webauthnUser, error) {
-	var a struct {
+	a, err := db.Get[struct {
 		Member   int64  `db:"id"`
 		Username string `db:"username"`
 		ID       []byte `db:"webauthn_user_id"`
-	}
-	err := sqlx.GetContext(ctx, s.db.R, &a, `SELECT id, username, webauthn_user_id FROM members WHERE `+col+` = ? AND removed_at IS NULL`, key)
-	if errors.Is(err, sql.ErrNoRows) {
-		return webauthnUser{}, ErrNoMember
-	}
+	}](ctx, s.db.R, `SELECT id, username, webauthn_user_id FROM members WHERE `+col+` = ? AND removed_at IS NULL`, key)
 	if err != nil {
-		return webauthnUser{}, err
+		return webauthnUser{}, mapNoMember(err)
 	}
-	var rows []string
-	if err := sqlx.SelectContext(ctx, s.db.R, &rows, `SELECT credential FROM passkeys WHERE member_id = ? ORDER BY id`, a.Member); err != nil {
+	rows, err := db.Select[string](ctx, s.db.R, `SELECT credential FROM passkeys WHERE member_id = ? ORDER BY id`, a.Member)
+	if err != nil {
 		return webauthnUser{}, err
 	}
 	u := webauthnUser{member: a.Member, id: a.ID, name: a.Username, creds: make([]webauthn.Credential, len(rows))}
@@ -114,15 +101,12 @@ func (s *Service) webauthnUser(ctx context.Context, col string, key any) (webaut
 	return u, nil
 }
 
-// BeginPasskey checks the password and returns the options for
-// navigator.credentials.create and the token FinishPasskey takes them back
-// with. Only the session that asked can finish.
+// BeginPasskey verifies password and starts a registration ceremony for sess.
 func (s *Service) BeginPasskey(ctx context.Context, sess Session, name, password string) (options []byte, token string, err error) {
 	if s.rp == nil {
 		return nil, "", ErrPasskeysOff
 	}
-	name = strings.TrimSpace(name)
-	if name == "" || utf8.RuneCountInString(name) > MaxPasskeyName {
+	if name = strings.TrimSpace(name); name == "" || utf8.RuneCountInString(name) > MaxPasskeyName {
 		return nil, "", ErrPasskeyName
 	}
 	if err := s.checkCurrentPassword(ctx, sess.MemberID, password); err != nil {
@@ -147,7 +131,7 @@ func (s *Service) BeginPasskey(ctx context.Context, sess Session, name, password
 	return options, s.ceremonies.put(s.Now(), ceremony{session: sess.ID, name: name, data: *data}), nil
 }
 
-// FinishPasskey checks the browser's answer and stores the passkey.
+// FinishPasskey verifies the browser's registration response and saves the passkey.
 func (s *Service) FinishPasskey(ctx context.Context, sess Session, token string, body []byte) error {
 	if s.rp == nil {
 		return ErrPasskeysOff
@@ -173,14 +157,12 @@ func (s *Service) FinishPasskey(ctx context.Context, sess Session, token string,
 		return err
 	}
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		var n int
-		if err := sqlx.GetContext(ctx, tx, &n, `SELECT COUNT(*) FROM passkeys WHERE credential_id = ?`, cred.ID); err != nil {
+		if dup, err := db.Exists(ctx, tx, `SELECT COUNT(*) FROM passkeys WHERE credential_id = ?`, cred.ID); err != nil {
 			return err
-		}
-		if n > 0 {
+		} else if dup {
 			return s.rejected("add", errors.New("already added"))
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO passkeys (member_id, credential_id, name, credential, created_at) VALUES (?, ?, ?, ?, ?)`,
+		if err := db.Exec(ctx, tx, `INSERT INTO passkeys (member_id, credential_id, name, credential, created_at) VALUES (?, ?, ?, ?, ?)`,
 			sess.MemberID, cred.ID, c.name, string(raw), s.now()); err != nil {
 			return err
 		}
@@ -188,10 +170,7 @@ func (s *Service) FinishPasskey(ctx context.Context, sess Session, token string,
 	})
 }
 
-// BeginPasskeySignIn returns the options for navigator.credentials.get and
-// the token FinishPasskeySignIn takes them back with. It names no passkey or
-// member: the browser offers the ones it holds for this site, and the answer's
-// user handle says whose it is.
+// BeginPasskeySignIn starts a discoverable passkey sign-in ceremony.
 func (s *Service) BeginPasskeySignIn() (options []byte, token string, err error) {
 	if s.rp == nil {
 		return nil, "", ErrPasskeysOff
@@ -206,10 +185,7 @@ func (s *Service) BeginPasskeySignIn() (options []byte, token string, err error)
 	return options, s.ceremonies.put(s.Now(), ceremony{data: *data}), nil
 }
 
-// FinishPasskeySignIn checks the lockout, then the passkey, and creates a
-// session. It returns *LockedError, ErrCeremonyExpired, or ErrPasskeyRejected
-// (unknown or removed passkey, bad signature, no user verification, a
-// signature counter that went back), which is a failed attempt.
+// FinishPasskeySignIn validates the passkey assertion, checks lockout, and creates a session.
 func (s *Service) FinishPasskeySignIn(ctx context.Context, token string, body []byte, ip, userAgent string) (SignInResult, error) {
 	if s.rp == nil {
 		return SignInResult{}, ErrPasskeysOff
@@ -223,7 +199,7 @@ func (s *Service) FinishPasskeySignIn(ctx context.Context, token string, body []
 	if !ok || c.session != 0 {
 		return SignInResult{}, ErrCeremonyExpired
 	}
-	var user webauthnUser // whose passkey it is, once the user handle names a member
+	var user webauthnUser
 	reject := func(cause error) (SignInResult, error) {
 		s.Log.Info("passkey sign-in refused", "ip", ip, "error", cause)
 		if err := s.fail(ctx, rules, start, ip, user.member, map[string]any{"stage": "passkey"}); err != nil {
@@ -246,20 +222,20 @@ func (s *Service) FinishPasskeySignIn(ctx context.Context, token string, body []
 		return reject(err)
 	}
 	if cred.Authenticator.CloneWarning {
-		return reject(errors.New("the signature counter went back: the passkey may be cloned"))
+		return reject(errors.New("signature counter went back"))
 	}
 	raw, err := json.Marshal(cred)
 	if err != nil {
 		return SignInResult{}, err
 	}
-	errRemoved := errors.New("the passkey was removed meanwhile")
+	errRemoved := errors.New("passkey removed")
 	var res SignInResult
 	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		r, err := tx.ExecContext(ctx, `UPDATE passkeys SET credential = ?, last_used_at = ? WHERE credential_id = ? AND member_id = ?`, string(raw), s.now(), cred.ID, user.member)
+		ok, err := db.ExecChanged(ctx, tx, `UPDATE passkeys SET credential = ?, last_used_at = ? WHERE credential_id = ? AND member_id = ?`, string(raw), s.now(), cred.ID, user.member)
 		if err != nil {
 			return err
 		}
-		if n, _ := r.RowsAffected(); n == 0 {
+		if !ok {
 			return errRemoved
 		}
 		res, err = s.createSessionTx(ctx, tx, user.member, ip, userAgent, MethodPasskey)
@@ -278,14 +254,11 @@ func (s *Service) rejected(what string, cause error) error {
 
 // Passkeys lists a member's passkeys, oldest first.
 func (s *Service) Passkeys(ctx context.Context, memberID int64) ([]Passkey, error) {
-	var rows []struct {
-		ID         int64    `db:"id"`
-		Name       string   `db:"name"`
-		Credential string   `db:"credential"`
-		CreatedAt  db.Time  `db:"created_at"`
-		LastUsedAt *db.Time `db:"last_used_at"`
-	}
-	if err := sqlx.SelectContext(ctx, s.db.R, &rows, `SELECT id, name, credential, created_at, last_used_at FROM passkeys WHERE member_id = ? ORDER BY id`, memberID); err != nil {
+	rows, err := db.Select[struct {
+		Passkey
+		Credential string `db:"credential"`
+	}](ctx, s.db.R, `SELECT id, name, credential, created_at, last_used_at FROM passkeys WHERE member_id = ? ORDER BY id`, memberID)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]Passkey, len(rows))
@@ -294,38 +267,31 @@ func (s *Service) Passkeys(ctx context.Context, memberID int64) ([]Passkey, erro
 		if err := json.Unmarshal([]byte(r.Credential), &c); err != nil {
 			return nil, fmt.Errorf("auth: passkey %d: %w", r.ID, err)
 		}
-		out[i] = Passkey{ID: r.ID, Name: r.Name, CreatedAt: r.CreatedAt, Synced: c.Flags.BackupState}
-		if r.LastUsedAt != nil {
-			out[i].LastUsedAt = *r.LastUsedAt
-		}
+		r.Passkey.Synced = c.Flags.BackupState
+		out[i] = r.Passkey
 	}
 	return out, nil
 }
 
-// HasPasskeys reports whether the sign-in page offers a passkey: whether any
-// member has one, since the page doesn't know who is signing in.
+// HasPasskeys reports whether any member has a passkey.
 func (s *Service) HasPasskeys(ctx context.Context) (bool, error) {
-	var n int
-	err := sqlx.GetContext(ctx, s.db.R, &n, `SELECT COUNT(*) FROM passkeys`)
-	return n > 0, err
+	return db.Exists(ctx, s.db.R, `SELECT COUNT(*) FROM passkeys`)
 }
 
-// RemovePasskey removes one of the member's passkeys; it needs their current
-// password.
+// RemovePasskey deletes a passkey after verifying the member's password.
 func (s *Service) RemovePasskey(ctx context.Context, memberID, id int64, password string) error {
 	if err := s.checkCurrentPassword(ctx, memberID, password); err != nil {
 		return err
 	}
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		var name string
-		err := sqlx.GetContext(ctx, tx, &name, `SELECT name FROM passkeys WHERE id = ? AND member_id = ?`, id, memberID)
-		if errors.Is(err, sql.ErrNoRows) {
+		name, err := db.Get[string](ctx, tx, `SELECT name FROM passkeys WHERE id = ? AND member_id = ?`, id, memberID)
+		if errors.Is(err, db.ErrNotFound) {
 			return ErrNoPasskey
 		}
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM passkeys WHERE id = ?`, id); err != nil {
+		if err := db.Exec(ctx, tx, `DELETE FROM passkeys WHERE id = ?`, id); err != nil {
 			return err
 		}
 		return s.record(ctx, tx, "auth.passkey_removed", events.MemberActor(memberID), MemberSubject(memberID), map[string]any{"name": name})

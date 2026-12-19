@@ -1,8 +1,5 @@
-// Package socks is discovery's per-run SOCKS5 listener: Chromium visits a
-// site through it, and every connection it relays goes out through a
-// server's endpoint (docs/processes/routing/domain-discovery.md, step 3.1).
-// Chrome can't authenticate to a SOCKS proxy, so the only check is the
-// peer's address: the listener accepts the Chromium host and nothing else.
+// Package socks is discovery's per-run SOCKS5 listener relaying Chromium connections
+// through a server dialer while allowing only the Chromium peer IP.
 package socks
 
 import (
@@ -13,32 +10,33 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 )
 
-// handshakeTimeout bounds the greeting and the request of a connection.
-const handshakeTimeout = 10 * time.Second
+const (
+	handshakeTimeout = 10 * time.Second
+	repOK            = 0
+	repFailure       = 1
+	repRefused       = 5
+	repCommand       = 7
+	repAddressType   = 8
+)
 
-// Server is a running listener.
 type Server struct {
 	ln     net.Listener
 	allow  netip.Addr
 	dial   func(ctx context.Context, network, addr string) (net.Conn, error)
 	ctx    context.Context
 	cancel context.CancelFunc
-
-	mu    sync.Mutex
-	conns map[net.Conn]bool
-	wg    sync.WaitGroup
-	once  sync.Once
+	mu     sync.Mutex
+	conns  map[net.Conn]bool
+	wg     sync.WaitGroup
+	once   sync.Once
 }
 
-// Listen serves SOCKS5 CONNECT on the local address that routes to peer
-// ("chromium:9222" or "10.89.251.3:9222"), on a random port, accepting
-// only peer's IP and relaying every connection through dial. Names are
-// passed to dial as they came, so they resolve at the far end.
 func Listen(ctx context.Context, peer string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (*Server, error) {
 	host, port, err := net.SplitHostPort(peer)
 	if err != nil {
@@ -49,8 +47,6 @@ func Listen(ctx context.Context, peer string, dial func(ctx context.Context, net
 		return nil, fmt.Errorf("socks: resolve %s: %w", host, err)
 	}
 	allow := ips[0].Unmap()
-	// A UDP "connection" sends nothing: it only asks the kernel which local
-	// address routes to the peer.
 	probe, err := net.Dial("udp", net.JoinHostPort(allow.String(), port))
 	if err != nil {
 		return nil, fmt.Errorf("socks: no route to %s: %w", peer, err)
@@ -63,15 +59,12 @@ func Listen(ctx context.Context, peer string, dial func(ctx context.Context, net
 	}
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	s := &Server{ln: ln, allow: allow, dial: dial, ctx: sctx, cancel: cancel, conns: map[net.Conn]bool{}}
-	s.wg.Add(1)
-	go s.serve()
+	s.wg.Go(s.serve)
 	return s, nil
 }
 
-// URL is the proxy URL Chromium is given: socks5://<ip>:<port>.
 func (s *Server) URL() string { return "socks5://" + s.ln.Addr().String() }
 
-// Close stops the listener and ends every relayed connection.
 func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
@@ -106,41 +99,24 @@ func (s *Server) untrack(c net.Conn) {
 }
 
 func (s *Server) serve() {
-	defer s.wg.Done()
 	for {
 		c, err := s.ln.Accept()
 		if err != nil {
 			return
 		}
-		ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
-		if err != nil || ap.Addr().Unmap() != s.allow || !s.track(c) {
+		if ap, err := netip.ParseAddrPort(c.RemoteAddr().String()); err != nil || ap.Addr().Unmap() != s.allow || !s.track(c) {
 			_ = c.Close()
 			continue
 		}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			defer s.untrack(c)
-			s.handle(c)
-		}()
+		s.wg.Go(func() { defer s.untrack(c); s.handle(c) })
 	}
 }
-
-// The replies of RFC 1928.
-const (
-	repOK          = 0
-	repFailure     = 1
-	repRefused     = 5
-	repCommand     = 7
-	repAddressType = 8
-)
 
 func (s *Server) handle(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
 	addr, err := request(c)
 	if err != nil {
-		var re replyError
-		if errors.As(err, &re) {
+		if re, ok := errors.AsType[replyError](err); ok {
 			_ = reply(c, byte(re))
 		}
 		return
@@ -158,51 +134,49 @@ func (s *Server) handle(c net.Conn) {
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
-	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
 	pipe := func(dst, src net.Conn) {
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
-		done <- struct{}{}
 	}
-	go pipe(up, c)
-	go pipe(c, up)
-	<-done
-	<-done
+	wg.Go(func() { pipe(up, c) })
+	wg.Go(func() { pipe(c, up) })
+	wg.Wait()
 }
 
 type replyError byte
 
 func (e replyError) Error() string { return "socks: reply " + strconv.Itoa(int(e)) }
 
-// request reads the greeting (no authentication) and a CONNECT request, and
-// returns its address as host:port.
+func readBytes(c net.Conn, n int) ([]byte, error) {
+	b := make([]byte, n)
+	_, err := io.ReadFull(c, b)
+	return b, err
+}
+
 func request(c net.Conn) (string, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+	hdr, err := readBytes(c, 2)
+	if err != nil {
 		return "", err
 	}
 	if hdr[0] != 5 {
 		return "", errors.New("socks: not SOCKS5")
 	}
-	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(c, methods); err != nil {
+	methods, err := readBytes(c, int(hdr[1]))
+	if err != nil {
 		return "", err
 	}
-	ok := false
-	for _, m := range methods {
-		ok = ok || m == 0
-	}
-	if !ok {
+	if !slices.Contains(methods, 0) {
 		_, _ = c.Write([]byte{5, 0xff})
-		return "", errors.New("socks: the client needs authentication")
+		return "", errors.New("socks: client needs authentication")
 	}
 	if _, err := c.Write([]byte{5, 0}); err != nil {
 		return "", err
 	}
-	var req [4]byte
-	if _, err := io.ReadFull(c, req[:]); err != nil {
+	req, err := readBytes(c, 4)
+	if err != nil {
 		return "", err
 	}
 	if req[0] != 5 {
@@ -211,30 +185,31 @@ func request(c net.Conn) (string, error) {
 	var host string
 	switch req[3] {
 	case 1, 4:
-		b := make([]byte, 4)
+		n := 4
 		if req[3] == 4 {
-			b = make([]byte, 16)
+			n = 16
 		}
-		if _, err := io.ReadFull(c, b); err != nil {
+		b, err := readBytes(c, n)
+		if err != nil {
 			return "", err
 		}
 		a, _ := netip.AddrFromSlice(b)
 		host = a.String()
 	case 3:
-		var n [1]byte
-		if _, err := io.ReadFull(c, n[:]); err != nil {
+		ln, err := readBytes(c, 1)
+		if err != nil {
 			return "", err
 		}
-		b := make([]byte, n[0])
-		if _, err := io.ReadFull(c, b); err != nil {
+		b, err := readBytes(c, int(ln[0]))
+		if err != nil {
 			return "", err
 		}
 		host = string(b)
 	default:
 		return "", replyError(repAddressType)
 	}
-	var p [2]byte
-	if _, err := io.ReadFull(c, p[:]); err != nil {
+	p, err := readBytes(c, 2)
+	if err != nil {
 		return "", err
 	}
 	if req[1] != 1 {
@@ -243,10 +218,9 @@ func request(c net.Conn) (string, error) {
 	if host == "" {
 		return "", replyError(repFailure)
 	}
-	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(p[:])))), nil
+	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(p)))), nil
 }
 
-// reply answers a request; the bound address is not meaningful here.
 func reply(c net.Conn, code byte) error {
 	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
 	return err

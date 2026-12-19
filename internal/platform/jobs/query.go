@@ -1,11 +1,12 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -17,73 +18,49 @@ import (
 // Job is a stored job, for the UI.
 type Job struct {
 	Info
-	State                State
-	Payload              json.RawMessage
-	Merged               int
-	RunAfter             db.Time
-	CreatedAt, StartedAt db.Time
-	FinishedAt           db.Time
-	Error, ErrorStep     string
-	CancelRequestedBy    string
-	CancelRequestedAt    db.Time
-	LogLines, LogDropped int
-	Quiet                bool
+	State             State           `db:"state"`
+	Payload           json.RawMessage `db:"-"`
+	Merged            int             `db:"merged"`
+	RunAfter          db.Time         `db:"run_after"`
+	CreatedAt         db.Time         `db:"created_at"`
+	StartedAt         db.Time         `db:"started_at"`
+	FinishedAt        db.Time         `db:"finished_at"`
+	Error             string          `db:"error"`
+	ErrorStep         string          `db:"error_step"`
+	CancelRequestedBy string          `db:"cancel_requested_by"`
+	CancelRequestedAt db.Time         `db:"cancel_requested_at"`
+	LogLines          int             `db:"log_lines"`
+	LogDropped        int             `db:"log_dropped"`
+	Quiet             bool            `db:"quiet"`
 }
 
 type jobRow struct {
-	ID                int64          `db:"id"`
-	Queue             string         `db:"queue"`
-	Type              string         `db:"type"`
-	ResourceKey       string         `db:"resource_key"`
-	SubjectType       string         `db:"subject_type"`
-	SubjectID         string         `db:"subject_id"`
-	State             string         `db:"state"`
-	Payload           string         `db:"payload"`
-	Secrets           []byte         `db:"secrets"`
-	Quiet             bool           `db:"quiet"`
-	Merged            int            `db:"merged"`
-	Attempt           int            `db:"attempt"`
-	MaxAttempts       int            `db:"max_attempts"`
-	RunAfter          db.Time        `db:"run_after"`
-	BootID            string         `db:"boot_id"`
-	CancelRequestedAt db.Time        `db:"cancel_requested_at"`
-	CancelRequestedBy sql.NullString `db:"cancel_requested_by"`
-	CreatedBy         string         `db:"created_by"`
-	RetryOf           sql.NullInt64  `db:"retry_of"`
-	CreatedAt         db.Time        `db:"created_at"`
-	StartedAt         db.Time        `db:"started_at"`
-	FinishedAt        db.Time        `db:"finished_at"`
-	Error             string         `db:"error"`
-	ErrorStep         string         `db:"error_step"`
-	LogLines          int            `db:"log_lines"`
-	LogDropped        int            `db:"log_dropped"`
+	Job
+	CoalescingKey string `db:"coalescing_key"`
+	SubjectType   string `db:"subject_type"`
+	SubjectID     string `db:"subject_id"`
+	PayloadText   string `db:"payload"`
+	Secrets       []byte `db:"secrets"`
 }
 
-const jobColumns = `id, queue, type, resource_key, subject_type, subject_id, state, payload, secrets, quiet, merged,
-	attempt, max_attempts, run_after, boot_id, cancel_requested_at, cancel_requested_by, created_by, retry_of,
+const jobColumns = `id, queue, type, resource_key, coalescing_key, subject_type, subject_id, state, payload, secrets,
+	quiet, merged, attempt, max_attempts, run_after, cancel_requested_at,
+	COALESCE(cancel_requested_by, '') AS cancel_requested_by, created_by, COALESCE(retry_of, 0) AS retry_of,
 	created_at, started_at, finished_at, error, error_step, log_lines, log_dropped`
 
-func (r jobRow) info() Info {
-	return Info{
-		ID: r.ID, Type: r.Type, Queue: Queue(r.Queue), Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
-		ResourceKey: r.ResourceKey, Subject: events.Subject{Type: r.SubjectType, ID: r.SubjectID},
-		CreatedBy: r.CreatedBy, RetryOf: r.RetryOf.Int64, RawPayload: json.RawMessage(r.Payload),
-	}
+func (r jobRow) job() Job {
+	j := r.Job
+	j.Subject = events.Subject{Type: r.SubjectType, ID: r.SubjectID}
+	j.RawPayload = json.RawMessage(r.PayloadText)
+	j.Payload = j.RawPayload
+	return j
 }
 
-func (r jobRow) job() Job {
-	return Job{
-		Info: r.info(), State: State(r.State), Payload: json.RawMessage(r.Payload), Merged: r.Merged,
-		RunAfter: r.RunAfter, CreatedAt: r.CreatedAt, StartedAt: r.StartedAt, FinishedAt: r.FinishedAt,
-		Error: r.Error, ErrorStep: r.ErrorStep, CancelRequestedBy: r.CancelRequestedBy.String,
-		CancelRequestedAt: r.CancelRequestedAt, LogLines: r.LogLines, LogDropped: r.LogDropped, Quiet: r.Quiet,
-	}
-}
+func (r jobRow) info() Info { return r.job().Info }
 
 func getRow(ctx context.Context, q sqlx.QueryerContext, id int64) (jobRow, error) {
-	var r jobRow
-	err := sqlx.GetContext(ctx, q, &r, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
+	r, err := db.Get[jobRow](ctx, q, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id)
+	if errors.Is(err, db.ErrNotFound) {
 		return r, ErrNotFound
 	}
 	return r, err
@@ -92,10 +69,7 @@ func getRow(ctx context.Context, q sqlx.QueryerContext, id int64) (jobRow, error
 // Job reads one job.
 func (s *System) Job(ctx context.Context, id int64) (Job, error) {
 	r, err := getRow(ctx, s.d.R, id)
-	if err != nil {
-		return Job{}, err
-	}
-	return r.job(), nil
+	return r.job(), err
 }
 
 // Filter narrows List.
@@ -104,8 +78,8 @@ type Filter struct {
 	Type       string
 	Subject    events.Subject
 	HideChecks bool
-	Own        *events.Own // nil: everyone's; the actor is created_by
-	Before     int64       // id cursor: jobs older than this id
+	Own        *events.Own
+	Before     int64
 	Limit      int
 }
 
@@ -114,44 +88,33 @@ func (s *System) List(ctx context.Context, f Filter) ([]Job, error) {
 	var where []string
 	var args []any
 	if len(f.States) > 0 {
-		in := make([]string, len(f.States))
-		for i, st := range f.States {
-			in[i] = "?"
+		where = append(where, "state IN ("+placeholders(len(f.States))+")")
+		for _, st := range f.States {
 			args = append(args, string(st))
 		}
-		where = append(where, "state IN ("+strings.Join(in, ",")+")")
 	}
 	if f.Type != "" {
-		where = append(where, "type = ?")
-		args = append(args, f.Type)
+		where, args = append(where, "type = ?"), append(args, f.Type)
 	}
 	if f.Subject.Type != "" {
-		where = append(where, "subject_type = ? AND subject_id = ?")
-		args = append(args, f.Subject.Type, f.Subject.ID)
+		where, args = append(where, "subject_type = ? AND subject_id = ?"), append(args, f.Subject.Type, f.Subject.ID)
 	}
 	if f.HideChecks {
 		where = append(where, "quiet = 0")
 	}
 	if f.Before > 0 {
-		where = append(where, "id < ?")
-		args = append(args, f.Before)
+		where, args = append(where, "id < ?"), append(args, f.Before)
 	}
 	if f.Own != nil {
 		cond, a := f.Own.Where("created_by")
-		where = append(where, cond)
-		args = append(args, a...)
-	}
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
+		where, args = append(where, cond), append(args, a...)
 	}
 	q := `SELECT ` + jobColumns + ` FROM jobs`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY id DESC LIMIT ?"
-	var rows []jobRow
-	if err := s.d.R.SelectContext(ctx, &rows, q, append(args, limit)...); err != nil {
+	rows, err := db.Select[jobRow](ctx, s.d.R, q+" ORDER BY id DESC LIMIT ?", append(args, cmp.Or(f.Limit, 50))...)
+	if err != nil {
 		return nil, fmt.Errorf("jobs: list: %w", err)
 	}
 	out := make([]Job, len(rows))
@@ -161,49 +124,26 @@ func (s *System) List(ctx context.Context, f Filter) ([]Job, error) {
 	return out, nil
 }
 
-// StepState is one step of a job as the UI shows it.
+// StepState is one step of a job.
 type StepState struct {
-	Name, State, Error    string
-	Attempt               int
-	StartedAt, FinishedAt db.Time
-	CarriedFrom           int64
+	Name        string  `db:"name"`
+	State       string  `db:"state"`
+	Error       string  `db:"error"`
+	Attempt     int     `db:"attempt"`
+	StartedAt   db.Time `db:"started_at"`
+	FinishedAt  db.Time `db:"finished_at"`
+	CarriedFrom int64   `db:"carried_from"`
 }
 
 // Steps lists a job's steps in order.
 func (s *System) Steps(ctx context.Context, id int64) ([]StepState, error) {
-	var rows []struct {
-		Name        string        `db:"name"`
-		State       string        `db:"state"`
-		Error       string        `db:"error"`
-		Attempt     int           `db:"attempt"`
-		StartedAt   db.Time       `db:"started_at"`
-		FinishedAt  db.Time       `db:"finished_at"`
-		CarriedFrom sql.NullInt64 `db:"carried_from"`
-	}
-	if err := s.d.R.SelectContext(ctx, &rows, `
-		SELECT name, state, error, attempt, started_at, finished_at, carried_from
-		FROM job_steps WHERE job_id = ? ORDER BY idx`, id); err != nil {
-		return nil, err
-	}
-	out := make([]StepState, len(rows))
-	for i, r := range rows {
-		out[i] = StepState{r.Name, r.State, r.Error, r.Attempt, r.StartedAt, r.FinishedAt, r.CarriedFrom.Int64}
-	}
-	return out, nil
+	return db.Select[StepState](ctx, s.d.R, `
+		SELECT name, state, error, attempt, started_at, finished_at, COALESCE(carried_from, 0) AS carried_from
+		FROM job_steps WHERE job_id = ? ORDER BY idx`, id)
 }
 
 // LogLine is one stored line.
 type LogLine struct {
-	ID      int64
-	Seq     int
-	Time    db.Time
-	Level   string
-	Step    string
-	Attempt int
-	Text    string
-}
-
-type logRow struct {
 	ID      int64   `db:"id"`
 	Seq     int     `db:"seq"`
 	Time    db.Time `db:"time"`
@@ -213,133 +153,83 @@ type logRow struct {
 	Text    string  `db:"text"`
 }
 
-// LogAfter returns up to limit lines with an id above afterLineID, oldest
-// first. The marker shows only once something was dropped.
+const logSelect = `SELECT l.id, l.seq, l.time, l.level, l.step, l.attempt, l.text
+	FROM job_log_lines l JOIN jobs j ON j.id = l.job_id
+	WHERE l.job_id = ? AND (l.level != 'marker' OR j.log_dropped > 0)`
+
+// LogAfter returns up to limit lines after afterLineID, oldest first.
 func (s *System) LogAfter(ctx context.Context, id, afterLineID int64, limit int) ([]LogLine, error) {
-	var rows []logRow
-	if err := s.d.R.SelectContext(ctx, &rows, `
-		SELECT l.id, l.seq, l.time, l.level, l.step, l.attempt, l.text
-		FROM job_log_lines l JOIN jobs j ON j.id = l.job_id
-		WHERE l.job_id = ? AND l.id > ? AND (l.level != 'marker' OR j.log_dropped > 0)
-		ORDER BY l.id LIMIT ?`, id, afterLineID, limit); err != nil {
-		return nil, err
-	}
-	return toLines(rows), nil
+	return db.Select[LogLine](ctx, s.d.R, logSelect+` AND l.id > ? ORDER BY l.id LIMIT ?`, id, afterLineID, limit)
 }
 
 // LogTail returns the last limit lines, oldest first.
 func (s *System) LogTail(ctx context.Context, id int64, limit int) ([]LogLine, error) {
-	var rows []logRow
-	if err := s.d.R.SelectContext(ctx, &rows, `
-		SELECT * FROM (
-			SELECT l.id, l.seq, l.time, l.level, l.step, l.attempt, l.text
-			FROM job_log_lines l JOIN jobs j ON j.id = l.job_id
-			WHERE l.job_id = ? AND (l.level != 'marker' OR j.log_dropped > 0)
-			ORDER BY l.id DESC LIMIT ?) ORDER BY id`, id, limit); err != nil {
-		return nil, err
-	}
-	return toLines(rows), nil
+	return db.Select[LogLine](ctx, s.d.R, `SELECT * FROM (`+logSelect+` ORDER BY l.id DESC LIMIT ?) ORDER BY id`, id, limit)
 }
 
-func toLines(rows []logRow) []LogLine {
-	out := make([]LogLine, len(rows))
-	for i, r := range rows {
-		out[i] = LogLine(r)
-	}
-	return out
-}
-
-// HeaderCounts feeds the header jobs cell: jobs running now, and jobs that
-// failed after seenAt (every failed one when seenAt is zero), of own's jobs
-// (nil: everyone's).
+// HeaderCounts returns running jobs and jobs failed since seenAt for own.
 func (s *System) HeaderCounts(ctx context.Context, seenAt db.Time, own *events.Own) (running, failedSince int, err error) {
 	cond, args := own.Where("created_by")
-	if err = s.d.R.GetContext(ctx, &running, `SELECT count(*) FROM jobs WHERE state = 'running' AND `+cond, args...); err != nil {
+	if running, err = db.Count(ctx, s.d.R, `SELECT count(*) FROM jobs WHERE state = 'running' AND `+cond, args...); err != nil {
 		return
 	}
-	err = s.d.R.GetContext(ctx, &failedSince, `
-		SELECT count(*) FROM jobs WHERE state = 'failed' AND (? IS NULL OR finished_at > ?) AND `+cond, append([]any{seenAt, seenAt}, args...)...)
+	failedSince, err = db.Count(ctx, s.d.R, `
+		SELECT count(*) FROM jobs WHERE state = 'failed' AND (? IS NULL OR finished_at > ?) AND `+cond,
+		append([]any{seenAt, seenAt}, args...)...)
 	return
 }
 
-// SeenAt is when the member last opened the Jobs page; zero if never.
+// SeenAt returns when memberID last opened the Jobs page.
 func (s *System) SeenAt(ctx context.Context, memberID int64) (db.Time, error) {
-	var t db.Time
-	err := s.d.R.GetContext(ctx, &t, `SELECT jobs_seen_at FROM members WHERE id = ?`, memberID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return db.Time{}, nil
-	}
+	t, _, err := db.GetOpt[db.Time](ctx, s.d.R, `SELECT jobs_seen_at FROM members WHERE id = ?`, memberID)
 	return t, err
 }
 
-// MarkSeen records that the member looked at the Jobs page.
+// MarkSeen records that memberID viewed the Jobs page.
 func (s *System) MarkSeen(ctx context.Context, memberID int64) error {
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE members SET jobs_seen_at = ? WHERE id = ?`, s.now(), memberID)
-		return err
+		return db.Exec(ctx, tx, `UPDATE members SET jobs_seen_at = ? WHERE id = ?`, s.now(), memberID)
 	})
 }
 
-// Types lists the registered job types, sorted, for the Jobs page's filter.
+// Types lists the registered job types, sorted.
 func (s *System) Types() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.types))
-	for n := range s.types {
-		out = append(out, n)
-	}
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(s.types))
 }
 
-// TypeInfo says what the Jobs page needs to know about a type.
+// TypeInfo looks up a registered job type.
 func (s *System) TypeInfo(name string) (Type, bool) { return s.typeOf(name) }
 
-// Busy reports whether a job holding the resource key is running now. Queued
-// jobs do not count: a delayed check must not wait for work that has not
-// started.
-func (s *System) Busy(ctx context.Context, key string) (bool, error) {
-	return s.BusyExcept(ctx, key)
-}
+// Busy reports whether a job holding key is running now.
+func (s *System) Busy(ctx context.Context, key string) (bool, error) { return s.BusyExcept(ctx, key) }
 
-// BusyExcept is Busy that does not count running jobs of the given types: the
-// proxy test of a round may start while the same round's self-check, which
-// holds the key, is still reading the server.
+// BusyExcept is Busy ignoring running jobs of types.
 func (s *System) BusyExcept(ctx context.Context, key string, types ...string) (bool, error) {
-	q := `SELECT count(*) FROM jobs WHERE resource_key = ? AND state = 'running'`
-	args := []any{key}
+	q, args := `SELECT count(*) FROM jobs WHERE resource_key = ? AND state = 'running'`, []any{key}
 	if len(types) > 0 {
-		q += ` AND type NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `)`
+		q += ` AND type NOT IN (` + placeholders(len(types)) + `)`
 		for _, t := range types {
 			args = append(args, t)
 		}
 	}
-	var n int
-	if err := s.d.R.GetContext(ctx, &n, q, args...); err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return db.Exists(ctx, s.d.R, q, args...)
 }
 
-// CancelQueued cancels, inside the caller's transaction, every job of a type
-// that has not started and belongs to the subject (a pause cancels the resume
-// job it replaces). It returns how many it cancelled.
+// CancelQueued cancels unstarted queued jobs of typ for subject inside tx.
 func (s *System) CancelQueued(ctx context.Context, tx *sqlx.Tx, typ string, subject events.Subject, by string) (int, error) {
-	var ids []int64
-	if err := tx.SelectContext(ctx, &ids, `
+	ids, err := db.Select[int64](ctx, tx, `
 		SELECT id FROM jobs WHERE type = ? AND subject_type = ? AND subject_id = ? AND state = 'queued' AND attempt = 0`,
-		typ, subject.Type, subject.ID); err != nil {
+		typ, subject.Type, subject.ID)
+	if err != nil {
 		return 0, err
 	}
-	t, ok := s.typeOf(typ)
+	tp := s.typePtr(typ)
 	for _, id := range ids {
 		r, err := getRow(ctx, tx, id)
 		if err != nil {
 			return 0, err
-		}
-		tp := &t
-		if !ok {
-			tp = nil
 		}
 		if err := s.cancelTx(ctx, tx, r.info(), tp, by, "Cancelled by "+by); err != nil {
 			return 0, err
@@ -349,29 +239,15 @@ func (s *System) CancelQueued(ctx context.Context, tx *sqlx.Tx, typ string, subj
 	return len(ids), nil
 }
 
-// Held is a job that holds a resource key and has not ended.
+// Held is an active job holding a resource key.
 type Held struct {
-	ID    int64
-	Type  string
-	State State
+	ID    int64  `db:"id"`
+	Type  string `db:"type"`
+	State State  `db:"state"`
 }
 
-// Holding lists the jobs that hold the resource key and have not ended:
-// queued, running or interrupted, oldest first. Retirement uses it to find
-// what to cancel and what to wait for.
+// Holding lists queued, running or interrupted jobs holding key, oldest first.
 func (s *System) Holding(ctx context.Context, key string) ([]Held, error) {
-	var rows []struct {
-		ID    int64  `db:"id"`
-		Type  string `db:"type"`
-		State string `db:"state"`
-	}
-	if err := s.d.R.SelectContext(ctx, &rows, `
-		SELECT id, type, state FROM jobs WHERE resource_key = ? AND state IN ('queued', 'running', 'interrupted') ORDER BY id`, key); err != nil {
-		return nil, err
-	}
-	out := make([]Held, len(rows))
-	for i, r := range rows {
-		out[i] = Held{ID: r.ID, Type: r.Type, State: State(r.State)}
-	}
-	return out, nil
+	return db.Select[Held](ctx, s.d.R, `
+		SELECT id, type, state FROM jobs WHERE resource_key = ? AND state IN ('queued', 'running', 'interrupted') ORDER BY id`, key)
 }

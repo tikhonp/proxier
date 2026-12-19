@@ -9,17 +9,8 @@ import (
 
 templ sshPage(s ui.Shell, pages []ui.SettingsPage, v sshView) {
 	@ui.SettingsLayout(s, pages, "ssh") {
-		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.ssh") }</h2>
-			<p>{ i18n.T(ctx, "settings.ssh.note") }</p>
-		</div>
-		if v.Saved != "" {
-			<div class="form">
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "ssh.saved."+v.Saved) }
-				}
-			</div>
-		}
+		@setHead(i18n.T(ctx, "settings.ssh"), i18n.T(ctx, "settings.ssh.note"))
+		@savedAlert(v.Saved != "", "ssh.saved."+v.Saved)
 		<section class="set-section" aria-labelledby="ssh-key-h">
 			<div class="pc-title">
 				<h2 id="ssh-key-h">{ i18n.T(ctx, "ssh.key") }</h2>
@@ -51,8 +42,7 @@ templ sshPage(s ui.Shell, pages []ui.SettingsPage, v sshView) {
 		</section>
 		<section class="set-section" aria-labelledby="ssh-personal-h">
 			<div class="pc-title"><h2 id="ssh-personal-h">{ i18n.T(ctx, "ssh.personal") }</h2></div>
-			<form method="post" action="/settings/ssh/personal-keys" class="form">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			@ui.PostForm("/settings/ssh/personal-keys", "form") {
 				<div class="field">
 					<label for="ssh-keys" class="lbl">
 						<span class={ templ.KV("changed", v.KeysChanged) }>{ i18n.T(ctx, "ssh.personal.label") }</span>
@@ -61,16 +51,12 @@ templ sshPage(s ui.Shell, pages []ui.SettingsPage, v sshView) {
 						}
 					</label>
 					<textarea id="ssh-keys" name="keys" class="pc-inp pc-ta" rows="5" spellcheck="false" autocomplete="off" aria-invalid?={ v.KeysErr != "" }>{ v.Keys }</textarea>
-					if v.KeysErr != "" {
-						<div class="err" role="alert">{ v.KeysErr }</div>
-					} else {
-						<div class="help">{ i18n.T(ctx, "ssh.personal.help") }</div>
-					}
+					@fieldErrOrHelp(v.KeysErr, i18n.T(ctx, "ssh.personal.help"))
 				</div>
 				<div class="form-actions">
 					<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "ui.save") }</button>
 				</div>
-			</form>
+			}
 		</section>
 		<section class="set-section" id="hosts" aria-labelledby="ssh-hosts-h">
 			<div class="pc-title">

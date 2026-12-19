@@ -1,281 +1,444 @@
 package pages
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/tikhonp/proxier/internal/modules/routing/conf"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
 	"github.com/tikhonp/proxier/internal/modules/routing/routeros"
 	"github.com/tikhonp/proxier/internal/modules/routing/routers"
-	"github.com/tikhonp/proxier/internal/modules/routing/store"
+	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/platform/access"
-	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
+	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-const routersPath = "/routing/routers"
+const (
+	routersPath = "/routing/routers"
+	historyPage = 20
+)
 
 func routerHref(id int64) string { return routersPath + "/" + i64(id) }
+func unmanagedHref(id int64, tag string) string {
+	return routerHref(id) + "/unmanaged/" + url.PathEscape(tag)
+}
 
-// registerRouters adds the routers' routes.
+func tagParam(c *echo.Context) string {
+	if u, err := url.PathUnescape(c.Param("tag")); err == nil {
+		return u
+	}
+	return c.Param("tag")
+}
+
+type routerSyncPair struct {
+	R routers.Router
+	S routers.Sync
+}
+type unmanagedPair struct {
+	R routers.Router
+	U routers.UnmanagedTag
+}
+
 func (h *handler) registerRouters(r web.Routes) {
 	rt := r.Area(access.Routing)
+	routerAct := func(fn func(context.Context, int64, access.Scope, string) error, suffix string, conflict ...error) echo.HandlerFunc {
+		return postAct(h.loadRouterToChange, func(c *echo.Context, r routers.Router) (string, error) {
+			ctx := c.Request().Context()
+			return routerHref(r.ID) + suffix, web.StatusError(fn(ctx, r.ID, scope(ctx), web.ActorOf(c)), http.StatusConflict, conflict...)
+		})
+	}
+	routerJob := func(fn func(context.Context, int64, access.Scope, string) (int64, error), suffix string, conflict ...error) echo.HandlerFunc {
+		return routerAct(func(ctx context.Context, id int64, sc access.Scope, actor string) error {
+			_, err := fn(ctx, id, sc, actor)
+			return err
+		}, suffix, conflict...)
+	}
+	ignoreAct := func(ignore bool) echo.HandlerFunc {
+		return postAct(h.loadUnmanaged, func(c *echo.Context, p unmanagedPair) (string, error) {
+			ctx := c.Request().Context()
+			return routerHref(p.R.ID) + "#unmanaged", h.Routers.Ignore(ctx, p.R.ID, scope(ctx), p.U.Tag, ignore, web.ActorOf(c))
+		})
+	}
+	removePost := func(forceKeep bool) echo.HandlerFunc {
+		return postAct(h.loadRouterToChange, func(c *echo.Context, r routers.Router) (string, error) {
+			clean, ctx := !forceKeep && c.FormValue("clean") == "1", c.Request().Context()
+			if _, err := h.Routers.Remove(ctx, r.ID, scope(ctx), clean, web.ActorOf(c)); err != nil {
+				return "", web.StatusError(err, http.StatusConflict, routers.ErrState)
+			}
+			if clean {
+				return routerHref(r.ID), nil
+			}
+			return routersPath + "?removed=" + url.QueryEscape(r.Name), nil
+		})
+	}
 	rt.View.GET(routersPath, h.routersList)
 	rt.Manage.GET(routersPath+"/new", h.routerAddPage)
 	rt.Manage.POST(routersPath+"/test", h.routerTest)
-	rt.Manage.GET(routersPath+"/tests/:test", h.routerTestArea)
-	rt.Manage.POST(routersPath+"/tests/:test/confirm", h.routerConfirm)
+	rt.Manage.GET(routersPath+"/tests/:test", with(h.loadTest, func(c *echo.Context, t routers.Test) error {
+		name, list := c.QueryParam("name"), web.QueryID(c, "list")
+		if !web.HTMX(c) {
+			return web.Redirect(c, testRedirect(t.RouterID, t.ID, name, list))
+		}
+		return web.Render(c, http.StatusOK, testArea(t, name, list))
+	}))
+	rt.Manage.POST(routersPath+"/tests/:test/confirm", postAct(h.loadTest, func(c *echo.Context, t routers.Test) (string, error) {
+		ctx := c.Request().Context()
+		next, err := h.Routers.Confirm(ctx, t.ID, web.Who(ctx), c.FormValue("decision") == "trust", web.ActorOf(c))
+		if errors.Is(err, routers.ErrNotConfirming) {
+			next, err = 0, nil
+		}
+		return testRedirect(t.RouterID, cmp.Or(next, t.ID), c.FormValue("name"), web.FormID(c, "list")), err
+	}))
 	rt.Manage.POST(routersPath, h.routerCreate)
-	rt.View.GET(routersPath+"/:id", h.routerPage)
-	rt.Manage.POST(routersPath+"/:id/sync", h.routerSyncNow)
-	rt.Manage.POST(routersPath+"/:id/preview", h.routerPreviewStart)
-	rt.View.GET(routersPath+"/:id/preview", h.routerPreviewArea)
-	rt.View.GET(routersPath+"/:id/syncs/:sync", h.routerSyncPage)
-	rt.View.GET(routersPath+"/:id/syncs/:sync/script.rsc", h.routerScript)
-	rt.Manage.GET(routersPath+"/:id/edit", h.routerEditPage)
-	rt.Manage.POST(routersPath+"/:id/edit", h.routerEdit)
-	rt.Manage.GET(routersPath+"/:id/list", h.routerListPage)
-	rt.Manage.POST(routersPath+"/:id/list", h.routerSetList)
-	h.registerRouterLife(r)
+	rt.View.GET(routersPath+"/:id", with(h.loadRouter, h.routerPage))
+	rt.Manage.POST(routersPath+"/:id/sync", routerJob(h.Routers.SyncNow, "?synced=1", routers.ErrNotActive))
+	rt.Manage.POST(routersPath+"/:id/preview", routerJob(h.Routers.Preview, "#preview"))
+	rt.View.GET(routersPath+"/:id/preview", with(h.loadRouter, h.routerPreviewArea))
+	rt.View.GET(routersPath+"/:id/syncs/:sync", with(h.loadRouterSync, h.routerSyncPage))
+	rt.View.GET(routersPath+"/:id/syncs/:sync/script.rsc", with(h.loadRouterSync, func(c *echo.Context, p routerSyncPair) error {
+		if p.S.Script == "" {
+			return echo.ErrNotFound
+		}
+		return web.Download(c, "proxier-sync-"+strings.ToLower(safeFile(p.R.Name))+"-preview.rsc", "text/plain; charset=utf-8", []byte(p.S.Script))
+	}))
+	rt.Manage.GET(routersPath+"/:id/edit", with(h.loadRouterToChange, func(c *echo.Context, r routers.Router) error {
+		return h.renderRouterEdit(c, http.StatusOK, r, routerForm{Name: r.Name, ListID: r.ListID, Conn: r.Conn}, nil)
+	}))
+	rt.Manage.POST(routersPath+"/:id/edit", with(h.loadRouterToChange, h.routerEdit))
+	rt.Manage.GET(routersPath+"/:id/list", with(h.loadRouterToChange, func(c *echo.Context, r routers.Router) error { return h.renderListPick(c, http.StatusOK, r, "") }))
+	rt.Manage.POST(routersPath+"/:id/list", with(h.loadRouterToChange, h.routerSetList))
+	rt.Manage.POST(routersPath+"/:id/repair", routerJob(h.Routers.Repair, "?repairing=1", routers.ErrNotActive))
+	rt.Manage.GET(routersPath+"/:id/unmanaged/:tag/adopt", with(h.loadUnmanaged, func(c *echo.Context, p unmanagedPair) error {
+		ctx := c.Request().Context()
+		return renderPage(h, c, http.StatusOK, i18n.T(ctx, "routers.adopt.title", i18n.Args{"tag": p.U.Tag}), routersPath, adoptPage, adoptViewOf(ctx, p.R, p.U))
+	}))
+	rt.Manage.POST(routersPath+"/:id/unmanaged/:tag/adopt", with(h.loadUnmanaged, h.adoptPost))
+	rt.Manage.POST(routersPath+"/:id/unmanaged/:tag/remove", postAct(h.loadUnmanaged, func(c *echo.Context, p unmanagedPair) (string, error) {
+		ctx := c.Request().Context()
+		_, err := h.Routers.RemoveUnmanaged(ctx, p.R.ID, scope(ctx), p.U.Tag, web.ActorOf(c))
+		return routerHref(p.R.ID) + "?synced=1", web.StatusError(err, http.StatusConflict, routers.ErrNotActive)
+	}))
+	rt.Manage.POST(routersPath+"/:id/unmanaged/:tag/ignore", ignoreAct(true))
+	rt.Manage.POST(routersPath+"/:id/unmanaged/:tag/unignore", ignoreAct(false))
+	rt.Manage.POST(routersPath+"/:id/pause", routerAct(h.Routers.Pause, "", routers.ErrState))
+	rt.Manage.POST(routersPath+"/:id/resume", routerAct(h.Routers.Resume, "?synced=1", routers.ErrState))
+	rt.Manage.GET(routersPath+"/:id/remove", with(h.loadRouterToChange, func(c *echo.Context, r routers.Router) error {
+		a, err := h.Routers.Applied(c.Request().Context(), r.ID)
+		if err != nil {
+			return err
+		}
+		return web.Render(c, http.StatusOK, routerRemovePage(h.shell(c, i18n.T(c.Request().Context(), "routers.remove.title", i18n.Args{"name": r.Name}), routersPath), r, len(a)))
+	}))
+	rt.Manage.POST(routersPath+"/:id/remove", removePost(false))
+	rt.Manage.POST(routersPath+"/:id/remove/keep", removePost(true))
+	rt.Manage.POST(routersPath+"/:id/remove/retry", postAct(h.loadRouterToChange, func(c *echo.Context, r routers.Router) (string, error) {
+		if r.State != routers.StateRemoving {
+			return "", echo.NewHTTPError(http.StatusConflict, "the router is not being removed")
+		}
+		ctx := c.Request().Context()
+		id, err := h.Routers.RemovalJob(ctx, r.ID)
+		if err != nil || id == 0 {
+			return "", cmp.Or[error](err, echo.NewHTTPError(http.StatusConflict, "no removal to retry"))
+		}
+		_, err = h.Jobs.Retry(ctx, id, web.ActorOf(c))
+		return routerHref(r.ID), err
+	}))
 }
 
 func (h *handler) loadRouter(c *echo.Context) (routers.Router, error) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil {
-		return routers.Router{}, echo.ErrNotFound
-	}
-	r, err := h.Routers.Get(c.Request().Context(), id, scope(c.Request().Context()))
-	if errors.Is(err, routers.ErrNotFound) {
-		return r, echo.ErrNotFound
-	}
-	return r, err
+	return loadEntity(c, "id", h.Routers.Get, routers.ErrNotFound)
 }
 
-// loadRouterToChange is loadRouter for a page or action that changes the
-// router: Forbidden for one the member reads but may not change.
 func (h *handler) loadRouterToChange(c *echo.Context) (routers.Router, error) {
+	return loadWritable(c, h.Routers.Get, func(x routers.Router) int64 { return x.OwnerID }, routers.ErrNotFound)
+}
+
+func (h *handler) loadUnmanaged(c *echo.Context) (unmanagedPair, error) {
+	r, err := h.loadRouterToChange(c)
+	if err != nil {
+		return unmanagedPair{}, err
+	}
+	ctx := c.Request().Context()
+	u, err := h.Routers.UnmanagedOne(ctx, r.ID, scope(ctx), tagParam(c))
+	return unmanagedPair{r, u}, web.NotFound(err, routers.ErrNoSuchTag)
+}
+
+func (h *handler) loadRouterSync(c *echo.Context) (routerSyncPair, error) {
 	r, err := h.loadRouter(c)
 	if err != nil {
-		return r, err
+		return routerSyncPair{}, err
 	}
-	return r, mayChange(c.Request().Context(), r.OwnerID)
+	id, err := web.ParamID(c, "sync")
+	if err != nil {
+		return routerSyncPair{}, err
+	}
+	s, err := h.Routers.SyncRecord(c.Request().Context(), r.ID, id)
+	return routerSyncPair{r, s}, web.NotFound(err, routers.ErrNotFound)
 }
 
-// ------------------------------------------------------------------ status words
-
-// statusKind is the marker of a sync status.
-func statusKind(st string) string {
-	switch st {
-	case routers.StatusSynced:
-		return "ok"
-	case routers.StatusSyncing:
-		return "running"
-	case routers.StatusFailed:
-		return "broken"
-	case routers.StatusUntested:
-		return "look"
+func (h *handler) loadTest(c *echo.Context) (routers.Test, error) {
+	t, err := loadEntity(c, "test", h.Routers.Test, routers.ErrTestNotFound)
+	if err != nil || t.RouterID == 0 {
+		return t, err
 	}
-	return "unknown"
+	ctx := c.Request().Context()
+	_, err = h.Routers.Get(ctx, t.RouterID, scope(ctx))
+	return t, web.NotFound(err, routers.ErrNotFound)
 }
 
-// routerWord is a router's sync word for targets: "synced 1 h ago",
-// "syncing", "sync failed · connect", "waits 5 s", "never synced".
-func (h *handler) routerWord(ctx context.Context, r routers.Router) (kind, word string, err error) {
+var (
+	statusKinds = map[string]string{routers.StatusSynced: "ok", routers.StatusSyncing: "running", routers.StatusFailed: "broken", routers.StatusUntested: "look"}
+	planKinds   = map[string]string{routers.Update: "running", routers.Remove: "broken", routers.Unmanaged: "look", routers.Forget: "off"}
+)
+
+func statusKind(st string) string   { return cmp.Or(statusKinds[st], "unknown") }
+func planKind(action string) string { return cmp.Or(planKinds[action], "ok") }
+
+func testPollHref(id int64, name string, list int64) string {
+	return routersPath + "/tests/" + i64(id) + cond(name != "" || list != 0, "?name="+url.QueryEscape(name)+"&list="+i64(list))
+}
+
+func (h *handler) optTest(ctx context.Context, id, routerID int64, checkRouter bool) *routers.Test {
+	if id == 0 {
+		return nil
+	}
+	if t, err := h.Routers.Test(ctx, id, scope(ctx)); err == nil && (!checkRouter || t.RouterID == routerID) {
+		return &t
+	}
+	return nil
+}
+
+func (h *handler) failureStep(ctx context.Context, id int64) (string, error) {
+	f, ok, err := h.Routers.LastFailure(ctx, id)
+	if err != nil || !ok {
+		return "", err
+	}
+	return f.Step, nil
+}
+
+func (h *handler) routerWord(ctx context.Context, r routers.Router) (kind, word string, busy routers.Now, err error) {
 	loc := i18n.From(ctx)
 	if r.State != "active" {
-		return "off", i18n.T(ctx, "routers.state."+r.State), nil
+		return "off", i18n.T(ctx, "routers.state."+r.State), busy, nil
 	}
-	busy, err := h.Routers.Busy(ctx, r.ID)
-	if err != nil {
-		return "", "", err
+	if busy, err = h.Routers.Busy(ctx, r.ID); err != nil {
+		return "", "", busy, err
 	}
 	st := routers.StatusOf(r, busy.Syncing)
 	kind = statusKind(st)
 	switch {
 	case busy.Syncing:
-		return kind, i18n.T(ctx, "routers.word.syncing"), nil
+		return kind, i18n.T(ctx, "routers.word.syncing"), busy, nil
 	case busy.Queued && !busy.Retry && busy.StartAt.After(h.Now()):
-		return "running", i18n.T(ctx, "routers.word.waits", i18n.Args{"in": loc.Duration(busy.StartAt.Sub(h.Now()).Round(time.Second))}), nil
-	}
-	switch st {
-	case routers.StatusSynced:
-		return kind, i18n.T(ctx, "routers.word.synced", i18n.Args{"ago": loc.Ago(r.LastSyncAt)}), nil
-	case routers.StatusFailed:
-		step := ""
-		if f, ok, err := h.Routers.LastFailure(ctx, r.ID); err != nil {
-			return "", "", err
-		} else if ok {
-			step = f.Step
+		return "running", i18n.T(ctx, "routers.word.waits", i18n.Args{"in": loc.Duration(busy.StartAt.Sub(h.Now()).Round(time.Second))}), busy, nil
+	case st == routers.StatusSynced:
+		return kind, i18n.T(ctx, "routers.word.synced", i18n.Args{"ago": loc.Ago(r.LastSyncAt)}), busy, nil
+	case st == routers.StatusFailed:
+		step, err := h.failureStep(ctx, r.ID)
+		if err != nil {
+			return "", "", busy, err
 		}
-		if step == "" {
-			return kind, i18n.T(ctx, "routers.status.failed"), nil
-		}
-		return kind, i18n.T(ctx, "routers.word.failed", i18n.Args{"step": step}), nil
-	case routers.StatusUntested:
-		return kind, i18n.T(ctx, "routers.word.untested"), nil
+		return kind, pick(step != "", i18n.T(ctx, "routers.word.failed", i18n.Args{"step": step}), i18n.T(ctx, "routers.status.failed")), busy, nil
+	case st == routers.StatusUntested:
+		return kind, i18n.T(ctx, "routers.word.untested"), busy, nil
 	}
-	return kind, i18n.T(ctx, "routers.word.never"), nil
+	return kind, i18n.T(ctx, "routers.word.never"), busy, nil
 }
 
-// ------------------------------------------------------------------ the routers page
+func addrLine(ctx context.Context, r routers.Router) string {
+	via := ""
+	if r.Conn.JumpHost != "" {
+		via = i18n.T(ctx, pick(r.Conn.Tailnet, "routers.via_tailnet_jump", "routers.via_jump"), i18n.Args{"jump": r.Conn.JumpHost})
+	} else if r.Conn.Tailnet {
+		via = i18n.T(ctx, "routers.via_tailnet")
+	}
+	return joinDot(r.Conn.Host, via, r.Board, strings.TrimSuffix(r.Version, " (stable)"))
+}
+
+func syncSummary(ctx context.Context, s routers.Sync) string {
+	loc := i18n.From(ctx)
+	return cmp.Or(joinDot(
+		cond(s.Added > 0, loc.N("routers.sum.added", int64(s.Added))),
+		cond(s.Updated > 0, loc.N("routers.sum.updated", int64(s.Updated))),
+		cond(s.Removed > 0, loc.N("routers.sum.removed", int64(s.Removed))),
+		cond(s.Recorded > 0, loc.N("routers.sum.recorded", int64(s.Recorded))),
+	), i18n.T(ctx, "routers.sum.nothing"))
+}
+
+func syncStatus(ctx context.Context, s routers.Sync) (marker, word, detail string) {
+	loc := i18n.From(ctx)
+	switch s.State {
+	case "done":
+		return "ok", i18n.T(ctx, "routers.result.done"), joinDot(
+			pick(s.Kind == "preview", i18n.T(ctx, "routers.result.previewed"), syncSummary(ctx, s)),
+			cond(!s.FinishedAt.IsZero(), loc.Duration(s.FinishedAt.Sub(s.StartedAt).Round(time.Second))),
+			cond(s.Trigger != "", i18n.T(ctx, "routers.trigger."+s.Trigger)),
+		)
+	case "failed":
+		return "broken", i18n.T(ctx, "routers.result.failed", i18n.Args{"step": s.Step}), s.Error
+	case "cancelled":
+		return "off", i18n.T(ctx, "routers.result.cancelled"), ""
+	}
+	return "running", i18n.T(ctx, "routers.result.running"), ""
+}
+
+func hopStatus(ctx context.Context, hp routers.Hop) (kind, result string) {
+	switch hp.Result {
+	case routers.HopUp:
+		return "ok", i18n.T(ctx, pick(hp.Kind == "tailnet", "routers.hop.up_tailnet", "routers.hop.up"))
+	case routers.HopNotTried:
+		return "off", pick(hp.Via != "", i18n.T(ctx, "routers.hop.via", i18n.Args{"via": hp.Via}), i18n.T(ctx, "routers.hop.not-tried"))
+	}
+	return "broken", i18n.T(ctx, "routers.hop."+hp.Result)
+}
+
+func unmanagedHint(ctx context.Context, u routers.UnmanagedTag) string {
+	switch {
+	case !routers.Adoptable(u.Tag):
+		return i18n.T(ctx, "routers.unmanaged.invalid")
+	case len(u.Catalog) > 0:
+		return i18n.T(ctx, "routers.unmanaged.catalog", i18n.Args{"selector": u.Catalog[0]})
+	case u.Existing != nil:
+		return i18n.T(ctx, "routers.unmanaged.existing", i18n.Args{"tag": u.Tag})
+	}
+	return ""
+}
+
+func unmanagedRemoveAction(ctx context.Context, r routers.Router, u routers.UnmanagedTag, id string, small bool) ui.Action {
+	return ui.Action{
+		ID: id, Label: "routers.unmanaged.remove", Method: "POST", Href: unmanagedHref(r.ID, u.Tag) + "/remove", Small: small, Kind: ui.Danger,
+		Confirm: &ui.Confirm{
+			Strength: 2,
+			Title:    i18n.From(ctx).N("routers.unmanaged.remove.title", int64(u.Entries), i18n.Args{"tag": u.Tag, "router": r.Name}),
+			Body:     i18n.T(ctx, "routers.unmanaged.remove.body", i18n.Args{"router": r.Name}),
+		},
+	}
+}
 
 type routerRow struct {
-	ID                      int64
-	CanChange               bool
-	Name, Addr, State, List string
-	Kind, Word, Detail      string
-	Watch                   string
-	Failing, Watched        bool
+	R                         routers.Router
+	Kind, Word, Detail, Watch string
+	Watched                   bool
+}
+
+func (r routerRow) rank() int {
+	return pick(r.R.State == routers.StateActive && r.R.LastResult == "failed", 0, pick(r.Watched, 1, 2))
 }
 
 func (h *handler) routersList(c *echo.Context) error {
-	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	rs, err := h.Routers.List(ctx, scope(ctx))
 	if err != nil {
 		return err
 	}
-	rows := make([]routerRow, 0, len(rs))
-	for _, r := range rs {
-		row := routerRow{ID: r.ID, CanChange: scope(ctx).Writes(r.OwnerID), Name: r.Name, List: r.List, State: i18n.T(ctx, "routers.state."+r.State), Addr: addrLine(ctx, r),
-			Failing: r.State == routers.StateActive && r.LastResult == "failed"}
-		if row.Kind, row.Word, err = h.routerWord(ctx, r); err != nil {
+	rows := make([]routerRow, len(rs))
+	for i, r := range rs {
+		row := routerRow{R: r}
+		var busy routers.Now
+		if row.Kind, row.Word, busy, err = h.routerWord(ctx, r); err != nil {
 			return err
 		}
-		if row.Watch, row.Watched, err = watchOf(ctx, h, r); err != nil {
+		if row.Watch, row.Watched, err = h.watchOf(ctx, r); err != nil {
 			return err
 		}
 		if r.Awaiting() {
-			key := "routers.awaiting.never"
-			if r.AwaitingUntil.After(h.Now()) {
-				key = "routers.awaiting.trying"
-			}
-			row.Kind, row.Word = "look", i18n.T(ctx, key, i18n.Args{"date": loc.ShortDate(r.AwaitingUntil)})
+			row.Kind, row.Word = "look", i18n.T(ctx, pick(r.AwaitingUntil.After(h.Now()), "routers.awaiting.trying", "routers.awaiting.never"), i18n.Args{"date": loc.ShortDate(r.AwaitingUntil)})
 		}
-		var parts []string
-		if !r.LastSyncAt.IsZero() {
-			parts = append(parts, loc.Ago(r.LastSyncAt))
-		}
+		extra, retry := "", ""
 		switch r.LastResult {
 		case "failed":
-			parts = append(parts, r.LastError)
-			busy, err := h.Routers.Busy(ctx, r.ID)
-			if err != nil {
-				return err
-			}
-			if busy.Retry {
-				parts = append(parts, i18n.T(ctx, "routers.retry_at", i18n.Args{"time": loc.Clock(busy.StartAt)}))
-			}
+			extra, retry = r.LastError, cond(busy.Retry, i18n.T(ctx, "routers.retry_at", i18n.Args{"time": loc.Clock(busy.StartAt)}))
 		case "synced":
-			if s, ok, err := h.lastPushed(ctx, r.ID); err != nil {
+			if ss, err := h.Routers.Syncs(ctx, r.ID, 0, 1); err != nil {
 				return err
-			} else if ok {
-				parts = append(parts, s)
+			} else if len(ss) > 0 && ss[0].Kind == "sync" && ss[0].State == "done" {
+				extra = syncSummary(ctx, ss[0])
 			}
 		}
-		row.Detail = strings.Join(parts, " · ")
-		rows = append(rows, row)
+		row.Detail = joinDot(cond(!r.LastSyncAt.IsZero(), loc.Ago(r.LastSyncAt)), extra, retry)
+		rows[i] = row
 	}
-	sortRouters(rows)
-	notice := ""
-	if name := c.QueryParam("removed"); name != "" {
-		notice = i18n.T(ctx, "routers.band.removed", i18n.Args{"name": name})
-	}
+	slices.SortStableFunc(rows, func(a, b routerRow) int {
+		return cmp.Or(cmp.Compare(a.rank(), b.rank()), cmp.Compare(strings.ToLower(a.R.Name), strings.ToLower(b.R.Name)))
+	})
+	notice := cond(c.QueryParam("removed") != "", i18n.T(ctx, "routers.band.removed", i18n.Args{"name": c.QueryParam("removed")}))
 	return web.Render(c, http.StatusOK, routersPage(h.shell(c, i18n.T(ctx, "routers.title"), routersPath), rows, notice))
 }
 
-// lastPushed is "1 tag updated" for the newest sync that did something.
-func (h *handler) lastPushed(ctx context.Context, id int64) (string, bool, error) {
-	ss, err := h.Routers.Syncs(ctx, id, 0, 1)
-	if err != nil || len(ss) == 0 || ss[0].Kind != "sync" || ss[0].State != "done" {
+func (h *handler) watchOf(ctx context.Context, r routers.Router) (string, bool, error) {
+	if len(r.Drift) > 0 {
+		return i18n.T(ctx, "routers.watch.drift", i18n.Args{"tags": strings.Join(r.Drift, ", ")}), true, nil
+	}
+	us, err := h.Routers.Unmanaged(ctx, r.ID, scope(ctx))
+	if err != nil {
 		return "", false, err
 	}
-	return syncSummary(ctx, ss[0]), true, nil
+	var tags []string
+	for _, u := range us {
+		if !u.Ignored {
+			tags = append(tags, u.Tag)
+		}
+	}
+	if len(tags) > 0 {
+		return i18n.From(ctx).N("routers.watch.unmanaged", int64(len(tags)), i18n.Args{"tags": strings.Join(tags, ", ")}), true, nil
+	}
+	return i18n.T(ctx, "routers.watch.none"), false, nil
 }
 
-// addrLine is "10.20.2.1 · via tailnet jump host" or "10.20.1.1 · RB5009 · 7.24.5".
-func addrLine(ctx context.Context, r routers.Router) string {
-	parts := []string{r.Conn.Host}
-	switch {
-	case r.Conn.JumpHost != "" && r.Conn.Tailnet:
-		parts = append(parts, i18n.T(ctx, "routers.via_tailnet_jump", i18n.Args{"jump": r.Conn.JumpHost}))
-	case r.Conn.JumpHost != "":
-		parts = append(parts, i18n.T(ctx, "routers.via_jump", i18n.Args{"jump": r.Conn.JumpHost}))
-	case r.Conn.Tailnet:
-		parts = append(parts, i18n.T(ctx, "routers.via_tailnet"))
-	}
-	if r.Board != "" {
-		parts = append(parts, r.Board)
-	}
-	if r.Version != "" {
-		parts = append(parts, strings.TrimSuffix(r.Version, " (stable)"))
-	}
-	return strings.Join(parts, " · ")
-}
+// ------------------------------------------------------------------ add router & tests
 
-// syncSummary is "1 update · 9 s" (+ " · after linkedin changed upstream" in history).
-func syncSummary(ctx context.Context, s routers.Sync) string {
-	loc := i18n.From(ctx)
-	var parts []string
-	if s.Added > 0 {
-		parts = append(parts, loc.N("routers.sum.added", int64(s.Added)))
-	}
-	if s.Updated > 0 {
-		parts = append(parts, loc.N("routers.sum.updated", int64(s.Updated)))
-	}
-	if s.Removed > 0 {
-		parts = append(parts, loc.N("routers.sum.removed", int64(s.Removed)))
-	}
-	if s.Recorded > 0 {
-		parts = append(parts, loc.N("routers.sum.recorded", int64(s.Recorded)))
-	}
-	if len(parts) == 0 {
-		parts = append(parts, i18n.T(ctx, "routers.sum.nothing"))
-	}
-	return strings.Join(parts, " · ")
-}
-
-// ------------------------------------------------------------------ add router, tests
-
-// routerForm is the add and edit form's values.
 type routerForm struct {
-	Name     string
-	ListID   int64
-	Conn     routers.Connection
-	FirstHop string // direct, tailnet
+	Name   string
+	ListID int64
+	Conn   routers.Connection
 }
 
-func formConn(c *echo.Context) routers.Connection {
+func readRouterForm(c *echo.Context, listID int64) routerForm {
 	port, _ := strconv.Atoi(strings.TrimSpace(c.FormValue("port")))
 	jport, _ := strconv.Atoi(strings.TrimSpace(c.FormValue("jump_port")))
-	return routers.Connection{
-		Host: c.FormValue("host"), Port: port, User: c.FormValue("user"),
-		JumpHost: c.FormValue("jump_host"), JumpPort: jport, JumpUser: c.FormValue("jump_user"),
-		Tailnet: c.FormValue("first_hop") == "tailnet",
-		Names:   routeros.Names{List: c.FormValue("list_name"), Forwarder: c.FormValue("forwarder")},
+	return routerForm{
+		Name: c.FormValue("name"), ListID: listID,
+		Conn: routers.Connection{
+			Host: c.FormValue("host"), Port: port, User: c.FormValue("user"),
+			JumpHost: c.FormValue("jump_host"), JumpPort: jport, JumpUser: c.FormValue("jump_user"),
+			Tailnet: c.FormValue("first_hop") == "tailnet",
+			Names:   routeros.Names{List: c.FormValue("list_name"), Forwarder: c.FormValue("forwarder")},
+		},
 	}
+}
+
+func testRedirect(routerID, testID int64, name string, list int64) string {
+	if routerID != 0 {
+		return routerHref(routerID) + "?test=" + i64(testID) + "#connection"
+	}
+	return routersPath + "/new?test=" + i64(testID) + cond(name != "", "&name="+url.QueryEscape(name)) + cond(list != 0, "&list="+i64(list))
 }
 
 type rtAddView struct {
-	F       routerForm
-	Lists   []lists.List
-	Key     string // Proxier's public key, authorized_keys form
-	Errs    map[string]string
-	Test    *testView
-	TestID  int64
-	Tailnet bool // the node runs
+	F          routerForm
+	Lists      []lists.List
+	Key        string
+	Errs       map[string]string
+	Test       *routers.Test
+	TestListID int64
+	TestID     int64
+	Tailnet    bool
 }
 
 func (h *handler) rtRenderAdd(c *echo.Context, status int, v rtAddView) error {
 	ctx := c.Request().Context()
-	all, err := h.Lists.All(ctx, scope(ctx).Writable())
+	all, err := h.writableLists(ctx)
 	if err != nil {
 		return err
 	}
@@ -287,306 +450,77 @@ func (h *handler) rtRenderAdd(c *echo.Context, status int, v rtAddView) error {
 		v.Key = strings.TrimSpace(key)
 	}
 	v.Tailnet = h.Routers.TailnetRunning(ctx)
-	return web.Render(c, status, routerAddPage(h.shell(c, i18n.T(ctx, "routers.add.title"), routersPath), v))
+	return renderPage(h, c, status, i18n.T(ctx, "routers.add.title"), routersPath, routerAddPage, v)
 }
 
 func (h *handler) routerAddPage(c *echo.Context) error {
 	ctx := c.Request().Context()
-	def, err := h.Lists.Default(ctx)
+	listID, err := h.defaultListID(ctx)
 	if err != nil {
 		return err
 	}
-	listID := def.ID
-	if !scope(ctx).Writable().Reads(def.OwnerID) {
-		listID = 0 // the default is another member's: the first list of the member's is picked
-	}
-	v := rtAddView{F: routerForm{ListID: listID, Conn: routers.Connection{}.Normalize(), FirstHop: "direct"}}
-	if h.Routers.TailnetRunning(ctx) {
-		v.F.FirstHop = "tailnet"
-	}
-	v.F.Conn.Host = ""
-	if id := formID(c.QueryParam("test")); id != 0 {
-		t, err := h.Routers.Test(ctx, id, scope(ctx))
-		if err == nil && t.RouterID == 0 {
-			v.F.Conn, v.TestID = t.Conn, t.ID
-			v.F.FirstHop = hopOf(t.Conn)
-			tv := h.testView(ctx, t, c.QueryParam("name"), formID(c.QueryParam("list")))
-			v.Test = &tv
-		}
-	}
-	if n := c.QueryParam("name"); n != "" {
-		v.F.Name = n
-	}
-	if l := formID(c.QueryParam("list")); l != 0 {
-		v.F.ListID = l
+	conn := routers.Connection{}.Normalize()
+	conn.Host, conn.Tailnet = "", h.Routers.TailnetRunning(ctx)
+	v := rtAddView{F: routerForm{Name: c.QueryParam("name"), ListID: cmp.Or(web.QueryID(c, "list"), listID), Conn: conn}}
+	if t := h.optTest(ctx, web.QueryID(c, "test"), 0, true); t != nil {
+		v.F.Conn, v.TestID, v.Test, v.TestListID = t.Conn, t.ID, t, web.QueryID(c, "list")
 	}
 	return h.rtRenderAdd(c, http.StatusOK, v)
 }
 
-func hopOf(c routers.Connection) string {
-	if c.Tailnet {
-		return "tailnet"
-	}
-	return "direct"
-}
-
-// routerTest starts Test connection of the posted form, or of a saved
-// router (router=<id>), and goes back to the page that shows it.
 func (h *handler) routerTest(c *echo.Context) error {
-	ctx := c.Request().Context()
-	rid := formID(c.FormValue("router"))
-	conn := formConn(c)
+	ctx, rid, f := c.Request().Context(), web.FormID(c, "router"), readRouterForm(c, web.FormID(c, "list"))
+	conn := f.Conn
 	if rid != 0 {
 		r, err := h.Routers.Get(ctx, rid, scope(ctx))
-		if errors.Is(err, routers.ErrNotFound) {
-			return echo.ErrNotFound
-		} else if err != nil {
+		if err = web.NotFound(err, routers.ErrNotFound); err != nil {
 			return err
 		}
 		conn = r.Conn
 	}
-	id, err := h.Routers.StartTest(ctx, rid, web.Who(ctx), conn, web.Actor(ctx))
-	var fe store.FieldErrors
-	if errors.As(err, &fe) {
-		return h.rtRenderAdd(c, http.StatusUnprocessableEntity, rtAddView{
-			F:    routerForm{Name: c.FormValue("name"), ListID: formID(c.FormValue("list")), Conn: conn, FirstHop: c.FormValue("first_hop")},
-			Errs: errText(c.Request().Context(), fe),
-		})
-	}
-	if err != nil {
-		return err
-	}
-	if rid != 0 {
-		return web.Redirect(c, routerHref(rid)+"?test="+i64(id)+"#connection")
-	}
-	return web.Redirect(c, testReturn(id, c.FormValue("name"), formID(c.FormValue("list"))))
+	id, err := h.Routers.StartTest(ctx, rid, web.Who(ctx), conn, web.ActorOf(c))
+	return saveResult(c, err, testRedirect(rid, id, f.Name, f.ListID), func(errs map[string]string) error {
+		return h.rtRenderAdd(c, http.StatusUnprocessableEntity, rtAddView{F: f, Errs: errs})
+	})
 }
 
-// testReturn is the add page showing a test with the form's name and list.
-func testReturn(id int64, name string, list int64) string {
-	q := "?test=" + i64(id)
-	if name != "" {
-		q += "&name=" + urlQuery(name)
-	}
-	if list != 0 {
-		q += "&list=" + i64(list)
-	}
-	return routersPath + "/new" + q
-}
-
-func urlQuery(s string) string {
-	return strings.NewReplacer("%", "%25", "&", "%26", "#", "%23", "+", "%2B", " ", "+", "?", "%3F").Replace(s)
-}
-
-type checkRow struct {
-	Name, Detail string
-	OK, Warn     bool
-}
-
-type testView struct {
-	ID, RouterID int64
-	State        string
-	Running      bool
-	Checks       []checkRow
-	Hop          string // the hop to confirm, worded
-	Addr, FP     string
-	Error        string
-	Name         string // the add form's name and list, kept through confirmations
-	ListID       int64
-	PollHref     string
-}
-
-func (h *handler) testView(ctx context.Context, t routers.Test, name string, list int64) testView {
-	v := testView{ID: t.ID, RouterID: t.RouterID, State: t.State, Running: t.State == routers.TestRunning, Addr: t.ConfirmAddr,
-		FP: t.ConfirmFP, Error: t.Error, Name: name, ListID: list}
-	if t.ConfirmHop != "" {
-		v.Hop = i18n.T(ctx, "routers.test.hop."+t.ConfirmHop)
-	}
-	for _, ch := range t.Checks {
-		v.Checks = append(v.Checks, checkRow{
-			Name:   i18n.T(ctx, ch.Name, i18n.Args{"forwarder": t.Conn.Names.Forwarder, "list": t.Conn.Names.List}),
-			Detail: ch.Detail, OK: ch.OK, Warn: ch.Warn,
-		})
-	}
-	v.PollHref = routersPath + "/tests/" + i64(t.ID)
-	if name != "" || list != 0 {
-		v.PollHref += "?name=" + urlQuery(name) + "&list=" + i64(list)
-	}
-	return v
-}
-
-func (h *handler) loadTest(c *echo.Context) (routers.Test, error) {
-	id, err := strconv.ParseInt(c.Param("test"), 10, 64)
-	if err != nil {
-		return routers.Test{}, echo.ErrNotFound
-	}
-	ctx := c.Request().Context()
-	t, err := h.Routers.Test(ctx, id, scope(ctx))
-	if errors.Is(err, routers.ErrTestNotFound) {
-		return t, echo.ErrNotFound
-	}
-	if err != nil || t.RouterID == 0 {
-		return t, err
-	}
-	// a saved router's test is as private as its router
-	if _, err := h.Routers.Get(ctx, t.RouterID, scope(ctx)); errors.Is(err, routers.ErrNotFound) {
-		return t, echo.ErrNotFound
-	}
-	return t, err
-}
-
-// routerTestArea is the test area, which polls itself while the test runs.
-func (h *handler) routerTestArea(c *echo.Context) error {
-	t, err := h.loadTest(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	if !htmx(c) {
-		if t.RouterID != 0 {
-			return web.Redirect(c, routerHref(t.RouterID)+"?test="+i64(t.ID)+"#connection")
-		}
-		return web.Redirect(c, testReturn(t.ID, c.QueryParam("name"), formID(c.QueryParam("list"))))
-	}
-	return web.Render(c, http.StatusOK, testArea(h.testView(ctx, t, c.QueryParam("name"), formID(c.QueryParam("list")))))
-}
-
-// routerConfirm is It matches, continue (decision=trust) or Stop.
-func (h *handler) routerConfirm(c *echo.Context) error {
-	t, err := h.loadTest(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	next, err := h.Routers.Confirm(ctx, t.ID, web.Who(ctx), c.FormValue("decision") == "trust", web.Actor(ctx))
-	if errors.Is(err, routers.ErrNotConfirming) {
-		next = 0
-	} else if err != nil {
-		return err
-	}
-	if next == 0 {
-		next = t.ID
-	}
-	if t.RouterID != 0 {
-		return web.Redirect(c, routerHref(t.RouterID)+"?test="+i64(next)+"#connection")
-	}
-	return web.Redirect(c, testReturn(next, c.FormValue("name"), formID(c.FormValue("list"))))
-}
-
-// routerCreate is Save and sync: always allowed; with a passing test of
-// these values the router is connected and its initial sync queued.
 func (h *handler) routerCreate(c *echo.Context) error {
-	ctx := c.Request().Context()
-	f := routerForm{Name: c.FormValue("name"), ListID: formID(c.FormValue("list")), Conn: formConn(c), FirstHop: c.FormValue("first_hop")}
-	testID := formID(c.FormValue("test"))
-	id, err := h.Routers.Create(ctx, web.Who(ctx), f.Name, f.ListID, f.Conn, testID, web.Actor(ctx))
-	var fe store.FieldErrors
-	if errors.As(err, &fe) {
-		v := rtAddView{F: f, Errs: errText(ctx, fe), TestID: testID}
-		if testID != 0 {
-			if t, err := h.Routers.Test(ctx, testID, scope(ctx)); err == nil {
-				tv := h.testView(ctx, t, f.Name, f.ListID)
-				v.Test = &tv
-			}
-		}
-		return h.rtRenderAdd(c, http.StatusUnprocessableEntity, v)
-	}
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, routerHref(id)+"?added=1")
+	ctx, f, testID := c.Request().Context(), readRouterForm(c, web.FormID(c, "list")), web.FormID(c, "test")
+	id, err := h.Routers.Create(ctx, web.Who(ctx), f.Name, f.ListID, f.Conn, testID, web.ActorOf(c))
+	return saveResult(c, err, routerHref(id)+"?added=1", func(errs map[string]string) error {
+		return h.rtRenderAdd(c, http.StatusUnprocessableEntity, rtAddView{F: f, Errs: errs, TestID: testID, TestListID: f.ListID, Test: h.optTest(ctx, testID, 0, false)})
+	})
 }
 
-// ------------------------------------------------------------------ the router page
-
-type planRow struct {
-	Tag, Service, Want, Have, Action, Why string
-	Kind                                  string // marker
-}
-
-type rtPreviewView struct {
-	CanChange       bool
-	RouterID        int64
-	SyncID          int64
-	Running, Failed bool
-	WaitJob         int64 // the running job a queued preview waits for
-	Error           string
-	Read, Counts    string
-	Rows            []planRow
-	Script          string
-	ScriptHref      string
-	HasPushes       bool
-}
-
-type historyRow struct {
-	ID                int64
-	Time, Kind, Word  string
-	Marker, Detail    string
-	PlanHref, JobHref string
-}
+// ------------------------------------------------------------------ the router page & lifecycle
 
 type routerView struct {
-	// CanChange: the member may change the router (theirs, or manage_all);
-	// a reader sees no controls.
-	CanChange bool
-	R         routers.Router
-	Kind      string
-	Word      string
-	Line      string
-	Band      *failBand
-	Waiting   bool
-	Notice    string
-	Preview   *rtPreviewView
-	Tags      []planRow
-	TagsNote  string
-	Conn      connView
-	Test      *testView
-	History   []historyRow
-	OlderHref string
-	Activity  []eventLine
-	// lifecycle
-	Awaiting  *awaitingBand
-	Paused    bool
-	Removing  *removingBand
-	Drift     *driftBand
-	Unmanaged []unmanagedRow
-	Ignored   []unmanagedRow
-	Untagged  string
-	InfraPins string
+	DriftRepair, RemovingFailed            bool
+	R                                      routers.Router
+	Kind, Word, Line, Notice, TagsNote     string
+	OlderHref, FailRetry, RouterFP, JumpFP string
+	AwaitingText, AwaitingErr, AwaitingKey string
+	DriftText, DriftCheck                  string
+	RemovingJob, PreviewWait               int64
+	FailHops                               []routers.Hop
+	Preview                                *routers.Sync
+	Tags                                   []routers.TagPlan
+	Test                                   *routers.Test
+	History                                []routers.Sync
+	Activity                               []ui.EventLine
+	Unmanaged, Ignored                     []routers.UnmanagedTag
 }
 
-type failBand struct {
-	Problem, Count, Retry string
-	Hops                  []hopRow
-}
-
-type connView struct {
-	Router, Jump, FirstHop string
-	RouterFP, JumpFP       string
-	List, Forwarder        string
-	Drift                  string // the drift check's interval and repair
-}
-
-const historyPage = 20
-
-func (h *handler) routerPage(c *echo.Context) error {
-	r, err := h.loadRouter(c)
-	if err != nil {
-		return err
+func (h *handler) hostFP(ctx context.Context, addr string) string {
+	if k, err := h.SSH.KnownHost(ctx, addr); err == nil {
+		return k.Fingerprint
 	}
-	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
-	v := routerView{R: r, CanChange: scope(ctx).Writes(r.OwnerID), Waiting: !r.Connected() && r.State == "active"}
+	return i18n.T(ctx, "routers.not_pinned")
+}
+
+func (h *handler) routerPage(c *echo.Context, r routers.Router) error {
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	busy, err := h.Routers.Busy(ctx, r.ID)
-	if err != nil {
-		return err
-	}
-	st := routers.StatusOf(r, busy.Syncing)
-	v.Kind, v.Word = statusKind(st), i18n.T(ctx, "routers.status."+st)
-	if !r.LastSyncAt.IsZero() && !busy.Syncing {
-		v.Word += " · " + loc.Ago(r.LastSyncAt)
-	}
-	size, err := h.Lists.Size(ctx, r.ListID)
 	if err != nil {
 		return err
 	}
@@ -594,61 +528,44 @@ func (h *handler) routerPage(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	parts := []string{
-		i18n.T(ctx, "routers.state."+r.State),
-		i18n.T(ctx, "routers.follows", i18n.Args{"list": r.List, "services": loc.N("routers.services", int64(size)), "domains": loc.Number(int64(view.Result.Count()))}),
+	st := routers.StatusOf(r, busy.Syncing)
+	v := routerView{
+		R: r, Kind: statusKind(st), RouterFP: h.hostFP(ctx, r.Conn.Address()),
+		Word: joinDot(i18n.T(ctx, "routers.status."+st), cond(!r.LastSyncAt.IsZero() && !busy.Syncing, loc.Ago(r.LastSyncAt))),
+		Line: joinDot(
+			i18n.T(ctx, "routers.state."+r.State),
+			i18n.T(ctx, "routers.follows", i18n.Args{"list": r.List, "services": loc.N("routers.services", int64(len(view.Members))), "domains": loc.Number(int64(view.Result.Count()))}),
+			cond(r.Version != "", "RouterOS "+strings.TrimSuffix(r.Version, " (stable)")), r.Board,
+		) + web.OwnerNote(ctx, r.OwnerID),
+		FailRetry: cond(r.LastResult == "failed" && r.State != routers.StateAwaiting && busy.Retry, i18n.T(ctx, "routers.band.retry", i18n.Args{"time": loc.Clock(busy.StartAt)})),
 	}
-	if r.Version != "" {
-		parts = append(parts, "RouterOS "+strings.TrimSuffix(r.Version, " (stable)"))
+	if r.Conn.JumpHost != "" {
+		v.JumpFP = h.hostFP(ctx, r.Conn.JumpAddress())
 	}
-	if r.Board != "" {
-		parts = append(parts, r.Board)
-	}
-	v.Line = strings.Join(parts, " · ") + ownerNote(ctx, r.OwnerID)
-	if r.LastResult == "failed" && r.State != routers.StateAwaiting {
-		b := &failBand{Problem: r.LastError, Count: loc.N("routers.band.in_a_row", int64(r.Failures))}
-		if busy.Retry {
-			b.Retry = i18n.T(ctx, "routers.band.retry", i18n.Args{"time": loc.Clock(busy.StartAt)})
-		}
-		v.Band = b
-	}
-	switch {
-	case c.QueryParam("added") == "1":
-		v.Notice = i18n.T(ctx, "routers.band.added")
-		if v.Waiting {
-			v.Notice = ""
-		}
-	case c.QueryParam("synced") == "1":
-		v.Notice = i18n.T(ctx, "routers.band.sync_queued")
-	case c.QueryParam("saved") == "1":
-		v.Notice = i18n.T(ctx, "routers.band.saved")
-	case c.QueryParam("repairing") == "1":
-		v.Notice = i18n.T(ctx, "routers.band.repairing")
-	case c.QueryParam("adopted") != "":
-		v.Notice = i18n.T(ctx, "routers.band.adopted", i18n.Args{"tag": c.QueryParam("adopted")})
+	if tag := c.QueryParam("adopted"); tag != "" {
+		v.Notice = i18n.T(ctx, "routers.band.adopted", i18n.Args{"tag": tag})
+	} else if !(c.QueryParam("added") == "1" && !r.Connected() && r.State == "active") {
+		v.Notice = queryBand(c,
+			[2]string{"added", "routers.band.added"}, [2]string{"synced", "routers.band.sync_queued"},
+			[2]string{"saved", "routers.band.saved"}, [2]string{"repairing", "routers.band.repairing"},
+		)
 	}
 	last, planned, err := h.Routers.LatestPlan(ctx, r.ID)
 	if err != nil {
 		return err
 	}
 	if planned {
-		v.Tags = planRows(ctx, last.Plan)
-		v.TagsNote = i18n.T(ctx, "routers.tags.note", i18n.Args{"time": loc.Time(last.ReadAt), "kind": i18n.T(ctx, "routers.kind."+last.Kind)})
+		v.Tags, v.TagsNote = last.Plan, i18n.T(ctx, "routers.tags.note", i18n.Args{"time": loc.Time(last.ReadAt), "kind": i18n.T(ctx, "routers.kind."+last.Kind)})
 	}
-	// a preview shows for an hour, until closed or a sync read the router after it
 	if p, ok, err := h.Routers.LatestPreview(ctx, r.ID); err != nil {
 		return err
 	} else if superseded := planned && last.Kind == "sync" && last.ID > p.ID; ok && c.QueryParam("closed") != i64(p.ID) && !superseded {
-		pv := h.rtPreviewOf(ctx, r, p, busy)
-		v.Preview = &pv
-	}
-	if v.Conn, err = h.connOf(ctx, r); err != nil {
-		return err
+		v.Preview, v.PreviewWait = &p, busy.PreviewWaits
 	}
 	if err := h.lifeOf(ctx, &v); err != nil {
 		return err
 	}
-	testID := formID(c.QueryParam("test"))
+	testID := web.QueryID(c, "test")
 	if testID == 0 {
 		if t, ok, err := h.Routers.LatestTest(ctx, r.ID); err != nil {
 			return err
@@ -656,374 +573,351 @@ func (h *handler) routerPage(c *echo.Context) error {
 			testID = t.ID
 		}
 	}
-	if testID != 0 {
-		if t, err := h.Routers.Test(ctx, testID, scope(ctx)); err == nil && t.RouterID == r.ID {
-			tv := h.testView(ctx, t, "", 0)
-			v.Test = &tv
+	v.Test = h.optTest(ctx, testID, r.ID, true)
+	if ss, err := h.Routers.Syncs(ctx, r.ID, web.QueryID(c, "before"), historyPage+1); err != nil {
+		return err
+	} else {
+		if len(ss) > historyPage {
+			ss = ss[:historyPage]
+			v.OlderHref = routerHref(r.ID) + "?before=" + i64(ss[len(ss)-1].ID) + "#history"
+		}
+		v.History = ss
+	}
+	if v.Activity, err = h.recentActivity(ctx, routers.Subject(r.ID), r.Name, "routing.router_updated", func(p map[string]any) string {
+		return "routers.event." + firstComma(p)
+	}); err != nil {
+		return err
+	}
+	return renderPage(h, c, http.StatusOK, r.Name, routersPath, routerPage, v)
+}
+
+func (h *handler) lifeOf(ctx context.Context, v *routerView) error {
+	r, loc := v.R, i18n.From(ctx)
+	switch r.State {
+	case routers.StateAwaiting:
+		v.AwaitingText = i18n.T(ctx, pick(r.AwaitingUntil.After(h.Now()), "routers.band.awaiting", "routers.band.awaiting_over"), i18n.Args{"date": loc.ShortDate(r.AwaitingUntil)})
+		if pk, _, err := h.SSH.PublicKey(ctx); err == nil {
+			v.AwaitingKey = pk
+		}
+		if probes, err := h.Jobs.List(ctx, jobs.Filter{Type: routers.JobProbe, Subject: routers.Subject(r.ID), Limit: 1}); err != nil {
+			return err
+		} else if len(probes) > 0 && probes[0].State == jobs.Failed {
+			v.AwaitingErr = i18n.T(ctx, "routers.band.probe_error", i18n.Args{"time": loc.Time(probes[0].CreatedAt.Time), "error": probes[0].Error})
+		}
+	case routers.StateRemoving:
+		if id, err := h.Routers.RemovalJob(ctx, r.ID); err != nil {
+			return err
+		} else if v.RemovingJob = id; id == 0 {
+			v.RemovingFailed = true
+		} else if j, err := h.Jobs.Job(ctx, id); err == nil && (j.State == jobs.Failed || j.State == jobs.Cancelled) {
+			v.RemovingFailed = true
 		}
 	}
-	before := formID(c.QueryParam("before"))
-	ss, err := h.Routers.Syncs(ctx, r.ID, before, historyPage+1)
+	var repair bool
+	if len(r.Drift) > 0 || !r.ReadAt.IsZero() {
+		var err error
+		if repair, err = h.Settings.GetBool(ctx, conf.DriftRepair); err != nil {
+			return err
+		}
+	}
+	if len(r.Drift) > 0 {
+		d, _, err := h.Routers.LatestDrift(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		var what []string
+		for _, p := range d.Plan {
+			switch n := int64(p.Want - p.Have); {
+			case n > 0:
+				what = append(what, loc.N("routers.drift.fewer", n, i18n.Args{"tag": p.Tag}))
+			case n < 0:
+				what = append(what, loc.N("routers.drift.more", -n, i18n.Args{"tag": p.Tag}))
+			default:
+				what = append(what, i18n.T(ctx, "routers.drift.differs", i18n.Args{"tag": p.Tag}))
+			}
+		}
+		joined := strings.Join(pick(len(what) > 0, what, r.Drift), "; ")
+		v.DriftRepair = !repair
+		v.DriftText = pick(!r.DriftCheckedAt.IsZero(), i18n.T(ctx, "routers.band.drift", i18n.Args{"time": loc.Time(r.DriftCheckedAt), "what": joined}), i18n.T(ctx, "routers.drift")+": "+joined)
+	}
+	if r.LastResult == "failed" && r.State != routers.StateAwaiting {
+		if f, ok, err := h.Routers.LastFailure(ctx, r.ID); err != nil {
+			return err
+		} else if ok && f.Step == routers.StepConnect {
+			v.FailHops = routers.Hops(r, f, h.Routers.TailnetStatus(ctx))
+		}
+	}
+	us, err := h.Routers.Unmanaged(ctx, r.ID, scope(ctx))
 	if err != nil {
 		return err
 	}
-	if len(ss) > historyPage {
-		ss = ss[:historyPage]
-		v.OlderHref = routerHref(r.ID) + "?before=" + i64(ss[len(ss)-1].ID) + "#history"
+	for _, u := range us {
+		if u.Ignored {
+			v.Ignored = append(v.Ignored, u)
+		} else {
+			v.Unmanaged = append(v.Unmanaged, u)
+		}
 	}
-	for _, s := range ss {
-		v.History = append(v.History, h.historyRow(ctx, r, s))
+	if r.ReadAt.IsZero() {
+		return nil
 	}
-	if v.Activity, err = h.routerActivity(ctx, r); err != nil {
+	every, err := h.Settings.GetDuration(ctx, conf.DriftEvery)
+	if err != nil {
 		return err
 	}
-	return web.Render(c, http.StatusOK, routerPage(h.shell(c, r.Name, routersPath), v))
+	v.DriftCheck = i18n.T(ctx, pick(repair, "routers.conn.drift.on", "routers.conn.drift.off"), i18n.Args{"every": loc.Duration(every)})
+	return nil
 }
 
-func (h *handler) connOf(ctx context.Context, r routers.Router) (connView, error) {
-	v := connView{
-		Router:   fmt.Sprintf("%s@%s", r.Conn.User, r.Conn.Address()),
-		FirstHop: i18n.T(ctx, "routers.first_hop."+hopOf(r.Conn)),
-		List:     r.Conn.Names.List, Forwarder: r.Conn.Names.Forwarder,
-		RouterFP: i18n.T(ctx, "routers.not_pinned"),
+func previewRead(ctx context.Context, s routers.Sync) string {
+	if s.State != "done" {
+		return ""
 	}
-	if k, err := h.SSH.KnownHost(ctx, r.Conn.Address()); err == nil {
-		v.RouterFP = k.Fingerprint
-	}
-	if r.Conn.JumpHost != "" {
-		v.Jump = fmt.Sprintf("%s@%s", r.Conn.JumpUser, r.Conn.JumpAddress())
-		v.JumpFP = i18n.T(ctx, "routers.not_pinned")
-		if k, err := h.SSH.KnownHost(ctx, r.Conn.JumpAddress()); err == nil {
-			v.JumpFP = k.Fingerprint
-		}
-	}
-	return v, nil
-}
-
-func planRows(ctx context.Context, plan []routers.TagPlan) []planRow {
 	loc := i18n.From(ctx)
-	out := make([]planRow, 0, len(plan))
-	for _, p := range plan {
-		row := planRow{Tag: p.Tag, Service: p.Service, Have: loc.Number(int64(p.Have)), Action: i18n.T(ctx, "routers.plan."+p.Action)}
-		if row.Service == "" {
-			row.Service = "—"
-		}
-		row.Want = "—"
-		if p.Want >= 0 {
-			row.Want = loc.Number(int64(p.Want))
-		}
-		if p.Why != "" {
-			row.Why = i18n.T(ctx, "routers.why."+p.Why)
-		}
-		switch p.Action {
-		case routers.Update:
-			row.Kind = "running"
-		case routers.Remove:
-			row.Kind = "broken"
-		case routers.Unmanaged:
-			row.Kind = "look"
-		case routers.Forget:
-			row.Kind = "off"
-		default:
-			row.Kind = "ok"
-		}
-		out = append(out, row)
-	}
-	return out
+	return i18n.T(ctx, "routers.preview.read", i18n.Args{"time": loc.Time(s.ReadAt) + s.ReadAt.In(loc.TZ).Format(":05")})
 }
 
-func (h *handler) rtPreviewOf(ctx context.Context, r routers.Router, s routers.Sync, busy routers.Now) rtPreviewView {
-	loc := i18n.From(ctx)
-	v := rtPreviewView{CanChange: scope(ctx).Writes(r.OwnerID), RouterID: r.ID, SyncID: s.ID, Running: s.State == "running", Failed: s.State == "failed" || s.State == "cancelled", Error: s.Error}
-	if v.Running {
-		v.WaitJob = busy.PreviewWaits
-	}
-	if v.Running || v.Failed {
-		return v
-	}
-	v.Read = i18n.T(ctx, "routers.preview.read", i18n.Args{"time": loc.Time(s.ReadAt) + s.ReadAt.In(loc.TZ).Format(":05")})
-	var unmanaged int
+func previewCounts(ctx context.Context, s routers.Sync) string {
+	loc, unmanaged := i18n.From(ctx), 0
 	for _, p := range s.Plan {
 		if p.Action == routers.Unmanaged {
 			unmanaged++
 		}
 	}
-	var parts []string
-	if n := s.Added + s.Updated; n > 0 {
-		parts = append(parts, loc.N("routers.preview.updates", int64(n)))
-	}
-	if s.Removed > 0 {
-		parts = append(parts, loc.N("routers.preview.removals", int64(s.Removed)))
-	}
-	if s.Recorded > 0 {
-		parts = append(parts, loc.N("routers.preview.recorded", int64(s.Recorded)))
-	}
-	parts = append(parts, loc.N("routers.preview.unchanged", int64(s.Unchanged)))
-	if unmanaged > 0 {
-		parts = append(parts, loc.N("routers.preview.unmanaged", int64(unmanaged)))
-	}
-	v.Counts = strings.Join(parts, " · ")
-	v.Rows = planRows(ctx, s.Plan)
-	v.Script = s.Script
-	v.HasPushes = s.Added+s.Updated+s.Removed > 0
-	v.ScriptHref = routerHref(r.ID) + "/syncs/" + i64(s.ID) + "/script.rsc"
-	return v
+	return joinDot(
+		cond(s.Added+s.Updated > 0, loc.N("routers.preview.updates", int64(s.Added+s.Updated))),
+		cond(s.Removed > 0, loc.N("routers.preview.removals", int64(s.Removed))),
+		cond(s.Recorded > 0, loc.N("routers.preview.recorded", int64(s.Recorded))),
+		loc.N("routers.preview.unchanged", int64(s.Unchanged)),
+		cond(unmanaged > 0, loc.N("routers.preview.unmanaged", int64(unmanaged))),
+	)
 }
 
-func (h *handler) historyRow(ctx context.Context, r routers.Router, s routers.Sync) historyRow {
-	loc := i18n.From(ctx)
-	row := historyRow{ID: s.ID, Time: loc.Time(s.StartedAt), Kind: i18n.T(ctx, "routers.kind."+s.Kind),
-		PlanHref: routerHref(r.ID) + "/syncs/" + i64(s.ID)}
-	if s.JobID != 0 {
-		row.JobHref = "/jobs/" + i64(s.JobID)
-	}
-	switch s.State {
-	case "done":
-		row.Marker, row.Word = "ok", i18n.T(ctx, "routers.result.done")
-		var parts []string
-		if s.Kind == "preview" {
-			parts = append(parts, i18n.T(ctx, "routers.result.previewed"))
-		} else {
-			parts = append(parts, syncSummary(ctx, s))
-		}
-		if !s.FinishedAt.IsZero() {
-			parts = append(parts, loc.Duration(s.FinishedAt.Sub(s.StartedAt).Round(time.Second)))
-		}
-		if s.Trigger != "" {
-			parts = append(parts, i18n.T(ctx, "routers.trigger."+s.Trigger))
-		}
-		row.Detail = strings.Join(parts, " · ")
-	case "failed":
-		row.Marker, row.Word = "broken", i18n.T(ctx, "routers.result.failed", i18n.Args{"step": s.Step})
-		row.Detail = s.Error
-	case "cancelled":
-		row.Marker, row.Word = "off", i18n.T(ctx, "routers.result.cancelled")
-	default:
-		row.Marker, row.Word = "running", i18n.T(ctx, "routers.result.running")
-	}
-	return row
-}
-
-func (h *handler) routerActivity(ctx context.Context, r routers.Router) ([]eventLine, error) {
-	loc := i18n.From(ctx)
-	list, err := events.List(ctx, h.DB.R, events.Filter{Subject: routers.Subject(r.ID), Limit: 10})
-	if err != nil {
-		return nil, err
-	}
-	var out []eventLine
-	for _, e := range list {
-		args := i18n.Args{"subject": r.Name, "actor": e.Actor}
-		for k, val := range e.Payload {
-			args[k] = val
-		}
-		key := "event." + e.Type
-		if e.Type == "routing.router_updated" {
-			ch, _ := e.Payload["changes"].(string)
-			first, _, _ := strings.Cut(ch, ", ")
-			key = "routers.event." + first
-		}
-		text := e.Type
-		if loc.Has(key) {
-			text = loc.T(key, args)
-		}
-		out = append(out, eventLine{Time: loc.Ago(e.Time.Time), Text: text})
-	}
-	return out, nil
-}
-
-func (h *handler) routerSyncNow(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
-	}
-	if _, err := h.Routers.SyncNow(c.Request().Context(), r.ID, scope(c.Request().Context()), web.Actor(c.Request().Context())); errors.Is(err, routers.ErrNotActive) {
-		return echo.NewHTTPError(http.StatusConflict, "the router is not active")
-	} else if err != nil {
-		return err
-	}
-	return web.Redirect(c, routerHref(r.ID)+"?synced=1")
-}
-
-func (h *handler) routerPreviewStart(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
-	}
-	if _, err := h.Routers.Preview(c.Request().Context(), r.ID, scope(c.Request().Context()), web.Actor(c.Request().Context())); err != nil {
-		return err
-	}
-	return web.Redirect(c, routerHref(r.ID)+"#preview")
-}
-
-// routerPreviewArea is the preview area, polling itself while it runs.
-func (h *handler) routerPreviewArea(c *echo.Context) error {
-	r, err := h.loadRouter(c)
-	if err != nil {
-		return err
-	}
-	if !htmx(c) {
+func (h *handler) routerPreviewArea(c *echo.Context, r routers.Router) error {
+	if !web.HTMX(c) {
 		return web.Redirect(c, routerHref(r.ID)+"#preview")
 	}
 	ctx := c.Request().Context()
 	p, ok, err := h.Routers.LatestPreview(ctx, r.ID)
-	if err != nil {
-		return err
-	}
-	if !ok {
+	if err != nil || !ok {
+		if err != nil {
+			return err
+		}
 		return c.NoContent(http.StatusOK)
 	}
 	busy, err := h.Routers.Busy(ctx, r.ID)
 	if err != nil {
 		return err
 	}
-	return web.Render(c, http.StatusOK, previewArea(h.rtPreviewOf(ctx, r, p, busy)))
+	return web.Render(c, http.StatusOK, previewArea(p, scope(ctx).Writes(r.OwnerID), busy.PreviewWaits))
 }
 
-func (h *handler) loadSync(c *echo.Context, r routers.Router) (routers.Sync, error) {
-	id, err := strconv.ParseInt(c.Param("sync"), 10, 64)
-	if err != nil {
-		return routers.Sync{}, echo.ErrNotFound
-	}
-	s, err := h.Routers.SyncRecord(c.Request().Context(), r.ID, id)
-	if errors.Is(err, routers.ErrNotFound) {
-		return s, echo.ErrNotFound
-	}
-	return s, err
-}
-
-type syncPageView struct {
-	R    routers.Router
-	S    routers.Sync
-	Row  historyRow
-	Rows []planRow
-	Read string
-}
-
-func (h *handler) routerSyncPage(c *echo.Context) error {
-	r, err := h.loadRouter(c)
-	if err != nil {
-		return err
-	}
-	s, err := h.loadSync(c, r)
-	if err != nil {
-		return err
-	}
+func (h *handler) routerSyncPage(c *echo.Context, p routerSyncPair) error {
 	ctx := c.Request().Context()
-	v := syncPageView{R: r, S: s, Row: h.historyRow(ctx, r, s), Rows: planRows(ctx, s.Plan)}
-	if !s.ReadAt.IsZero() {
-		v.Read = i18n.From(ctx).Time(s.ReadAt)
-	}
-	title := i18n.T(ctx, "routers.sync.title", i18n.Args{"kind": i18n.T(ctx, "routers.kind."+s.Kind), "id": s.ID})
-	return web.Render(c, http.StatusOK, routerSyncPage(h.shell(c, title, routersPath), v, title))
-}
-
-func (h *handler) routerScript(c *echo.Context) error {
-	r, err := h.loadRouter(c)
-	if err != nil {
-		return err
-	}
-	s, err := h.loadSync(c, r)
-	if err != nil {
-		return err
-	}
-	if s.Script == "" {
-		return echo.ErrNotFound
-	}
-	c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="proxier-sync-%s-preview.rsc"`, strings.ToLower(safeFile(r.Name))))
-	return c.Blob(http.StatusOK, "text/plain; charset=utf-8", []byte(s.Script))
+	title := i18n.T(ctx, "routers.sync.title", i18n.Args{"kind": i18n.T(ctx, "routers.kind."+p.S.Kind), "id": p.S.ID})
+	return web.Render(c, http.StatusOK, routerSyncPage(h.shell(c, title, routersPath), p.R, p.S, cond(!p.S.ReadAt.IsZero(), i18n.From(ctx).Time(p.S.ReadAt))))
 }
 
 func safeFile(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('-')
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '-'
+	}, s)
+}
+
+// ------------------------------------------------------------------ edit, list, adopt
+
+func (h *handler) renderRouterEdit(c *echo.Context, status int, r routers.Router, f routerForm, errs map[string]string) error {
+	return web.Render(c, status, routerEditPage(h.shell(c, i18n.T(c.Request().Context(), "routers.edit.title", i18n.Args{"name": r.Name}), routersPath), r, f, errs))
+}
+
+func (h *handler) routerEdit(c *echo.Context, r routers.Router) error {
+	ctx, f := c.Request().Context(), readRouterForm(c, r.ListID)
+	_, err := h.Routers.Edit(ctx, r.ID, scope(ctx), f.Name, f.Conn, web.ActorOf(c))
+	return saveResult(c, err, routerHref(r.ID)+"?saved=1", func(errs map[string]string) error {
+		return h.renderRouterEdit(c, http.StatusUnprocessableEntity, r, f, errs)
+	})
+}
+
+func (h *handler) renderListPick(c *echo.Context, status int, r routers.Router, errMsg string) error {
+	ctx := c.Request().Context()
+	all, err := h.writableLists(ctx)
+	if err != nil {
+		return err
+	}
+	return web.Render(c, status, routerListPage(h.shell(c, i18n.T(ctx, "routers.list.title", i18n.Args{"name": r.Name}), routersPath), r, all, errMsg))
+}
+
+func (h *handler) routerSetList(c *echo.Context, r routers.Router) error {
+	ctx := c.Request().Context()
+	err := h.Routers.SetList(ctx, r.ID, scope(ctx), web.FormID(c, "list"), web.ActorOf(c))
+	return saveResult(c, err, routerHref(r.ID)+"?saved=1", func(errs map[string]string) error {
+		return h.renderListPick(c, http.StatusUnprocessableEntity, r, errs["list"])
+	})
+}
+
+type adoptOffer struct{ How, Label, What string }
+
+type adoptView struct {
+	R            routers.Router
+	U            routers.UnmanagedTag
+	Intro, Error string
+	Offers       []adoptOffer
+}
+
+func adoptViewOf(ctx context.Context, r routers.Router, u routers.UnmanagedTag) adoptView {
+	loc := i18n.From(ctx)
+	v := adoptView{R: r, U: u, Intro: loc.N("routers.adopt.intro", int64(u.Entries), i18n.Args{"tag": u.Tag, "router": r.Name, "list": r.List})}
+	if !routers.Adoptable(u.Tag) {
+		v.Intro = i18n.T(ctx, "routers.adopt.invalid", i18n.Args{"tag": u.Tag})
+		return v
+	}
+	for _, sel := range u.Catalog {
+		if u.Existing == nil && !writesAll(ctx) {
+			break
+		}
+		how, _, _ := strings.Cut(sel, ":")
+		v.Offers = append(v.Offers, adoptOffer{how, i18n.T(ctx, "routers.adopt.as", i18n.Args{"selector": sel}), i18n.T(ctx, "routers.adopt.as.what", i18n.Args{"list": r.List})})
+	}
+	if u.Existing != nil {
+		v.Offers = append(v.Offers, adoptOffer{routers.AdoptExisting, i18n.T(ctx, "routers.adopt.existing", i18n.Args{"tag": u.Tag, "list": r.List}), i18n.T(ctx, "routers.adopt.existing.what")})
+	} else {
+		v.Offers = append(v.Offers, adoptOffer{routers.AdoptCustom, loc.N("routers.adopt.custom", int64(u.Entries)), i18n.T(ctx, "routers.adopt.custom.what", i18n.Args{"tag": u.Tag})})
+	}
+	return v
+}
+
+func (h *handler) adoptPost(c *echo.Context, p unmanagedPair) error {
+	ctx, r, u := c.Request().Context(), p.R, p.U
+	_, err := h.Routers.Adopt(ctx, r.ID, scope(ctx), u.Tag, c.FormValue("how"), web.ActorOf(c))
+	var ge *lists.GuardError
+	var taken *services.TagTakenError
+	errMsg := ""
+	switch {
+	case err == nil:
+		return web.Redirect(c, routerHref(r.ID)+"?adopted="+url.QueryEscape(u.Tag))
+	case errors.As(err, &ge):
+		errMsg = ge.Error()
+	case errors.Is(err, routers.ErrInvalidTag), errors.Is(err, routers.ErrNoOffer), errors.As(err, &taken):
+		return echo.NewHTTPError(http.StatusConflict, "that way of adopting isn't offered")
+	default:
+		errs, ok := fieldErrs(ctx, err)
+		if !ok {
+			return err
+		}
+		errMsg = firstErr(errs)
+	}
+	v := adoptViewOf(ctx, r, u)
+	v.Error = errMsg
+	return renderPage(h, c, http.StatusConflict, i18n.T(ctx, "routers.adopt.title", i18n.Args{"tag": u.Tag}), routersPath, adoptPage, v)
+}
+
+// ------------------------------------------------------------------ dashboard
+
+type dashRouter struct {
+	ID               int64
+	Name, Kind, Word string
+}
+type dashSnap struct {
+	ID  int64
+	Tag string
+	Pct int
+}
+
+// DashView is the dashboard's Routing area.
+type DashView struct {
+	InSync, Digest string
+	Routers        []dashRouter
+	Snapshots      []dashSnap
+}
+
+// Dashboard builds the dashboard's Routing area (nil when nothing is configured).
+func Dashboard(ctx context.Context, d Deps, w access.Who) (*DashView, error) {
+	h, loc, sc := &handler{Deps: d}, i18n.From(ctx), w.Scope(access.Routing)
+	rs, err := d.Routers.List(ctx, sc)
+	if err != nil {
+		return nil, err
+	}
+	var rows []services.Row
+	if lists.WritesAll(sc) {
+		if rows, err = d.Services.List(ctx, sc, services.Filter{State: "waiting"}); err != nil {
+			return nil, err
 		}
 	}
-	return b.String()
+	ev, digested, err := d.Refresh.LastDigest(ctx)
+	if err != nil || (len(rs) == 0 && len(rows) == 0 && !digested) {
+		return nil, err
+	}
+	v := &DashView{Digest: i18n.T(ctx, "routers.dash.refresh.none")}
+	var attention, rest []dashRouter
+	inSync := 0
+	for _, r := range rs {
+		row := dashRouter{ID: r.ID, Name: r.Name}
+		watch, watched, err := h.watchOf(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case r.State == routers.StateActive && r.LastResult == "failed":
+			step, err := h.failureStep(ctx, r.ID)
+			if err != nil {
+				return nil, err
+			}
+			row.Kind = "broken"
+			row.Word = pick(step != "", i18n.T(ctx, "routers.dash.failed", i18n.Args{"step": step, "ago": loc.Ago(r.LastSyncAt)}), i18n.T(ctx, "routers.status.failed")+" · "+loc.Ago(r.LastSyncAt))
+			attention = append(attention, row)
+			continue
+		case watched:
+			row.Kind, row.Word = "look", strings.TrimPrefix(watch, "▲ ")
+			attention = append(attention, row)
+			continue
+		case r.State == routers.StateAwaiting:
+			row.Kind, row.Word = "look", i18n.T(ctx, "routers.state.awaiting")
+		case r.State != routers.StateActive:
+			row.Kind, row.Word = "off", i18n.T(ctx, "routers.state."+r.State)
+		case r.LastResult == "synced":
+			inSync++
+			row.Kind, row.Word = "ok", i18n.T(ctx, "routers.word.synced", i18n.Args{"ago": loc.Ago(r.LastSyncAt)})
+		default:
+			row.Kind, row.Word = "unknown", i18n.T(ctx, "routers.word.never")
+		}
+		rest = append(rest, row)
+	}
+	v.Routers, v.InSync = rest, cond(len(rs) > 0, loc.N("routers.dash.in_sync", int64(inSync)))
+	if len(attention) > 0 {
+		v.Routers = attention
+		for _, r := range rest {
+			if r.Kind == "look" {
+				v.Routers = append(v.Routers, r)
+			}
+		}
+	}
+	for _, s := range rows {
+		if sn, ok, err := d.Refresh.Waiting(ctx, s.ID); err != nil {
+			return nil, err
+		} else if ok {
+			v.Snapshots = append(v.Snapshots, dashSnap{ID: s.ID, Tag: s.Tag, Pct: sn.LostPct})
+		}
+	}
+	if digested {
+		v.Digest = loc.N("routers.dash.digest", payloadInt(ev.Payload["changed"]), i18n.Args{
+			"time": loc.Time(ev.Time.Time), "added": loc.Number(payloadInt(ev.Payload["added"])),
+			"removed": loc.Number(payloadInt(ev.Payload["removed"])), "rejected": loc.Number(payloadInt(ev.Payload["rejected"])),
+		})
+	}
+	return v, nil
 }
 
-// ------------------------------------------------------------------ edit connection, routing list
-
-type editView struct {
-	R    routers.Router
-	F    routerForm
-	Errs map[string]string
-}
-
-func (h *handler) routerEditPage(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
+func payloadInt(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int:
+		return int64(n)
+	case int64:
+		return n
 	}
-	return h.renderEdit(c, http.StatusOK, editView{R: r, F: routerForm{Name: r.Name, ListID: r.ListID, Conn: r.Conn, FirstHop: hopOf(r.Conn)}})
-}
-
-func (h *handler) renderEdit(c *echo.Context, status int, v editView) error {
-	ctx := c.Request().Context()
-	title := i18n.T(ctx, "routers.edit.title", i18n.Args{"name": v.R.Name})
-	return web.Render(c, status, routerEditPage(h.shell(c, title, routersPath), v, title))
-}
-
-func (h *handler) routerEdit(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	f := routerForm{Name: c.FormValue("name"), ListID: r.ListID, Conn: formConn(c), FirstHop: c.FormValue("first_hop")}
-	_, err = h.Routers.Edit(ctx, r.ID, scope(ctx), f.Name, f.Conn, web.Actor(ctx))
-	var fe store.FieldErrors
-	if errors.As(err, &fe) {
-		return h.renderEdit(c, http.StatusUnprocessableEntity, editView{R: r, F: f, Errs: errText(ctx, fe)})
-	}
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, routerHref(r.ID)+"?saved=1")
-}
-
-type listPickView struct {
-	R     routers.Router
-	Lists []lists.List
-	Err   string
-}
-
-func (h *handler) routerListPage(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
-	}
-	return h.renderListPick(c, http.StatusOK, listPickView{R: r})
-}
-
-func (h *handler) renderListPick(c *echo.Context, status int, v listPickView) error {
-	ctx := c.Request().Context()
-	all, err := h.Lists.All(ctx, scope(ctx).Writable())
-	if err != nil {
-		return err
-	}
-	v.Lists = all
-	title := i18n.T(ctx, "routers.list.title", i18n.Args{"name": v.R.Name})
-	return web.Render(c, status, routerListPage(h.shell(c, title, routersPath), v, title))
-}
-
-func (h *handler) routerSetList(c *echo.Context) error {
-	r, err := h.loadRouterToChange(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	err = h.Routers.SetList(ctx, r.ID, scope(ctx), formID(c.FormValue("list")), web.Actor(ctx))
-	var fe store.FieldErrors
-	if errors.As(err, &fe) {
-		return h.renderListPick(c, http.StatusUnprocessableEntity, listPickView{R: r, Err: i18n.T(ctx, fe["list"])})
-	}
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, routerHref(r.ID)+"?saved=1")
+	return 0
 }

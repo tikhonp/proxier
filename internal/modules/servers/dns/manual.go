@@ -10,19 +10,12 @@ import (
 
 // Found is what one check of a record made by hand found.
 type Found struct {
-	// OK: every answer is the IP, and nothing else.
-	OK bool
-	// Zone is the zone the name was found in, "" when its nameservers could
-	// not be found.
+	OK   bool
 	Zone string
-	// Said is who answered what: "ns1.example.net (192.0.2.53) answered nothing".
 	Said string
 }
 
-// Apex finds the zone name is in, for a name in none of the Cloudflare zones:
-// the nearest of its parents (or the name itself, when it has two labels)
-// that has nameservers. It asks only about the parents, never about the name,
-// so no resolver caches a "no such name" for it. "" when none has any.
+// Apex finds the nearest parent zone (or name itself for two labels) with nameservers.
 func (w Waiter) Apex(ctx context.Context, name string) string {
 	zone, _, _ := w.defaults().zoneOf(ctx, name)
 	return zone
@@ -54,10 +47,7 @@ func (w Waiter) zoneOf(ctx context.Context, name string) (string, Zone, error) {
 	return "", Zone{}, fmt.Errorf("no nameservers found for %s (%s)", name, strings.Join(errs, "; "))
 }
 
-// Check asks once whether name points to ip and nowhere else. It asks the
-// zone's own nameservers, which cache nothing, so a check made before the
-// record exists does not delay it later. When they can't be asked it asks
-// the public resolvers instead. err is set only when no one could be asked.
+// Check asks once whether name points only to ip (authoritative first, public fallback).
 func (w Waiter) Check(ctx context.Context, name, ip string) (Found, error) {
 	want, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -99,8 +89,7 @@ func (w Waiter) checkAuthoritative(ctx context.Context, z Zone, name string, wan
 		if !only(addrs, want) {
 			f.OK = false
 		}
-		line := fmt.Sprintf("%s answered %s", ns.Name, describe(addrs))
-		if !seen[line] {
+		if line := fmt.Sprintf("%s answered %s", ns.Name, describe(addrs)); !seen[line] {
 			seen[line] = true
 			said = append(said, line)
 		}
@@ -134,8 +123,6 @@ func (w Waiter) checkPublic(ctx context.Context, name string, want netip.Addr) (
 	return f, nil
 }
 
-// only: addrs is want alone. A second address would send some clients
-// elsewhere.
 func only(addrs []netip.Addr, want netip.Addr) bool {
 	if len(addrs) == 0 {
 		return false

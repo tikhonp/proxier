@@ -17,22 +17,13 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// SubscriberName is the notifier's cursor key.
 const SubscriberName = "platform.notifier"
 
-func unmarshalMessage(s string, m *Message) error { return json.Unmarshal([]byte(s), m) }
-
-// Subscriber is the notifier: it reacts to every committed event.
 func (s *Service) Subscriber() events.Subscriber {
 	return events.Subscriber{Name: SubscriberName, Handle: s.handle}
 }
 
-// handle runs in the transaction that advances the notifier's cursor, so
-// each recipient's notification and its job are queued exactly once; the
-// unique key still guards a replay. Each recipient gets their own row and
-// job, so one chat failing neither holds up nor repeats another's.
 func (s *Service) handle(ctx context.Context, tx *sqlx.Tx, e events.Event) error {
-	// A notification about a failed notification would loop.
 	if strings.HasPrefix(e.Type, eventPrefix) || (e.Type == "job.failed" && e.Payload["type"] == deliverType) {
 		return nil
 	}
@@ -42,13 +33,9 @@ func (s *Service) handle(ctx context.Context, tx *sqlx.Tx, e events.Event) error
 	}
 	var chans []Channel
 	for _, c := range s.allChannels() {
-		// Nothing is queued while the channel is not set up, and enabling it
-		// later sends no backlog of stale alarms.
-		ok, err := c.Configured(ctx)
-		if err != nil {
+		if ok, err := c.Configured(ctx); err != nil {
 			return err
-		}
-		if ok {
+		} else if ok {
 			chans = append(chans, c)
 		}
 	}
@@ -62,12 +49,13 @@ func (s *Service) handle(ctx context.Context, tx *sqlx.Tx, e events.Event) error
 	byLang := map[i18n.Lang]Message{}
 	for _, c := range chans {
 		for _, m := range to {
-			// A member with no address there gets nothing, and nothing waits
-			// for them to choose one.
 			if c.Address(m) == "" {
 				continue
 			}
-			lang := s.language(m)
+			lang := i18n.EN
+			if m.Language.Valid() {
+				lang = m.Language
+			}
 			msg, done := byLang[lang]
 			if !done {
 				msg = s.render(ctx, e, t, lang)
@@ -81,8 +69,6 @@ func (s *Service) handle(ctx context.Context, tx *sqlx.Tx, e events.Event) error
 	return nil
 }
 
-// queue stores one recipient's notification and its delivery job. A replay
-// of the event finds the row and queues nothing.
 func (s *Service) queue(ctx context.Context, tx *sqlx.Tx, e events.Event, t events.Type, c Channel, member int64, lang i18n.Lang, m Message) error {
 	msg, err := json.Marshal(m)
 	if err != nil {
@@ -102,41 +88,25 @@ func (s *Service) queue(ctx context.Context, tx *sqlx.Tx, e events.Event, t even
 	if err != nil {
 		return err
 	}
-	req := jobs.Request{
-		Type: deliverType, Payload: map[string]any{"notification_id": id},
-		CreatedBy: fmt.Sprintf("event:%d", e.ID),
-	}
-	if key := groupKey(t, e); key != "" {
-		// The first of a recipient's group waits out the window; the others
-		// merge into its job while it waits.
-		req.Payload = deliverPayload{IDs: []int64{id}, Type: e.Type, Key: key}
-		req.CoalescingKey = fmt.Sprintf("group:%s:%d:%s:%s", c.Name(), member, e.Type, key)
-		req.Delay = GroupWindow
+	req := jobs.Request{Type: deliverType, Payload: map[string]any{"notification_id": id}, CreatedBy: fmt.Sprintf("event:%d", e.ID)}
+	if t.Group != nil {
+		if key := t.Group(e.Payload); key != "" {
+			req.Payload = deliverPayload{IDs: []int64{id}, Type: e.Type, Key: key}
+			req.CoalescingKey = fmt.Sprintf("group:%s:%d:%s:%s", c.Name(), member, e.Type, key)
+			req.Delay = GroupWindow
+		}
 	}
 	q, err := s.j.Enqueue(ctx, tx, req)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE notifications SET job_id = ? WHERE id = ?`, q.ID, id)
-	return err
+	return db.Exec(ctx, tx, `UPDATE notifications SET job_id = ? WHERE id = ?`, q.ID, id)
 }
 
-// language is the member's own, English when theirs isn't one there is.
-func (s *Service) language(m auth.Member) i18n.Lang {
-	if m.Language.Valid() {
-		return m.Language
-	}
-	return i18n.EN
-}
-
-// render writes the message in a recipient's language, with the names of
-// this moment. A text that cannot be built falls back to the event's type, so
-// a missing translation never stalls the notifier's cursor.
 func (s *Service) render(ctx context.Context, e events.Event, t events.Type, lang i18n.Lang) Message {
-	loc := s.cat.Localizer(lang, s.zone(ctx))
+	loc := s.cat.Localizer(lang, s.st.Location(ctx, time.UTC))
 	ctx = i18n.WithLocalizer(ctx, loc)
 	ref := s.name(ctx, e.Subject)
-
 	msg, err := s.compose(ctx, e, t, loc, ref)
 	if err != nil {
 		s.log.Error("notify: render", "event", e.ID, "type", e.Type, "error", err)
@@ -154,27 +124,13 @@ func (s *Service) render(ctx context.Context, e events.Event, t events.Type, lan
 	return msg
 }
 
-// zone is the display time zone, UTC when the setting can't be read.
-func (s *Service) zone(ctx context.Context) *time.Location {
-	if name, err := s.st.Get(ctx, "general.time_zone"); err == nil {
-		if l, err := time.LoadLocation(name); err == nil {
-			return l
-		}
-	}
-	return time.UTC
-}
-
 func (s *Service) compose(ctx context.Context, e events.Event, t events.Type, loc *i18n.Localizer, ref ui.SubjectRef) (Message, error) {
 	s.mu.RLock()
 	r := s.renderers[e.Module]
 	s.mu.RUnlock()
 	if r != nil {
-		m, ok, err := r.RenderNotification(ctx, e, loc)
-		if err != nil {
-			return Message{}, err
-		}
-		if ok {
-			return m, nil
+		if m, ok, err := r.RenderNotification(ctx, e, loc); err != nil || ok {
+			return m, err
 		}
 	}
 	args := i18n.Args{"subject": ref.Label, "actor": e.Actor}
@@ -200,8 +156,6 @@ func (s *Service) compose(ctx context.Context, e events.Event, t events.Type, lo
 	return m, nil
 }
 
-// link is the absolute address of a page of this instance. A subject without a
-// page leads to Activity, where its event is.
 func (s *Service) link(href string) string {
 	if s.base == nil {
 		return ""
@@ -212,23 +166,17 @@ func (s *Service) link(href string) string {
 	return strings.TrimRight(s.base.String(), "/") + href
 }
 
-// rebase puts a stored page link on the current base URL. A message is
-// rendered when queued, so a notification queued before PROXIER_BASE_URL
-// changed holds the old host; sending it would open the old address, or be
-// refused by Telegram when that was a localhost one. The page path is kept.
 func (s *Service) rebase(raw string) string {
 	if raw == "" || s.base == nil {
 		return raw
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return raw
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		u.Scheme, u.Host, u.User = s.base.Scheme, s.base.Host, nil
+		return u.String()
 	}
-	u.Scheme, u.Host, u.User = s.base.Scheme, s.base.Host, nil
-	return u.String()
+	return raw
 }
 
-// name resolves a subject to its label and page, "type:id" when nobody names it.
 func (s *Service) name(ctx context.Context, sub events.Subject) ui.SubjectRef {
 	if sub.Type == "" {
 		return ui.SubjectRef{}
@@ -252,19 +200,17 @@ func (s *Service) name(ctx context.Context, sub events.Subject) ui.SubjectRef {
 	return ui.SubjectRef{Label: sub.String()}
 }
 
-// platformNames names the platform's own subject types.
 func (s *Service) platformNames(ctx context.Context, sub events.Subject) (map[string]ui.SubjectRef, error) {
-	ref := ui.SubjectRef{}
+	var ref ui.SubjectRef
 	switch sub.Type {
-	case "member", "admin": // admin:1 is the subject of events recorded before members
+	case "member", "admin":
 		ref = ui.SubjectRef{Label: sub.String(), Href: "/settings/security"}
 		if m, err := s.a.Member(ctx, auth.SubjectMember(sub)); err == nil {
 			ref.Label = m.Username
 		}
 	case "job":
 		label := "#" + sub.ID
-		var typ string
-		if err := s.d.R.GetContext(ctx, &typ, `SELECT type FROM jobs WHERE id = ?`, sub.ID); err == nil {
+		if typ, err := db.Get[string](ctx, s.d.R, `SELECT type FROM jobs WHERE id = ?`, sub.ID); err == nil {
 			title := typ
 			if k := "job." + typ; i18n.From(ctx).Has(k) {
 				title = i18n.T(ctx, k)
@@ -286,11 +232,4 @@ func (s *Service) platformNames(ctx context.Context, sub events.Subject) (map[st
 		return nil, nil
 	}
 	return map[string]ui.SubjectRef{sub.ID: ref}, nil
-}
-
-func groupKey(t events.Type, e events.Event) string {
-	if t.Group == nil {
-		return ""
-	}
-	return t.Group(e.Payload)
 }

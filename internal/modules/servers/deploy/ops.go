@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,18 +18,14 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/sshx"
 )
 
-// opPayload is the payload of the light operations.
 type opPayload struct {
 	base
-	// Before holds the images of the stack before an image update.
-	Before map[string]remote.Image `json:"before,omitempty"`
-	// Changed names the images an update changed.
-	Changed []string `json:"changed_images,omitempty"`
-	// BootID is the boot before a reboot.
-	BootID string `json:"boot_id,omitempty"`
+	Before  map[string]remote.Image `json:"before,omitempty"`
+	Changed []string                `json:"changed_images,omitempty"`
+	BootID  string                  `json:"boot_id,omitempty"`
 }
 
-// Restart queues a restart of the stack (docker compose restart), then a self-check.
+// Restart queues a stack restart followed by a self-check.
 func (s *Service) Restart(ctx context.Context, serverID int64, actor string) (int64, error) {
 	return s.enqueueOp(ctx, serverID, JobRestart, "restart", actor)
 }
@@ -38,14 +35,12 @@ func (s *Service) UpdateImages(ctx context.Context, serverID int64, actor string
 	return s.enqueueOp(ctx, serverID, JobUpdateImages, "images", actor)
 }
 
-// Reboot restarts the machine and waits for it.
+// Reboot restarts the machine and waits for it to come back.
 func (s *Service) Reboot(ctx context.Context, serverID int64, actor string) (int64, error) {
 	return s.enqueueOp(ctx, serverID, JobReboot, "reboot", actor)
 }
 
-// ContainerLogs queues a read-only job that writes the last 200 lines of every
-// service into its log. It is allowed on an active server, and on a failed one
-// whose stack was uploaded.
+// ContainerLogs queues a read-only job collecting the last 200 lines per service.
 func (s *Service) ContainerLogs(ctx context.Context, serverID int64, actor string) (int64, error) {
 	srv, err := store.GetServer(ctx, s.DB.R, serverID)
 	if err != nil {
@@ -81,16 +76,12 @@ func (s *Service) enqueueOp(ctx context.Context, serverID int64, typ, kind, acto
 	return e.ID, err
 }
 
-// loadOp reads the payload of an operation and renders the version in force.
 func (s *Service) loadOp(ctx context.Context, r *jobs.Run) (*computed, opPayload, error) {
 	var p opPayload
 	if err := r.Payload(&p); err != nil {
 		return nil, p, err
 	}
-	srv, err := s.activeServer(ctx, s.DB.R, p.ServerID)
-	if errors.Is(err, ErrNotActive) {
-		return nil, p, jobs.Permanent(errors.New("the server is not active any more"))
-	}
+	srv, err := s.activeServerForJob(ctx, p.ServerID)
 	if err != nil {
 		return nil, p, err
 	}
@@ -102,7 +93,27 @@ func (s *Service) loadOp(ctx context.Context, r *jobs.Run) (*computed, opPayload
 	return c, p, nil
 }
 
-// openOp makes the running deployment of an operation (no files), once.
+func (s *Service) opStep(name string, fn func(context.Context, *jobs.Run, *computed, opPayload) error) jobs.Step {
+	return jobs.CancellableStep(name, func(ctx context.Context, r *jobs.Run) error {
+		c, p, err := s.loadOp(ctx, r)
+		if err != nil {
+			return err
+		}
+		return fn(ctx, r, c, p)
+	})
+}
+
+func (s *Service) opSSHStep(name string, open bool, fn func(context.Context, *jobs.Run, *computed, opPayload, *sshx.Client, remote.Env) error) jobs.Step {
+	return s.opStep(name, func(ctx context.Context, r *jobs.Run, c *computed, p opPayload) error {
+		if open {
+			if err := s.openOp(ctx, r, c, p.Kind); err != nil {
+				return err
+			}
+		}
+		return s.withSSH(ctx, r, c.Srv, func(conn *sshx.Client, env remote.Env) error { return fn(ctx, r, c, p, conn, env) })
+	})
+}
+
 func (s *Service) openOp(ctx context.Context, r *jobs.Run, c *computed, kind string) error {
 	if _, ok, err := store.RunningDeployment(ctx, s.DB.R, c.Srv.ID, kind); err != nil || ok {
 		return err
@@ -110,40 +121,11 @@ func (s *Service) openOp(ctx context.Context, r *jobs.Run, c *computed, kind str
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		_, err := store.InsertDeployment(ctx, tx, store.Deployment{
 			ServerID: c.Srv.ID, Kind: kind, TemplateVersion: c.Srv.TemplateVersion, Params: c.Srv.Params, JobID: nullInt(r.Info().ID),
-		}, db.At(s.now()))
+		}, db.At(s.Now()))
 		return err
 	})
 }
 
-func (s *Service) restart(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	if err := s.openOp(ctx, r, c, p.Kind); err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	return remote.RestartStack(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir)
-}
-
-func (s *Service) opSelfCheck(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	attempts := selfCheckAttempts
-	if p.Kind == "reboot" {
-		attempts *= 3 // docker starts after SSH does
-	}
-	return s.selfCheck(ctx, r, c, attempts)
-}
-
-// storedEndpoints are the endpoints clients use now.
 func (s *Service) storedEndpoints(ctx context.Context, serverID int64) ([]endpoint.Endpoint, error) {
 	rows, err := store.Endpoints(ctx, s.DB.R, serverID)
 	if err != nil {
@@ -152,11 +134,15 @@ func (s *Service) storedEndpoints(ctx context.Context, serverID int64) ([]endpoi
 	return sealed.OpenEndpoints(s.Vault, rows)
 }
 
-func (s *Service) opProxyTest(ctx context.Context, r *jobs.Run) error {
-	c, _, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
+func (s *Service) opSelfCheck(ctx context.Context, r *jobs.Run, c *computed, p opPayload) error {
+	attempts := selfCheckAttempts
+	if p.Kind == "reboot" {
+		attempts *= 3
 	}
+	return s.selfCheck(ctx, r, c, attempts)
+}
+
+func (s *Service) opProxyTest(ctx context.Context, r *jobs.Run, c *computed, _ opPayload) error {
 	eps, err := s.storedEndpoints(ctx, c.Srv.ID)
 	if err != nil {
 		return err
@@ -164,11 +150,7 @@ func (s *Service) opProxyTest(ctx context.Context, r *jobs.Run) error {
 	return s.proxyTest(ctx, r, eps, c.Rendered.ProxyTestURL)
 }
 
-func (s *Service) opRecord(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) opRecord(ctx context.Context, r *jobs.Run, c *computed, p opPayload) error {
 	dep, ok, err := store.RunningDeployment(ctx, s.DB.R, c.Srv.ID, p.Kind)
 	if err != nil {
 		return err
@@ -178,7 +160,7 @@ func (s *Service) opRecord(ctx context.Context, r *jobs.Run) error {
 		return nil
 	}
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := store.FinishDeployment(ctx, tx, dep.ID, "succeeded", "", db.At(s.now())); err != nil {
+		if err := store.FinishDeployment(ctx, tx, dep.ID, "succeeded", "", db.At(s.Now())); err != nil {
 			return err
 		}
 		payload := map[string]any{"kind": p.Kind, "from_version": c.Srv.TemplateVersion, "to_version": c.Srv.TemplateVersion, "files_changed": 0}
@@ -194,22 +176,9 @@ func (s *Service) opRecord(ctx context.Context, r *jobs.Run) error {
 	})
 }
 
-// --- update images
-
-func (s *Service) imagesBefore(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	if err := s.openOp(ctx, r, c, p.Kind); err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	if p.Before, err = remote.ComposeImages(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir); err != nil {
+func (s *Service) imagesBefore(ctx context.Context, r *jobs.Run, c *computed, p opPayload, conn *sshx.Client, env remote.Env) error {
+	var err error
+	if p.Before, err = remote.ComposeImages(ctx, env, conn, c.Man.Dir); err != nil {
 		return err
 	}
 	for _, im := range p.Before {
@@ -218,43 +187,8 @@ func (s *Service) imagesBefore(ctx context.Context, r *jobs.Run) error {
 	return r.SavePayload(ctx, p)
 }
 
-func (s *Service) pull(ctx context.Context, r *jobs.Run) error {
-	c, _, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	return remote.PullImages(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir)
-}
-
-func (s *Service) up(ctx context.Context, r *jobs.Run) error {
-	c, _, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	return remote.StartStack(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir)
-}
-
-func (s *Service) imagesAfter(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	after, err := remote.ComposeImages(ctx, s.env(r.Log(), c.Srv), conn, c.Man.Dir)
+func (s *Service) imagesAfter(ctx context.Context, r *jobs.Run, c *computed, p opPayload, conn *sshx.Client, env remote.Env) error {
+	after, err := remote.ComposeImages(ctx, env, conn, c.Man.Dir)
 	if err != nil {
 		return err
 	}
@@ -267,22 +201,8 @@ func (s *Service) imagesAfter(ctx context.Context, r *jobs.Run) error {
 	return r.SavePayload(ctx, p)
 }
 
-// --- reboot
-
-func (s *Service) reboot(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	if err := s.openOp(ctx, r, c, p.Kind); err != nil {
-		return err
-	}
-	conn, err := s.connect(ctx, r, c.Srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	env := s.env(r.Log(), c.Srv)
+func (s *Service) reboot(ctx context.Context, r *jobs.Run, _ *computed, p opPayload, conn *sshx.Client, env remote.Env) error {
+	var err error
 	if p.BootID, err = remote.BootID(ctx, env, conn); err != nil {
 		return err
 	}
@@ -292,28 +212,13 @@ func (s *Service) reboot(ctx context.Context, r *jobs.Run) error {
 	return remote.Reboot(ctx, env, conn)
 }
 
-// waitSSH reconnects until the machine answers on a boot other than the one it
-// had, or the timeout passes. A changed host key stops the wait.
-func (s *Service) waitSSH(ctx context.Context, r *jobs.Run) error {
-	c, p, err := s.loadOp(ctx, r)
-	if err != nil {
-		return err
-	}
-	timeout, poll := s.RebootTimeout, s.RebootPoll
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	if poll <= 0 {
-		poll = 10 * time.Second
-	}
-	env := s.env(r.Log(), c.Srv)
-	deadline := time.Now().Add(timeout)
+func (s *Service) waitSSH(ctx context.Context, r *jobs.Run, c *computed, p opPayload) error {
+	timeout, poll := cmp.Or(s.RebootTimeout, 5*time.Minute), cmp.Or(s.RebootPoll, 10*time.Second)
+	env, deadline, last := s.env(r.Log(), c.Srv), time.Now().Add(timeout), ""
 	r.Log().Info("Waiting for %s to come back (up to %s)", c.Srv.Name, timeout)
-	last := ""
 	for {
-		note := ""
-		conn, err := s.connect(ctx, r, c.Srv)
-		if err == nil {
+		var note string
+		if conn, err := s.connect(ctx, r, c.Srv); err == nil {
 			id, berr := remote.BootID(ctx, env, conn)
 			_ = conn.Close()
 			switch {
@@ -347,8 +252,6 @@ func (s *Service) waitSSH(ctx context.Context, r *jobs.Run) error {
 	}
 }
 
-// --- container logs
-
 func (s *Service) containerLogs(ctx context.Context, r *jobs.Run) error {
 	var p base
 	if err := r.Payload(&p); err != nil {
@@ -372,23 +275,19 @@ func (s *Service) containerLogs(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	conn, err := s.connect(ctx, r, srv)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	env := s.env(r.Log(), srv)
-	services, err := remote.ComposeServices(ctx, env, conn, man.Dir)
-	if err != nil {
-		return err
-	}
-	if len(services) == 0 {
-		r.Log().Info("The stack has no service")
-	}
-	for _, name := range services {
-		if err := remote.ServiceLogs(ctx, env, conn, man.Dir, name); err != nil {
+	return s.withSSH(ctx, r, srv, func(conn *sshx.Client, env remote.Env) error {
+		services, err := remote.ComposeServices(ctx, env, conn, man.Dir)
+		if err != nil {
 			return err
 		}
-	}
-	return nil
+		if len(services) == 0 {
+			r.Log().Info("The stack has no service")
+		}
+		for _, name := range services {
+			if err := remote.ServiceLogs(ctx, env, conn, man.Dir, name); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

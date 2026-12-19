@@ -1,8 +1,6 @@
 package pages
 
 import (
-	"strconv"
-
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
@@ -11,7 +9,7 @@ templ versionPage(s ui.Shell, v versionView, title string) {
 	@ui.Layout(s) {
 		<div class="titleblock">
 			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, "v"+strconv.Itoa(v.V.Number))
+				@ui.Crumbs(rsCrumbs(ctx, v.S.ID, v.S.Name, "v"+itoa(v.V.Number))...)
 				<h1>{ title }</h1>
 				<p class="subtle">{ v.Info }</p>
 				if v.V.Notes != "" {
@@ -20,25 +18,21 @@ templ versionPage(s ui.Shell, v versionView, title string) {
 			</div>
 			<div class="actions">
 				if !v.S.Archived {
-					<a class="pc-btn pc-pri" href={ templ.SafeURL(GenerateHref(v.S.ID) + "?version=" + strconv.Itoa(v.V.Number)) } data-action="rs.generate_version" data-key="n">{ i18n.T(ctx, "generations.form.from_version") }</a>
+					<a class="pc-btn pc-pri" href={ templ.SafeURL(GenerateHref(v.S.ID) + "?version=" + itoa(v.V.Number)) } data-action="rs.generate_version" data-key="n">{ i18n.T(ctx, "generations.form.from_version") }</a>
 				}
-				<a class="pc-btn" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + strconv.Itoa(v.V.Number) + "/download") } download data-action="rs.download">{ i18n.T(ctx, "scripts.version.download") }</a>
+				<a class="pc-btn" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(v.V.Number) + "/download") } download data-action="rs.download">{ i18n.T(ctx, "scripts.version.download") }</a>
 				if !v.V.Current {
-					@ui.ActionButton(ui.Action{
-						ID: "rs.make_current", Label: "scripts.version.make_current", Method: "POST",
-						Href:    ScriptHref(v.S.ID) + "/versions/" + strconv.Itoa(v.V.Number) + "/current",
-						Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "scripts.current.title", i18n.Args{"version": strconv.Itoa(v.V.Number)}), Body: i18n.T(ctx, "scripts.current.body", i18n.Args{"version": strconv.Itoa(v.V.Number), "current": strconv.Itoa(v.S.Current)})},
-					})
+					@ui.ActionButton(makeCurrentAction(ctx, v.S.ID, v.V.Number, v.S.Current, "rs.make_current", false))
 				}
 			</div>
 		</div>
 		if len(v.Others) > 0 {
 			<form method="get" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/diff") } class="filters">
-				<input type="hidden" name="to" value={ strconv.Itoa(v.V.Number) }/>
+				<input type="hidden" name="to" value={ itoa(v.V.Number) }/>
 				<label for="rs-diff-from" class="sm subtle">{ i18n.T(ctx, "scripts.version.diff_with") }</label>
 				<select id="rs-diff-from" name="from" class="pc-inp sel">
 					for _, o := range v.Others {
-						<option value={ strconv.Itoa(o) } selected?={ o == v.DiffFrom }>v{ strconv.Itoa(o) }</option>
+						<option value={ itoa(o) } selected?={ o == v.DiffFrom }>v{ itoa(o) }</option>
 					}
 				</select>
 				<button type="submit" class="pc-btn pc-sm" data-action="rs.diff_with">{ i18n.T(ctx, "scripts.version.diff") }</button>
@@ -55,12 +49,7 @@ templ versionPage(s ui.Shell, v versionView, title string) {
 
 templ diffPage(s ui.Shell, v diffView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, i18n.T(ctx, "scripts.version.diff"))
-				<h1>{ v.Title }</h1>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.version.diff")), Title: v.Title})
 		<form method="get" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/diff") } class="filters">
 			<select name="from" class="pc-inp sel" aria-label={ i18n.T(ctx, "scripts.diff.from") }>
 				for _, o := range v.Options {

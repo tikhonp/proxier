@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -30,24 +31,25 @@ func demoType() Type {
 				if err := r.Payload(&p); err != nil {
 					return Permanent(err)
 				}
-				if p.Seconds <= 0 {
-					p.Seconds = 60
+				secs := cmp.Or(p.Seconds, 60)
+				if secs < 0 {
+					secs = 60
 				}
-				every := time.Second
-				if p.IntervalMS > 0 {
-					every = time.Duration(p.IntervalMS) * time.Millisecond
+				every := time.Duration(cmp.Or(p.IntervalMS, 1000)) * time.Millisecond
+				if every <= 0 {
+					every = time.Second
 				}
 				t := time.NewTicker(every)
 				defer t.Stop()
-				for i := 1; i <= p.Seconds; i++ {
+				for i := 1; i <= secs; i++ {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
 					case <-r.Cancelling():
-						r.Log().Warn("Stopped at %d of %d", i-1, p.Seconds)
+						r.Log().Warn("Stopped at %d of %d", i-1, secs)
 						return ErrCancelled
 					case <-t.C:
-						r.Log().Info("Counting: %d of %d", i, p.Seconds)
+						r.Log().Info("Counting: %d of %d", i, secs)
 					}
 				}
 				return nil

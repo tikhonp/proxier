@@ -1,7 +1,4 @@
-// Package serverstest gives the servers module's tests a fake VPS and a
-// harness around the whole module. The VPS speaks SSH (sshxtest) and answers
-// the commands of package remote by parsing them with remote.Parse, so a
-// command changed in remote changes here too.
+// Package serverstest provides a fake VPS and a full servers-module harness.
 package serverstest
 
 import (
@@ -9,10 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,129 +23,92 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// DefaultRootPassword is what a new VPS's root accepts.
 const DefaultRootPassword = "hunter2-root-pw"
 
-// VPS is a fake Debian/Ubuntu server: users, sudoers, an sshd drop-in, apt,
-// Docker, ufw, files under the stack directory, compose services, a
-// certificate and a disk. It keeps state between commands and connections.
-// Set the exported fields before the first connection; they are read under a
-// lock only by the VPS's own methods.
+var (
+	sudoerRe   = regexp.MustCompile(`^[a-z_][a-z0-9_-]* ALL=\(ALL\) NOPASSWD:ALL$`)
+	procRe     = regexp.MustCompile(`^(\S+)(?: \(pid (\d+)\))?$`)
+	domainLine = regexp.MustCompile(`DOMAIN='([^']+)'`)
+)
+
 type VPS struct {
 	*sshxtest.Server
 	t testing.TB
 
-	OS, Arch     string         // "debian-12", "amd64"
-	PortsInUse   map[int]string // 443 → "nginx (pid 812)"
+	OS, Arch     string
+	PortsInUse   map[int]string
 	Docker       bool
 	DiskFreePct  float64
-	CertDaysLeft int // <0 expired; the certificate file exists once issued
-	// PSArray makes `docker compose ps` print one JSON array instead of one
-	// object per line.
-	PSArray bool
-	// HTTPStatus overrides what a local request to a URL gets; otherwise 200
-	// while every compose service runs and 000 (no answer) when none does.
-	HTTPStatus map[string]string
+	CertDaysLeft int
+	PSArray      bool
+	HTTPStatus   map[string]string
 
-	// Faults for edge cases.
-	BreakKeyLoginAfterSSHD bool   // key login fails once sshd reloaded with Proxier's drop-in
-	BreakAuthorizedKeys    bool   // keys are written but sshd will not read them
-	VisudoFails            bool   // visudo -cf rejects the sudoers file
-	RequireTTY             bool   // sudo wants a terminal
-	ComposeUpFails         string // docker compose up prints this and fails
-	CertbotRateLimited     bool   // issue-cert.sh fails with Let's Encrypt's rate limit
-	DockerInstallFails     bool
-	NoBBR                  bool // the kernel has no tcp_bbr (OpenVZ, LXC)
-	RebootNeverReturns     bool // the machine does not come back after systemctl reboot
+	BreakKeyLoginAfterSSHD, BreakAuthorizedKeys, VisudoFails, RequireTTY bool
+	ComposeUpFails                                                       string
+	CertbotRateLimited, DockerInstallFails, NoBBR, RebootNeverReturns    bool
 
-	// RunHooks answer `run` steps by their command ("./issue-cert.sh"); the
-	// hook gets the stack directory and returns the exit code.
-	RunHooks map[string]func(v *VPS, dir string, stdout, stderr io.Writer) int
-
-	// RebootDowntime is how long logins fail after a reboot (default 30 ms).
+	RunHooks       map[string]func(v *VPS, dir string, stdout, stderr io.Writer) int
 	RebootDowntime time.Duration
 
-	mu         sync.Mutex
-	metrics    Metrics
-	images     map[string]string // service → image ID
-	newImages  map[string]bool   // services the registry has a newer image of
-	imageSeq   int
-	reboots    int
-	holds      map[remote.Op]*hold
-	fails      map[remote.Op]*failure
-	rootPass   string
-	users      map[string]*user
-	sudoers    string
-	dropin     string
-	ufwAllowed []string
-	ufwOn      bool
-	aptRuns    int
-	bbr        bool // TCP BBR is on, and kept on by the sysctl file
-	services   map[string]string
-	commands   []string
-	hardened   bool
+	mu                   sync.Mutex
+	images, services     map[string]string
+	newImages            map[string]bool
+	imageSeq, reboots    int
+	aptRuns              int
+	holds                map[remote.Op]*hold
+	fails                map[remote.Op]*failure
+	rootPass, sudoers    string
+	dropin               string
+	users                map[string]*user
+	ufwAllowed, commands []string
+	ufwOn, bbr, hardened bool
 }
 
-type user struct {
-	locked bool
-	keys   []string
-}
+type (
+	user struct {
+		locked bool
+		keys   []string
+	}
+	failure struct {
+		msg   string
+		times int
+	}
+	hold struct {
+		reached, gate chan struct{}
+		once          sync.Once
+	}
+)
 
-// NewVPS starts a fake server whose root accepts DefaultRootPassword. No key
-// is authorized yet; installing access does that.
 func NewVPS(t testing.TB) *VPS {
 	t.Helper()
 	v := &VPS{
 		Server: sshxtest.NewServer(t, nil), t: t,
 		OS: "debian-12", Arch: "amd64", DiskFreePct: 60, CertDaysLeft: 89,
-		PortsInUse: map[int]string{}, HTTPStatus: map[string]string{}, RunHooks: map[string]func(*VPS, string, io.Writer, io.Writer) int{},
-		rootPass: DefaultRootPassword, users: map[string]*user{"root": {locked: true}}, services: map[string]string{},
-		images: map[string]string{}, newImages: map[string]bool{}, RebootDowntime: 30 * time.Millisecond,
-		metrics: Metrics{
-			Load1: 0.20, CPUBusy: 1000, CPUTotal: 10000, MemTotal: 2 << 30, MemAvail: 1 << 30,
-			DiskTotal: 20 << 30, DiskUsed: 5 << 30, Iface: "eth0", RX: 1 << 20, TX: 1 << 20, Uptime: 100000,
-		},
+		PortsInUse: map[int]string{}, HTTPStatus: map[string]string{},
+		RunHooks: map[string]func(*VPS, string, io.Writer, io.Writer) int{},
+		rootPass: DefaultRootPassword, users: map[string]*user{"root": {locked: true}},
+		services: map[string]string{}, images: map[string]string{}, newImages: map[string]bool{},
+		holds: map[remote.Op]*hold{}, fails: map[remote.Op]*failure{},
+		RebootDowntime: 30 * time.Millisecond,
 	}
 	v.AllowPassword("root", v.rootPass)
 	v.HandleFunc(func(string, string) bool { return true }, v.exec)
 	return v
 }
 
-type failure struct {
-	msg   string
-	times int // <0: every time
-}
-
-// Fail makes commands of op print msg and exit 1, the next times of them
-// (every one when times is negative). Fail(op, "", 0) lifts it.
 func (v *VPS) Fail(op remote.Op, msg string, times int) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.fails == nil {
-		v.fails = map[remote.Op]*failure{}
-	}
 	if times == 0 {
 		delete(v.fails, op)
-		return
+	} else {
+		v.fails[op] = &failure{msg: msg, times: times}
 	}
-	v.fails[op] = &failure{msg: msg, times: times}
 }
 
-type hold struct {
-	reached chan struct{}
-	gate    chan struct{}
-	once    sync.Once
-}
-
-// Hold makes commands of op wait until release is called: reached is closed
-// when the first one arrives. A test uses it to stop the job in the middle of
-// a step. release also lets the commands that wait go on.
 func (v *VPS) Hold(op remote.Op) (reached <-chan struct{}, release func()) {
 	h := &hold{reached: make(chan struct{}), gate: make(chan struct{})}
 	v.mu.Lock()
-	if v.holds == nil {
-		v.holds = map[remote.Op]*hold{}
-	}
 	v.holds[op] = h
 	v.mu.Unlock()
 	var once sync.Once
@@ -163,174 +124,83 @@ func (v *VPS) Hold(op remote.Op) (reached <-chan struct{}, release func()) {
 	return h.reached, release
 }
 
-// Unharden undoes what provisioning did to sshd, so root's password login
-// works again: the machine is provisioned a second time, as a test that needs
-// several servers on one fake VPS does (each with its own address; see
-// Harness.AddServer).
 func (v *VPS) Unharden() {
 	v.mu.Lock()
-	v.dropin = ""
-	v.hardened = false
+	v.dropin, v.hardened = "", false
 	pw := v.rootPass
 	v.mu.Unlock()
 	v.AllowPassword("root", pw)
 	v.BlockLogins("root", false)
 }
 
-// SetRootPassword changes what root's password login accepts.
 func (v *VPS) SetRootPassword(pw string) {
 	v.mu.Lock()
 	v.rootPass = pw
 	v.mu.Unlock()
 	v.AllowPassword("root", pw)
 }
-
-// AddUser makes an account exist already, with these authorized keys (parsed
-// from authorized_keys lines); an image or an earlier attempt would have done it.
 func (v *VPS) AddUser(name string, keys ...string) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.users[name] = &user{locked: true, keys: append([]string(nil), keys...)}
+	v.users[name] = &user{locked: true, keys: slices.Clone(keys)}
+	v.mu.Unlock()
 }
-
-// AuthorizedKeys is the user's authorized_keys, line by line.
 func (v *VPS) AuthorizedKeys(name string) []string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if u := v.users[name]; u != nil {
-		return append([]string(nil), u.keys...)
+		return slices.Clone(u.keys)
 	}
 	return nil
 }
-
-// HasUser reports whether the account exists, and whether its password is locked.
 func (v *VPS) HasUser(name string) (exists, locked bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	u := v.users[name]
-	if u == nil {
-		return false, false
+	if u := v.users[name]; u != nil {
+		return true, u.locked
 	}
-	return true, u.locked
+	return false, false
 }
-
-// Sudoers is /etc/sudoers.d/proxier, "" when absent.
-func (v *VPS) Sudoers() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.sudoers
-}
-
-// SetSudoers puts a sudoers file in place (an earlier attempt's).
-func (v *VPS) SetSudoers(s string) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.sudoers = s
-}
-
-// SSHDDropin is the hardening drop-in, "" when absent.
-func (v *VPS) SSHDDropin() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.dropin
-}
-
-// Hardened reports whether sshd was reloaded with the drop-in.
-func (v *VPS) Hardened() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.hardened
-}
-
-// Firewall is what ufw allows and whether it is on.
-func (v *VPS) Firewall() (allowed []string, on bool) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return append([]string(nil), v.ufwAllowed...), v.ufwOn
-}
-
-// BBR reports whether TCP BBR is on, with its sysctl file in place.
-func (v *VPS) BBR() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.bbr
-}
-
-// AptRuns counts apt installs; Commands lists every command seen as
-// "user: command", in order.
-func (v *VPS) AptRuns() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.aptRuns
-}
-
-func (v *VPS) Commands() []string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return append([]string(nil), v.commands...)
-}
-
-// SetService sets a compose service's state ("running", "exited").
-func (v *VPS) SetService(name, state string) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.services[name] = state
-}
-
-// Services returns the compose services and their states.
+func (v *VPS) Sudoers() string               { v.mu.Lock(); defer v.mu.Unlock(); return v.sudoers }
+func (v *VPS) SetSudoers(s string)           { v.mu.Lock(); v.sudoers = s; v.mu.Unlock() }
+func (v *VPS) SSHDDropin() string            { v.mu.Lock(); defer v.mu.Unlock(); return v.dropin }
+func (v *VPS) Hardened() bool                { v.mu.Lock(); defer v.mu.Unlock(); return v.hardened }
+func (v *VPS) BBR() bool                     { v.mu.Lock(); defer v.mu.Unlock(); return v.bbr }
+func (v *VPS) AptRuns() int                  { v.mu.Lock(); defer v.mu.Unlock(); return v.aptRuns }
+func (v *VPS) Reboots() int                  { v.mu.Lock(); defer v.mu.Unlock(); return v.reboots }
+func (v *VPS) Commands() []string            { v.mu.Lock(); defer v.mu.Unlock(); return slices.Clone(v.commands) }
+func (v *VPS) SetService(name, state string) { v.mu.Lock(); v.services[name] = state; v.mu.Unlock() }
 func (v *VPS) Services() map[string]string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	out := map[string]string{}
-	for k, s := range v.services {
-		out[k] = s
-	}
-	return out
+	return maps.Clone(v.services)
 }
-
-// NewImage makes the next `docker compose pull` bring a different image for
-// service, as a registry that published a new build would.
-func (v *VPS) NewImage(service string) {
+func (v *VPS) NewImage(service string) { v.mu.Lock(); v.newImages[service] = true; v.mu.Unlock() }
+func (v *VPS) Firewall() ([]string, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.newImages[service] = true
+	return slices.Clone(v.ufwAllowed), v.ufwOn
 }
-
-// Reboots counts how many times the machine was asked to reboot.
-func (v *VPS) Reboots() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.reboots
-}
-
-// AnyFileContains reports whether some file on the server holds s: the fake
-// proxy follows what the stack on the server accepts.
-func (v *VPS) AnyFileContains(s string) bool {
-	found := false
-	_ = filepath.WalkDir(v.Dir(), func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || found {
-			return nil
-		}
-		if b, err := os.ReadFile(p); err == nil && bytes.Contains(b, []byte(s)) {
-			found = true
-		}
-		return nil
-	})
-	return found
-}
-
-// real maps a path of the server to the host's.
+func (v *VPS) HasOp(op remote.Op) bool { return slices.Contains(v.Ops(), op) }
 func (v *VPS) real(p string) string {
 	return filepath.Join(v.Dir(), filepath.FromSlash(filepath.Clean("/"+p)))
 }
-
-// File returns what was uploaded (or written) at path.
 func (v *VPS) File(path string) ([]byte, bool) {
 	b, err := os.ReadFile(v.real(path))
 	return b, err == nil
 }
 
-// PutFile writes a file on the server, creating its directories.
+func (v *VPS) Ops() []remote.Op {
+	var out []remote.Op
+	for _, c := range v.Commands() {
+		if _, cmd, ok := strings.Cut(c, ": "); ok {
+			if call, ok := remote.Parse(cmd); ok {
+				out = append(out, call.Op)
+			}
+		}
+	}
+	return out
+}
+
 func (v *VPS) PutFile(path string, data []byte) {
 	v.t.Helper()
 	p := v.real(path)
@@ -342,7 +212,6 @@ func (v *VPS) PutFile(path string, data []byte) {
 	}
 }
 
-// Files lists the files under dir, relative to it, sorted.
 func (v *VPS) Files(dir string) []string {
 	root := v.real(dir)
 	var out []string
@@ -353,11 +222,10 @@ func (v *VPS) Files(dir string) []string {
 		}
 		return nil
 	})
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
-// exec answers one command.
 func (v *VPS) exec(s *sshxtest.Session) int {
 	v.mu.Lock()
 	v.commands = append(v.commands, s.User+": "+s.Command)
@@ -387,6 +255,7 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 		return 1
 	}
 	v.mu.Unlock()
+
 	root := s.User == "root"
 	if call.Sudo && !root {
 		v.mu.Lock()
@@ -401,39 +270,30 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 			return 1
 		}
 	}
-	privileged := root || call.Sudo
 	needRoot := func() bool {
-		if privileged {
+		if root || call.Sudo {
 			return true
 		}
 		sayln(s.Stderr, "Permission denied")
 		return false
 	}
+
 	switch call.Op {
 	case remote.OpOSRelease:
 		id, ver, _ := strings.Cut(v.OS, "-")
 		say(s.Stdout, "PRETTY_NAME=\"%s %s\"\nNAME=\"%s\"\nVERSION_ID=\"%s\"\nID=%s\n", id, ver, id, ver, id)
 	case remote.OpArch:
-		switch v.Arch {
-		case "arm64":
-			sayln(s.Stdout, "aarch64")
-		case "amd64":
-			sayln(s.Stdout, "x86_64")
-		default:
-			sayln(s.Stdout, v.Arch)
+		out := v.Arch
+		if out == "arm64" {
+			out = "aarch64"
+		} else if out == "amd64" {
+			out = "x86_64"
 		}
+		sayln(s.Stdout, out)
 	case remote.OpBootID:
-		v.mu.Lock()
-		n := v.reboots
-		v.mu.Unlock()
-		sayln(s.Stdout, fmt.Sprintf("00000000-0000-4000-8000-%012d", n))
+		sayln(s.Stdout, fmt.Sprintf("00000000-0000-4000-8000-%012d", v.Reboots()))
 	case remote.OpListeners:
-		ports := make([]int, 0, len(v.PortsInUse))
-		for p := range v.PortsInUse {
-			ports = append(ports, p)
-		}
-		sort.Ints(ports)
-		for _, p := range ports {
+		for _, p := range slices.Sorted(maps.Keys(v.PortsInUse)) {
 			name, pid := splitProcess(v.PortsInUse[p])
 			say(s.Stdout, "LISTEN 0      511          0.0.0.0:%d        0.0.0.0:*    users:((\"%s\",pid=%d,fd=6))\n", p, name, pid)
 		}
@@ -451,22 +311,18 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 			return 1
 		}
 		body, _ := io.ReadAll(s.Stdin)
-		line := strings.TrimSpace(string(body))
-		if v.VisudoFails || !regexp.MustCompile(`^[a-z_][a-z0-9_-]* ALL=\(ALL\) NOPASSWD:ALL$`).MatchString(line) {
+		if v.VisudoFails || !sudoerRe.MatchString(strings.TrimSpace(string(body))) {
 			sayln(s.Stderr, "visudo: >>> /tmp/tmp.x: syntax error near line 1 <<<")
 			return 1
 		}
-		v.mu.Lock()
-		v.sudoers = string(body)
-		v.mu.Unlock()
+		v.SetSudoers(string(body))
 	case remote.OpInstallKeys:
 		if !needRoot() {
 			return 1
 		}
 		body, _ := io.ReadAll(s.Stdin)
 		v.installKeys(string(body))
-	case remote.OpSudoCheck:
-		// the sudo gate above is the whole check
+	case remote.OpSudoCheck, remote.OpHushlogin:
 	case remote.OpSSHDDropin:
 		if !needRoot() {
 			return 1
@@ -482,7 +338,6 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 		v.dropin = ""
 		v.mu.Unlock()
 		v.reloadSSHD()
-	case remote.OpHushlogin:
 	case remote.OpApt:
 		v.mu.Lock()
 		v.aptRuns++
@@ -509,7 +364,7 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 		v.Docker = true
 	case remote.OpFirewall:
 		v.mu.Lock()
-		v.ufwAllowed, v.ufwOn = append([]string(nil), call.Args...), true
+		v.ufwAllowed, v.ufwOn = slices.Clone(call.Args), true
 		v.mu.Unlock()
 	case remote.OpPrepareDirs:
 		for _, d := range call.Args {
@@ -525,7 +380,12 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 	case remote.OpRemoveDir:
 		_ = os.RemoveAll(v.real(call.Args[0]))
 	case remote.OpRun:
-		return v.run(call.Args[0], call.Args[1], s)
+		if hook := v.RunHooks[call.Args[1]]; hook != nil {
+			return hook(v, call.Args[0], s.Stdout, s.Stderr)
+		}
+		if call.Args[1] == "./issue-cert.sh" {
+			return v.issueCert(call.Args[0], s)
+		}
 	case remote.OpComposePull:
 		v.mu.Lock()
 		for svc := range v.newImages {
@@ -546,7 +406,15 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 			return 1
 		}
 	case remote.OpComposeImages:
-		v.composeImages(s.Stdout)
+		v.mu.Lock()
+		type img struct{ ContainerName, Repository, Tag, ID string }
+		var items []img
+		for _, n := range slices.Sorted(maps.Keys(v.services)) {
+			items = append(items, img{"stack-" + n + "-1", n, "latest", v.images[n]})
+		}
+		arr := v.PSArray
+		v.mu.Unlock()
+		writeComposeJSON(s.Stdout, items, arr)
 	case remote.OpComposeLogs:
 		for i := 1; i <= 200; i++ {
 			say(s.Stdout, "%s-1  | log line %d of %s\n", call.Args[1], i, call.Args[1])
@@ -560,13 +428,21 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 		v.services = map[string]string{}
 		v.mu.Unlock()
 	case remote.OpComposePS:
-		v.composePS(s.Stdout)
+		v.mu.Lock()
+		type ps struct{ Service, Name, State, Health string }
+		var items []ps
+		for _, n := range slices.Sorted(maps.Keys(v.services)) {
+			items = append(items, ps{n, "stack-" + n + "-1", v.services[n], ""})
+		}
+		arr := v.PSArray
+		v.mu.Unlock()
+		writeComposeJSON(s.Stdout, items, arr)
 	case remote.OpHTTP:
 		sayln(s.Stdout, v.httpStatus(call.Args[0]))
 	case remote.OpCertExpiry:
 		return v.certExpiry(call.Args[0], s)
 	case remote.OpStats:
-		v.stats(call.Args[0], s.Stdout)
+		v.stats(s.Stdout)
 	case remote.OpDisk:
 		const total = 10_000_000
 		avail := int(total * v.DiskFreePct / 100)
@@ -579,20 +455,27 @@ func (v *VPS) exec(s *sshxtest.Session) int {
 	return 0
 }
 
+func writeComposeJSON[T any](w io.Writer, items []T, array bool) {
+	if array {
+		b, _ := json.Marshal(items)
+		sayln(w, string(b))
+		return
+	}
+	for _, it := range items {
+		b, _ := json.Marshal(it)
+		sayln(w, string(b))
+	}
+}
+
 func splitProcess(s string) (string, int) {
-	m := regexp.MustCompile(`^(\S+)(?: \(pid (\d+)\))?$`).FindStringSubmatch(s)
+	m := procRe.FindStringSubmatch(s)
 	if m == nil {
 		return s, 1
 	}
 	pid, _ := strconv.Atoi(m[2])
-	if pid == 0 {
-		pid = 1
-	}
-	return m[1], pid
+	return m[1], max(pid, 1)
 }
 
-// installKeys appends the missing key lines to the deploy user's file and, unless
-// the permissions are "wrong", lets sshd accept them.
 func (v *VPS) installKeys(body string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -601,37 +484,22 @@ func (v *VPS) installKeys(body string) {
 		return
 	}
 	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		have := false
-		for _, k := range u.keys {
-			if k == line {
-				have = true
-			}
-		}
-		if have {
+		if line = strings.TrimSpace(line); line == "" || slices.Contains(u.keys, line) {
 			continue
 		}
 		u.keys = append(u.keys, line)
-		if v.BreakAuthorizedKeys {
-			continue // the file has it; sshd refuses to read the file
-		}
-		if key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err == nil {
-			v.AuthorizeKey(remote.DeployUser, key)
+		if !v.BreakAuthorizedKeys {
+			if key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err == nil {
+				v.AuthorizeKey(remote.DeployUser, key)
+			}
 		}
 	}
 }
 
-// reloadSSHD applies the drop-in as sshd would: no password login, no root
-// login; with BreakKeyLoginAfterSSHD the deploy user's key login breaks too.
-// Without the drop-in everything is as it was.
 func (v *VPS) reloadSSHD() {
 	v.mu.Lock()
-	has := v.dropin != ""
+	has, pw := v.dropin != "", v.rootPass
 	v.hardened = has
-	pw := v.rootPass
 	v.mu.Unlock()
 	if has {
 		v.AllowPassword("root", "")
@@ -644,19 +512,6 @@ func (v *VPS) reloadSSHD() {
 	v.BlockLogins(remote.DeployUser, false)
 }
 
-func (v *VPS) run(dir, command string, s *sshxtest.Session) int {
-	if hook := v.RunHooks[command]; hook != nil {
-		return hook(v, dir, s.Stdout, s.Stderr)
-	}
-	if command == "./issue-cert.sh" {
-		return v.issueCert(dir, s)
-	}
-	return 0
-}
-
-var domainLine = regexp.MustCompile(`DOMAIN='([^']+)'`)
-
-// issueCert is what the seed's issue-cert.sh does, as far as the stack can tell.
 func (v *VPS) issueCert(dir string, s *sshxtest.Session) int {
 	script, ok := v.File(dir + "/issue-cert.sh")
 	if !ok {
@@ -715,32 +570,6 @@ func (v *VPS) composeUp(dir string, s *sshxtest.Session) int {
 	return 0
 }
 
-func (v *VPS) composeImages(w io.Writer) {
-	v.mu.Lock()
-	names := make([]string, 0, len(v.services))
-	for n := range v.services {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	type item struct{ ContainerName, Repository, Tag, ID string }
-	var items []item
-	for _, n := range names {
-		items = append(items, item{ContainerName: "stack-" + n + "-1", Repository: n, Tag: "latest", ID: v.images[n]})
-	}
-	array := v.PSArray
-	v.mu.Unlock()
-	if array {
-		b, _ := json.Marshal(items)
-		sayln(w, string(b))
-		return
-	}
-	for _, it := range items {
-		b, _ := json.Marshal(it)
-		sayln(w, string(b))
-	}
-}
-
-// reboot takes logins away for RebootDowntime, or for good.
 func (v *VPS) reboot() {
 	v.mu.Lock()
 	v.reboots++
@@ -750,40 +579,13 @@ func (v *VPS) reboot() {
 	if never {
 		return
 	}
-	timer := time.AfterFunc(down, func() { v.BlockLogins(remote.DeployUser, v.hardenedBreak()) })
+	timer := time.AfterFunc(down, func() {
+		v.mu.Lock()
+		broken := v.hardened && v.BreakKeyLoginAfterSSHD
+		v.mu.Unlock()
+		v.BlockLogins(remote.DeployUser, broken)
+	})
 	v.t.Cleanup(func() { timer.Stop() })
-}
-
-// hardenedBreak is whether the deploy user's key login is meant to be broken.
-func (v *VPS) hardenedBreak() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.hardened && v.BreakKeyLoginAfterSSHD
-}
-
-func (v *VPS) composePS(w io.Writer) {
-	v.mu.Lock()
-	names := make([]string, 0, len(v.services))
-	for n := range v.services {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	type item struct{ Service, Name, State, Health string }
-	var items []item
-	for _, n := range names {
-		items = append(items, item{Service: n, Name: "stack-" + n + "-1", State: v.services[n]})
-	}
-	array := v.PSArray
-	v.mu.Unlock()
-	if array {
-		b, _ := json.Marshal(items)
-		sayln(w, string(b))
-		return
-	}
-	for _, it := range items {
-		b, _ := json.Marshal(it)
-		sayln(w, string(b))
-	}
 }
 
 func (v *VPS) httpStatus(url string) string {
@@ -808,65 +610,22 @@ func (v *VPS) certExpiry(path string, s *sshxtest.Session) int {
 		sayln(s.Stderr, "missing")
 		return 3
 	}
-	end := time.Now().UTC().Add(time.Duration(v.CertDaysLeft)*24*time.Hour + 12*time.Hour)
-	say(s.Stdout, "notAfter=%s\n", end.Format("Jan _2 15:04:05 2006 GMT"))
+	say(s.Stdout, "notAfter=%s\n", time.Now().UTC().Add(time.Duration(v.CertDaysLeft)*24*time.Hour+12*time.Hour).Format("Jan _2 15:04:05 2006 GMT"))
 	return 0
+}
+
+func (v *VPS) stats(w io.Writer) {
+	svcs := v.Services()
+	say(w, "##loadavg\n0.20 0.30 0.25 1/200 1234\n##stat\ncpu  1000 0 0 9000 0 0 0 0 0 0\n##meminfo\nMemTotal:        2097152 kB\nMemAvailable:    1048576 kB\n"+
+		"##df\nFilesystem        1-blocks       Used  Available Capacity Mounted on\n/dev/vda1 21474836480 5368709120 16106127360 25%% /\n"+
+		"##route\ndefault via 10.0.0.1 dev eth0 proto dhcp src 10.0.0.5 metric 100\n"+
+		"##netdev\nInter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"+
+		"    lo: 111111 100 0 0 0 0 0 0 111111 100 0 0 0 0 0 0\n  eth0: 1048576 4000 0 0 0 0 0 0 1048576 3000 0 0 0 0 0 0\ndocker0: 349532 500 0 0 0 0 0 0 349532 500 0 0 0 0 0 0\n"+
+		"##uptime\n100000.00 5000.00\n##docker\n")
+	for _, n := range slices.Sorted(maps.Keys(svcs)) {
+		say(w, "/stack-%s-1|%s|0|img/%s:latest\n", n, svcs[n], n)
+	}
 }
 
 func say(w io.Writer, format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
 func sayln(w io.Writer, args ...any)              { _, _ = fmt.Fprintln(w, args...) }
-
-// Metrics is what the fake machine's /proc and df say. CPUBusy and CPUTotal
-// are /proc/stat's counters, RX and TX those of Iface (the default route's
-// device); Other adds two more devices that must not be counted.
-type Metrics struct {
-	Load1               float64
-	CPUBusy, CPUTotal   uint64
-	MemTotal, MemAvail  int64
-	DiskTotal, DiskUsed int64
-	Iface               string
-	RX, TX              uint64
-	Uptime              float64
-	// NoDocker leaves the container section empty.
-	NoDocker bool
-}
-
-// SetMetrics changes the numbers the next stats batch reports.
-func (v *VPS) SetMetrics(f func(*Metrics)) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	f(&v.metrics)
-}
-
-// stats prints the output of remote.CmdStats from the fake's state.
-func (v *VPS) stats(dir string, w io.Writer) {
-	v.mu.Lock()
-	m := v.metrics
-	names := make([]string, 0, len(v.services))
-	for n := range v.services {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	states := map[string]string{}
-	for _, n := range names {
-		states[n] = v.services[n]
-	}
-	v.mu.Unlock()
-	idle := m.CPUTotal - m.CPUBusy
-	say(w, "##loadavg\n%.2f 0.30 0.25 1/200 1234\n", m.Load1)
-	say(w, "##stat\ncpu  %d 0 0 %d 0 0 0 0 0 0\n", m.CPUBusy, idle)
-	say(w, "##meminfo\nMemTotal:        %d kB\nMemAvailable:    %d kB\n", m.MemTotal/1024, m.MemAvail/1024)
-	say(w, "##df\nFilesystem        1-blocks       Used  Available Capacity Mounted on\n/dev/vda1 %d %d %d 25%% /\n", m.DiskTotal, m.DiskUsed, m.DiskTotal-m.DiskUsed)
-	say(w, "##route\ndefault via 10.0.0.1 dev %s proto dhcp src 10.0.0.5 metric 100\n", m.Iface)
-	say(w, "##netdev\nInter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n")
-	say(w, "    lo: 111111 100 0 0 0 0 0 0 111111 100 0 0 0 0 0 0\n")
-	say(w, "%6s: %d 4000 0 0 0 0 0 0 %d 3000 0 0 0 0 0 0\n", m.Iface, m.RX, m.TX)
-	say(w, "docker0: %d 500 0 0 0 0 0 0 %d 400 0 0 0 0 0 0\n", m.RX/3+7, m.TX/3+7)
-	say(w, "##uptime\n%.2f 5000.00\n", m.Uptime)
-	say(w, "##docker\n")
-	if !m.NoDocker {
-		for _, n := range names {
-			say(w, "/%s-%s-1|%s|0|img/%s:latest\n", "stack", n, states[n], n)
-		}
-	}
-}

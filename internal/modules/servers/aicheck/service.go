@@ -26,8 +26,16 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-var ErrDisabled = errors.New("AI checks are disabled")
-var ErrNotActive = errors.New("AI checks require an active server")
+const (
+	JobCheck = "servers.ai_check"
+	JobRound = "servers.ai_round"
+)
+
+var (
+	ErrDisabled  = errors.New("AI checks are disabled")
+	ErrNotActive = errors.New("AI checks require an active server")
+	allServices  = []string{Claude, ChatGPT, OpenAIAPI}
+)
 
 type Deps struct {
 	DB       *db.DB
@@ -45,17 +53,15 @@ type Service struct {
 	BaseURL   string
 	TraceURLs map[string]string
 	APIURL    string
-	// Serialize reputation lookups through cache publication. Trace requests
-	// remain concurrent with other servers and health checks.
-	mu sync.Mutex
+	mu        sync.Mutex
 }
 
 func New(d Deps) *Service {
-	// HTTP/2 lookups stall on the production network even when the same
-	// Net.Coffee response completes over HTTP/1.1.
+	// Force HTTP/1.1: HTTP/2 lookups to ip.net.coffee stall on the production network.
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	return &Service{Deps: d, Now: time.Now, BaseURL: "https://ip.net.coffee",
+	return &Service{
+		Deps: d, Now: time.Now, BaseURL: "https://ip.net.coffee",
 		HTTP: &http.Client{Timeout: 20 * time.Second, CheckRedirect: noRedirect, Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, Protocols: protocols,
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second, IdleConnTimeout: 90 * time.Second,
@@ -69,13 +75,29 @@ func New(d Deps) *Service {
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+func isActive(srv store.Server) bool                  { return srv.State == "active" && !srv.Retiring() }
 
 func (s *Service) Enabled(ctx context.Context) (bool, error) {
 	return s.Settings.GetBool(ctx, conf.AIEnabled)
 }
 
-// Generation includes encrypted connection settings, their update time and
-// address changes. The digest is never used as a credential lookup.
+func (s *Service) requireEnabled(ctx context.Context) error {
+	if on, err := s.Enabled(ctx); err != nil {
+		return err
+	} else if !on {
+		return ErrDisabled
+	}
+	return nil
+}
+
+func (s *Service) activeServer(ctx context.Context, q sqlx.QueryerContext, id int64) (store.Server, error) {
+	srv, err := store.GetServer(ctx, q, id)
+	if err == nil && !isActive(srv) {
+		return srv, ErrNotActive
+	}
+	return srv, err
+}
+
 func generation(srv store.Server, row store.EndpointRow, addresses []store.Address) string {
 	b, _ := json.Marshal(struct {
 		IP        string
@@ -87,14 +109,12 @@ func generation(srv store.Server, row store.EndpointRow, addresses []store.Addre
 	return hex.EncodeToString(h[:])
 }
 
-// Snapshot separates the latest attempt from its last successful lookup.
 type Snapshot struct {
 	EndpointKey, Service string
 	Attempt              store.AIResult
 	Success              *store.AIResult
 	CurrentIP            string
-	Fresh                bool
-	Invalidated          bool
+	Fresh, Invalidated   bool
 }
 
 func (r Snapshot) Score(mode string) (float64, bool) {
@@ -118,16 +138,15 @@ func (r Snapshot) Score(mode string) (float64, bool) {
 }
 
 func (s *Service) Read(ctx context.Context, id int64) ([]Snapshot, error) {
-	on, err := s.Enabled(ctx)
-	if err != nil || !on {
+	if on, err := s.Enabled(ctx); err != nil || !on {
 		return nil, err
 	}
-	srv, err := store.GetServer(ctx, s.DB.R, id)
+	srv, err := s.activeServer(ctx, s.DB.R, id)
+	if errors.Is(err, ErrNotActive) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
-	}
-	if srv.State != "active" || srv.Retiring() {
-		return nil, nil
 	}
 	rows, err := store.Endpoints(ctx, s.DB.R, id)
 	if err != nil {
@@ -137,20 +156,21 @@ func (s *Service) Read(ctx context.Context, id int64) ([]Snapshot, error) {
 }
 
 func (s *Service) read(ctx context.Context, srv store.Server, rows []store.EndpointRow) ([]Snapshot, error) {
-	id := srv.ID
-	addresses, err := store.ServerAddresses(ctx, s.DB.R, id)
+	addresses, err := store.ServerAddresses(ctx, s.DB.R, srv.ID)
 	if err != nil {
 		return nil, err
 	}
-	results, err := store.AIResults(ctx, s.DB.R, id)
+	results, err := store.AIResults(ctx, s.DB.R, srv.ID)
 	if err != nil {
 		return nil, err
 	}
+	now := s.Now()
 	var out []Snapshot
 	for _, row := range rows {
 		gen := generation(srv, row, addresses)
-		for _, service := range []string{Claude, ChatGPT, OpenAIAPI} {
+		for _, service := range allServices {
 			r := Snapshot{EndpointKey: row.Key, Service: service}
+			sawDiffIP := false
 			for _, attempt := range results {
 				if attempt.EndpointKey != row.Key || attempt.Generation != gen || attempt.Service != service {
 					continue
@@ -158,22 +178,20 @@ func (s *Service) read(ctx context.Context, srv store.Server, rows []store.Endpo
 				if r.Attempt.ID == 0 {
 					r.Attempt = attempt
 				}
-				if r.CurrentIP == "" && attempt.IP != "" {
-					r.CurrentIP = attempt.IP
-				}
-				if r.Success == nil && attempt.RawScore != nil {
-					copy := attempt
-					r.Success = &copy
-				}
-			}
-			if r.Success != nil {
-				for _, attempt := range results {
-					if attempt.EndpointKey == row.Key && attempt.Generation == gen && attempt.Service == service && attempt.ID > r.Success.ID && attempt.IP != "" && attempt.IP != r.Success.IP {
-						r.Invalidated = true
+				if attempt.IP != "" {
+					if r.CurrentIP == "" {
+						r.CurrentIP = attempt.IP
+					} else if attempt.IP != r.CurrentIP {
+						sawDiffIP = true
 					}
 				}
-				now := s.Now()
-				r.Fresh = !r.Invalidated && r.CurrentIP == r.Success.IP && !r.Success.ObservedAt.After(now) && now.Sub(r.Success.ObservedAt.Time) < FreshAge && !r.Success.LookupAt.After(now) && now.Sub(r.Success.LookupAt.Time) < FreshAge
+				if attempt.RawScore != nil {
+					cp := attempt
+					r.Success = &cp
+					r.Invalidated = sawDiffIP || (r.CurrentIP != "" && r.CurrentIP != cp.IP)
+					r.Fresh = !r.Invalidated && r.CurrentIP == cp.IP && !cp.ObservedAt.After(now) && now.Sub(cp.ObservedAt.Time) < FreshAge && !cp.LookupAt.After(now) && now.Sub(cp.LookupAt.Time) < FreshAge
+					break
+				}
 			}
 			out = append(out, r)
 		}
@@ -181,30 +199,23 @@ func (s *Service) read(ctx context.Context, srv store.Server, rows []store.Endpo
 	return out, nil
 }
 
-// Scores contains only usable output values. Diagnostics stay in this module.
 func (s *Service) Scores(ctx context.Context, id int64) (map[string]map[string]float64, error) {
 	rows, err := s.Read(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return scoresOf(rows), nil
+	return scoresOf(rows), err
 }
 
-// ScoresFor uses the catalog's connection snapshot, so concurrent redeploys
-// cannot attach a replacement endpoint's score to old connection URIs.
 func (s *Service) ScoresFor(ctx context.Context, srv store.Server, eps []store.EndpointRow) (map[string]map[string]float64, error) {
-	on, err := s.Enabled(ctx)
-	if err != nil || !on {
+	if on, err := s.Enabled(ctx); err != nil || !on {
 		return nil, err
 	}
 	rows, err := s.read(ctx, srv, eps)
-	if err != nil {
-		return nil, err
-	}
-	return scoresOf(rows), nil
+	return scoresOf(rows), err
 }
 
 func scoresOf(rows []Snapshot) map[string]map[string]float64 {
+	if len(rows) == 0 {
+		return nil
+	}
 	out := map[string]map[string]float64{}
 	for _, r := range rows {
 		for _, mode := range []string{ReputationMode, Claude, ChatGPT} {
@@ -219,21 +230,13 @@ func scoresOf(rows []Snapshot) map[string]map[string]float64 {
 	return out
 }
 
-// Check never substitutes a direct dial for a failed proxy connection.
 func (s *Service) Check(ctx context.Context, id int64, actor string) error {
-	on, err := s.Enabled(ctx)
-	if err != nil {
+	if err := s.requireEnabled(ctx); err != nil {
 		return err
 	}
-	if !on {
-		return ErrDisabled
-	}
-	srv, err := store.GetServer(ctx, s.DB.R, id)
+	srv, err := s.activeServer(ctx, s.DB.R, id)
 	if err != nil {
 		return err
-	}
-	if srv.State != "active" || srv.Retiring() {
-		return ErrNotActive
 	}
 	rows, err := store.Endpoints(ctx, s.DB.R, id)
 	if err != nil {
@@ -248,19 +251,16 @@ func (s *Service) Check(ctx context.Context, id int64, actor string) error {
 		return err
 	}
 	for i, e := range eps {
-		current, err := store.GetServer(ctx, s.DB.R, id)
-		if err != nil {
+		if _, err := s.activeServer(ctx, s.DB.R, id); errors.Is(err, ErrNotActive) {
+			return nil
+		} else if err != nil {
 			return err
 		}
-		if current.State != "active" || current.Retiring() {
-			return nil
-		}
-		gen := generation(srv, rows[i], addresses)
 		dial, closer, dialErr := s.Dial(ctx, e)
 		if dialErr == nil && (dial == nil || closer == nil) {
 			dialErr = errors.New("proxy dialer unavailable")
 		}
-		if err := s.checkEndpoint(ctx, id, e.Key, gen, dial, closer, dialErr, actor); err != nil {
+		if err := s.checkEndpoint(ctx, id, e.Key, generation(srv, rows[i], addresses), dial, closer, dialErr, actor); err != nil {
 			return err
 		}
 	}
@@ -274,34 +274,28 @@ func (s *Service) checkEndpoint(ctx context.Context, id int64, key, gen string, 
 	transport := &http.Transport{DialContext: dial, TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 15 * time.Second}
 	defer transport.CloseIdleConnections()
 	hc := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: noRedirect}
-	for _, service := range []string{Claude, ChatGPT, OpenAIAPI} {
+	for _, service := range allServices {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		on, err := s.Enabled(ctx)
-		if err != nil {
+		if err := s.requireEnabled(ctx); err != nil {
 			return err
 		}
-		if !on {
-			return ErrDisabled
-		}
-		current, err := store.GetServer(ctx, s.DB.R, id)
-		if err != nil {
-			return err
-		}
-		if current.State != "active" || current.Retiring() {
+		if _, err := s.activeServer(ctx, s.DB.R, id); errors.Is(err, ErrNotActive) {
 			return nil
+		} else if err != nil {
+			return err
 		}
 		r := store.AIResult{ServerID: id, EndpointKey: key, Generation: gen, Service: service, AttemptedAt: db.At(s.Now()), Flags: "{}"}
-		if dialErr != nil {
+		switch {
+		case dialErr != nil:
 			r.Error = "proxy dialer failed"
-		} else if service == OpenAIAPI {
+		case service == OpenAIAPI:
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.APIURL, nil)
 			if err != nil {
 				return err
 			}
-			resp, err := hc.Do(req)
-			if err != nil {
+			if resp, err := hc.Do(req); err != nil {
 				r.Error = "API request failed"
 			} else {
 				r.HTTPStatus = resp.StatusCode
@@ -311,14 +305,13 @@ func (s *Service) checkEndpoint(ctx context.Context, id int64, key, gen string, 
 					r.Error = "API HTTP " + strconv.Itoa(resp.StatusCode)
 				}
 			}
-		} else {
+		default:
 			ip, status, err := observe(ctx, hc, s.TraceURLs[service])
 			r.HTTPStatus = status
 			if err != nil {
 				r.Error = err.Error()
 			} else {
-				r.Reachable, r.IP, r.ObservedAt = true, ip.String(), db.At(s.Now())
-				r.Family = 6
+				r.Reachable, r.IP, r.ObservedAt, r.Family = true, ip.String(), db.At(s.Now()), 6
 				if ip.Is4() {
 					r.Family = 4
 				}
@@ -344,42 +337,31 @@ func (s *Service) reputation(ctx context.Context, r store.AIResult, ip netip.Add
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	on, err := s.Enabled(ctx)
-	if err != nil {
+	if err := s.requireEnabled(ctx); err != nil {
 		return err
-	}
-	if !on {
-		return ErrDisabled
 	}
 	var cache *store.AICache
 	var cooldown time.Time
+	var rep Reputation
 	cached, ok, err := store.GetAICache(ctx, s.DB.R, r.IP)
 	if err != nil {
 		return err
 	}
-	var rep Reputation
 	if ok && !cached.FetchedAt.After(s.Now()) && s.Now().Sub(cached.FetchedAt.Time) < CacheAge {
 		if err := json.Unmarshal([]byte(cached.Reputation), &rep); err != nil {
 			return err
 		}
 		r.LookupAt = cached.FetchedAt
+	} else if until, err := store.AIBackoff(ctx, s.DB.R); err != nil {
+		return err
+	} else if until.After(s.Now()) {
+		r.Error = "reputation rate limited"
+	} else if rep, cooldown, err = lookup(ctx, s.HTTP, s.BaseURL, ip, s.Now); err != nil {
+		r.Error = err.Error()
 	} else {
-		until, err := store.AIBackoff(ctx, s.DB.R)
-		if err != nil {
-			return err
-		}
-		if until.After(s.Now()) {
-			r.Error = "reputation rate limited"
-		} else {
-			rep, cooldown, err = lookup(ctx, s.HTTP, s.BaseURL, ip, s.Now)
-			if err != nil {
-				r.Error = err.Error()
-			} else {
-				r.LookupAt = db.At(s.Now())
-				b, _ := json.Marshal(rep)
-				cache = &store.AICache{IP: r.IP, FetchedAt: r.LookupAt, Reputation: string(b)}
-			}
-		}
+		r.LookupAt = db.At(s.Now())
+		b, _ := json.Marshal(rep)
+		cache = &store.AICache{IP: r.IP, FetchedAt: r.LookupAt, Reputation: string(b)}
 	}
 	if r.Error == "" {
 		r.RawScore, r.Country = rep.Score, rep.Country
@@ -394,13 +376,11 @@ func (s *Service) reputation(ctx context.Context, r store.AIResult, ip netip.Add
 
 func (s *Service) save(ctx context.Context, r store.AIResult, cache *store.AICache, cooldown time.Time, actor string) error {
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		// Retirement can begin during the remote request. Old generations may
-		// remain as history, but Read never publishes them as current.
 		srv, err := store.GetServer(ctx, tx, r.ServerID)
 		if err != nil {
 			return err
 		}
-		discarded := srv.State != "active" || srv.Retiring()
+		discarded := !isActive(srv)
 		if discarded && cache == nil && cooldown.IsZero() {
 			return nil
 		}
@@ -419,8 +399,101 @@ func (s *Service) save(ctx context.Context, r store.AIResult, cache *store.AICac
 				return err
 			}
 		}
-		_, err = s.Events.Record(ctx, tx, events.Event{Time: db.At(s.Now()), Type: "server.ai_check_completed", Subject: store.ServerSubject(r.ServerID), Actor: actor,
-			Payload: map[string]any{"endpoint": r.EndpointKey, "service": r.Service, "reachable": r.Reachable, "score_available": r.RawScore != nil, "error": r.Error, "discarded": discarded}})
+		_, err = s.Events.Record(ctx, tx, events.Event{
+			Time: db.At(s.Now()), Type: "server.ai_check_completed", Subject: store.ServerSubject(r.ServerID), Actor: actor,
+			Payload: map[string]any{"endpoint": r.EndpointKey, "service": r.Service, "reachable": r.Reachable, "score_available": r.RawScore != nil, "error": r.Error, "discarded": discarded},
+		})
 		return err
 	})
+}
+
+// --- jobs and scheduling
+
+func request(id int64, actor string) jobs.Request {
+	key := "server:" + strconv.FormatInt(id, 10)
+	return jobs.Request{Type: JobCheck, ResourceKey: key, CoalescingKey: key, CreatedBy: actor, Payload: map[string]any{"server_id": id}}
+}
+
+func (s *Service) Queue(ctx context.Context, id int64, actor string) (int64, error) {
+	if err := s.requireEnabled(ctx); err != nil {
+		return 0, err
+	}
+	var job jobs.Enqueued
+	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		if _, err := s.activeServer(ctx, tx, id); err != nil {
+			return err
+		}
+		var err error
+		job, err = s.Jobs.Enqueue(ctx, tx, request(id, actor))
+		return err
+	})
+	if err == nil {
+		s.Jobs.Kick()
+	}
+	return job.ID, err
+}
+
+func (s *Service) JobTypes() []jobs.Type {
+	return []jobs.Type{
+		{Name: JobCheck, Queue: jobs.Checks, MaxAttempts: 1, Quiet: true, NoResume: true, Steps: []jobs.Step{
+			jobs.CancellableStep("check", func(ctx context.Context, r *jobs.Run) error {
+				var p struct {
+					ServerID int64 `json:"server_id"`
+				}
+				if err := r.Payload(&p); err != nil {
+					return err
+				}
+				if err := s.Check(ctx, p.ServerID, r.Info().Actor()); !errors.Is(err, ErrDisabled) && !errors.Is(err, ErrNotActive) {
+					return err
+				}
+				return nil
+			}),
+		}},
+		jobs.MaintenanceJob(JobRound, jobs.Step{Name: "enqueue", Run: func(ctx context.Context, r *jobs.Run) error { return s.Round(ctx, r.Info().Actor()) }}),
+	}
+}
+
+func (s *Service) Schedule() jobs.Schedule {
+	return jobs.Periodic(JobRound, 24*time.Hour, 15*time.Minute, JobRound)
+}
+
+func (s *Service) Round(ctx context.Context, actor string) error {
+	if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		n, err := store.PruneAI(ctx, tx, db.At(s.Now().Add(-30*24*time.Hour)))
+		if err != nil || n == 0 {
+			return err
+		}
+		_, err = s.Events.Record(ctx, tx, events.Event{
+			Time: db.At(s.Now()), Type: "server.ai_history_pruned",
+			Subject: events.Subject{Type: "home", ID: "1"}, Actor: actor, Payload: map[string]any{"rows": n},
+		})
+		return err
+	}); err != nil {
+		return err
+	}
+	if on, err := s.Enabled(ctx); err != nil || !on {
+		return err
+	}
+	if daily, err := s.Settings.GetBool(ctx, conf.AIDaily); err != nil || !daily {
+		return err
+	}
+	all, err := store.ListServers(ctx, s.DB.R)
+	if err != nil {
+		return err
+	}
+	for _, srv := range all {
+		if !isActive(srv) {
+			continue
+		}
+		if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+			req := request(srv.ID, actor)
+			req.SkipIfBusy = true
+			_, err := s.Jobs.Enqueue(ctx, tx, req)
+			return err
+		}); err != nil && !errors.Is(err, jobs.ErrSkipped) {
+			return err
+		}
+	}
+	s.Jobs.Kick()
+	return nil
 }

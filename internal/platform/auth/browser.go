@@ -2,41 +2,58 @@ package auth
 
 import "strings"
 
+var (
+	uaBrowsers = []struct {
+		name string
+		any  []string
+	}{
+		{"Edge", []string{"Edg/", "EdgA/", "EdgiOS/"}},
+		{"Opera", []string{"OPR/", "Opera"}},
+		{"Firefox", []string{"Firefox/", "FxiOS/"}},
+		{"Chrome", []string{"Chrome/", "CriOS/"}},
+	}
+	uaSystems = []struct {
+		name string
+		any  []string
+	}{
+		{"iOS", []string{"iPhone", "iPad"}},
+		{"Android", []string{"Android"}},
+		{"Windows", []string{"Windows"}},
+		{"macOS", []string{"Mac OS X", "Macintosh"}},
+		{"ChromeOS", []string{"CrOS"}},
+		{"Linux", []string{"Linux", "X11"}},
+	}
+)
+
+func matchUA(ua string, rules []struct {
+	name string
+	any  []string
+}) string {
+	for _, r := range rules {
+		for _, tok := range r.any {
+			if strings.Contains(ua, tok) {
+				return r.name
+			}
+		}
+	}
+	return ""
+}
+
 // BrowserName turns a user agent into "Chrome on macOS". An unknown browser
 // reads "Unknown browser"; an unknown system is left out.
 func BrowserName(ua string) string {
-	browser := "Unknown browser"
+	browser := matchUA(ua, uaBrowsers)
 	switch {
-	case strings.Contains(ua, "Edg/") || strings.Contains(ua, "EdgA/") || strings.Contains(ua, "EdgiOS/"):
-		browser = "Edge"
-	case strings.Contains(ua, "OPR/") || strings.Contains(ua, "Opera"):
-		browser = "Opera"
-	case strings.Contains(ua, "Firefox/") || strings.Contains(ua, "FxiOS/"):
-		browser = "Firefox"
-	case strings.Contains(ua, "Chrome/") || strings.Contains(ua, "CriOS/"):
-		browser = "Chrome"
+	case browser != "":
 	case strings.Contains(ua, "Safari/") && strings.Contains(ua, "Version/"):
 		browser = "Safari"
 	case strings.HasPrefix(ua, "curl/"):
 		browser = "curl"
+	default:
+		browser = "Unknown browser"
 	}
-	system := ""
-	switch {
-	case strings.Contains(ua, "iPhone") || strings.Contains(ua, "iPad"):
-		system = "iOS"
-	case strings.Contains(ua, "Android"):
-		system = "Android"
-	case strings.Contains(ua, "Windows"):
-		system = "Windows"
-	case strings.Contains(ua, "Mac OS X") || strings.Contains(ua, "Macintosh"):
-		system = "macOS"
-	case strings.Contains(ua, "CrOS"):
-		system = "ChromeOS"
-	case strings.Contains(ua, "Linux") || strings.Contains(ua, "X11"):
-		system = "Linux"
+	if sys := matchUA(ua, uaSystems); sys != "" {
+		return browser + " on " + sys
 	}
-	if system == "" {
-		return browser
-	}
-	return browser + " on " + system
+	return browser
 }

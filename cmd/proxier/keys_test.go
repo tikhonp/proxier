@@ -14,9 +14,6 @@ var (
 	sharedCancel = regexp.MustCompile(`@(?:ui\.)?(?:CancelLink|FormActions)\(`)
 )
 
-// TestEveryCancelLinkTakesEsc reads every page's source: a form's Cancel link
-// is what esc follows (proxier.js), so each one carries data-cancel, except
-// one that closes a dialog, which esc closes by itself.
 func TestEveryCancelLinkTakesEsc(t *testing.T) {
 	var seen int
 	err := filepath.WalkDir("../../internal", func(path string, d fs.DirEntry, err error) error {
@@ -41,6 +38,6 @@ func TestEveryCancelLinkTakesEsc(t *testing.T) {
 		t.Fatal(err)
 	}
 	if seen < 40 {
-		t.Fatalf("found %d Cancel links, want every page's (40 or more)", seen)
+		t.Fatalf("found %d Cancel links, want >= 40", seen)
 	}
 }

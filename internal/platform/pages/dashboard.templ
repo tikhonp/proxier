@@ -1,9 +1,20 @@
 package pages
 
 import (
+	"strconv"
+
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
+
+templ dashBand(titleKey, textKey, actionID, actionLabel, href string) {
+	@ui.Band("gold") {
+		<span class="bold">{ i18n.T(ctx, titleKey) }</span>
+		<span>{ i18n.T(ctx, textKey) }</span>
+		<span class="flex1"></span>
+		@ui.ActionButton(ui.Action{ID: actionID, Label: actionLabel, Method: "GET", Href: href, Small: true})
+	}
+}
 
 templ dashboardPage(s ui.Shell, v dashboardView) {
 	@ui.Layout(s) {
@@ -15,20 +26,10 @@ templ dashboardPage(s ui.Shell, v dashboardView) {
 			</div>
 		}
 		if v.NotConfigured {
-			@ui.Band("gold") {
-				<span class="bold">{ i18n.T(ctx, "dash.notifications_not_configured") }</span>
-				<span>{ i18n.T(ctx, "dash.notifications_not_configured.text") }</span>
-				<span class="flex1"></span>
-				@ui.ActionButton(ui.Action{ID: "telegram.configure", Label: "dash.configure_telegram", Method: "GET", Href: "/settings/integrations/telegram", Small: true})
-			}
+			@dashBand("dash.notifications_not_configured", "dash.notifications_not_configured.text", "telegram.configure", "dash.configure_telegram", "/settings/integrations/telegram")
 		}
 		if v.NoChat {
-			@ui.Band("gold") {
-				<span class="bold">{ i18n.T(ctx, "dash.no_chat") }</span>
-				<span>{ i18n.T(ctx, "dash.no_chat.text") }</span>
-				<span class="flex1"></span>
-				@ui.ActionButton(ui.Action{ID: "telegram.choose_chat", Label: "dash.choose_chat", Method: "GET", Href: "/settings/notifications", Small: true})
-			}
+			@dashBand("dash.no_chat", "dash.no_chat.text", "telegram.choose_chat", "dash.choose_chat", "/settings/notifications")
 		}
 		if len(v.Failed) > 0 {
 			<div id="failed-notifications">
@@ -47,7 +48,7 @@ templ dashboardPage(s ui.Shell, v dashboardView) {
 							</span>
 							@ui.ActionButton(ui.Action{
 								ID: "notification.retry", Label: "job.retry", Method: "POST",
-								Href: "/notifications/" + chatIDString(n.ID) + "/retry", Small: true,
+								Href: "/notifications/" + strconv.FormatInt(n.ID, 10) + "/retry", Small: true,
 							})
 						</div>
 					}

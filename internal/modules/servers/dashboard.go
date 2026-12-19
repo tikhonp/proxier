@@ -1,9 +1,11 @@
 package servers
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
 	"github.com/tikhonp/proxier/internal/modules/servers/country"
@@ -18,42 +20,32 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// Dashboard is the servers area: home's banner, the fleet by health, the
-// servers that need a look (with their reason and since), servers with an
-// update available, the top three by disk and by traffic today, and the
-// first-run items that belong to servers.
 func (m *Module) Dashboard(ctx context.Context, w access.Who) ([]ui.DashboardArea, error) {
 	loc := i18n.From(ctx)
 	all, err := store.ListServers(ctx, m.deps.DB.R)
 	if err != nil {
 		return nil, err
 	}
-	counts := map[string]int{}
+	v := pages.DashboardView{Counts: map[string]int{}, Health: map[string]int{}, Total: len(all)}
 	for _, s := range all {
 		if s.Retiring() {
-			counts["retiring"]++
+			v.Counts["retiring"]++
 		} else {
-			counts[s.State]++
+			v.Counts[s.State]++
 		}
 	}
-	v := pages.DashboardView{Counts: counts, Health: map[string]int{}, Total: len(all)}
-	// A setup step shows until it is done. Settings links show only to members
-	// who manage Settings; the first server shows while there is none or while
-	// a setup step is missing.
 	if w.Grant.Can(access.Settings, access.LevelManage) {
-		token, err := m.deps.Settings.Get(ctx, cloudflare.TokenKey)
-		if err != nil {
-			return nil, err
-		}
-		pattern, err := m.deps.Settings.Get(ctx, conf.HostnamePatternKey)
-		if err != nil {
-			return nil, err
-		}
-		if token == "" {
-			v.Checklist = append(v.Checklist, pages.DashCheck{Label: i18n.T(ctx, "health.dash.setup_cloudflare"), Href: "/settings/integrations/cloudflare"})
-		}
-		if pattern == "" {
-			v.Checklist = append(v.Checklist, pages.DashCheck{Label: i18n.T(ctx, "health.dash.setup_pattern"), Href: "/settings/servers"})
+		for _, c := range []struct{ key, label, href string }{
+			{cloudflare.TokenKey, "health.dash.setup_cloudflare", "/settings/integrations/cloudflare"},
+			{conf.HostnamePatternKey, "health.dash.setup_pattern", "/settings/servers"},
+		} {
+			val, err := m.deps.Settings.Get(ctx, c.key)
+			if err != nil {
+				return nil, err
+			}
+			if val == "" {
+				v.Checklist = append(v.Checklist, pages.DashCheck{Label: i18n.T(ctx, c.label), Href: c.href})
+			}
 		}
 	}
 	if len(v.Checklist) > 0 || v.Total == 0 {
@@ -69,17 +61,19 @@ func (m *Module) Dashboard(ctx context.Context, w access.Who) ([]ui.DashboardAre
 			v.HomeSince = loc.Ago(since.Time)
 		}
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	slices.SortFunc(all, func(a, b store.Server) int { return strings.Compare(a.Name, b.Name) })
 	defaults := map[int64]int{}
 	var active []store.Server
+	healthKind := map[string]string{"degraded": "look", "blocked": "blocked", "down": "broken", "unknown": "unknown", "paused": "paused"}
 	for _, s := range all {
 		if s.Retiring() {
 			continue
 		}
+		flag := country.Flag(s.Country)
 		switch s.State {
 		case "failed":
 			step := s.FailedStep
-			if k := "job.servers.provision.step." + s.FailedStep; loc.Has(k) {
+			if k := "job.servers.provision.step." + step; loc.Has(k) {
 				step = i18n.T(ctx, k)
 			}
 			reason := s.FailedError
@@ -88,24 +82,19 @@ func (m *Module) Dashboard(ctx context.Context, w access.Who) ([]ui.DashboardAre
 			} else if step != "" {
 				reason = step
 			}
-			v.Failed = append(v.Failed, pages.DashRow{
-				ID: s.ID, Name: s.Name, Flag: country.Flag(s.Country),
-				Kind: "broken", Word: i18n.T(ctx, "servers.state.failed"), Reason: reason,
-			})
+			v.Failed = append(v.Failed, pages.DashRow{ID: s.ID, Name: s.Name, Flag: flag, Kind: "broken", Word: i18n.T(ctx, "servers.state.failed"), Reason: reason})
 		case "active":
 			active = append(active, s)
 			v.Health[s.Health]++
 			if s.Health != "healthy" {
-				kind := map[string]string{"degraded": "look", "blocked": "blocked", "down": "broken", "unknown": "unknown", "paused": "paused"}[s.Health]
-				var reason string
+				reason, note := "", ""
 				if r, ok := health.ParseReason(s.HealthReason); ok {
 					reason = health.RenderReason(loc, r)
 				}
-				row := pages.DashRow{ID: s.ID, Name: s.Name, Flag: country.Flag(s.Country), Kind: kind, Word: i18n.T(ctx, "servers.health."+s.Health), Reason: reason}
 				if !s.HealthSince.IsZero() {
-					row.Note = i18n.T(ctx, "servers.since", i18n.Args{"ago": loc.Ago(s.HealthSince.Time)})
+					note = i18n.T(ctx, "servers.since", i18n.Args{"ago": loc.Ago(s.HealthSince.Time)})
 				}
-				v.NotHealthy = append(v.NotHealthy, row)
+				v.NotHealthy = append(v.NotHealthy, pages.DashRow{ID: s.ID, Name: s.Name, Flag: flag, Kind: healthKind[s.Health], Word: i18n.T(ctx, "servers.health."+s.Health), Reason: reason, Note: note})
 			}
 			if _, ok := defaults[s.TemplateID]; !ok {
 				if info, err := m.Templates.Get(ctx, s.TemplateID); err == nil {
@@ -113,8 +102,7 @@ func (m *Module) Dashboard(ctx context.Context, w access.Who) ([]ui.DashboardAre
 				}
 			}
 			if d := defaults[s.TemplateID]; d > s.TemplateVersion {
-				v.Updates = append(v.Updates, pages.DashRow{ID: s.ID, Name: s.Name, Flag: country.Flag(s.Country),
-					Note: i18n.T(ctx, "health.dash.update_row", i18n.Args{"version": "v" + strconv.Itoa(d)})})
+				v.Updates = append(v.Updates, pages.DashRow{ID: s.ID, Name: s.Name, Flag: flag, Note: i18n.T(ctx, "health.dash.update_row", i18n.Args{"version": "v" + strconv.Itoa(d)})})
 			}
 		}
 	}
@@ -124,77 +112,57 @@ func (m *Module) Dashboard(ctx context.Context, w access.Who) ([]ui.DashboardAre
 	if v.Total == 0 && len(v.Checklist) == 0 {
 		return nil, nil
 	}
-	// its stats and checklist are for who manages servers
-	area := ui.DashboardArea{
-		Area: access.Servers, Level: access.LevelManage, Order: 20, Title: i18n.T(ctx, "servers.dash.title"),
-		Body: pages.DashboardServers(v),
-	}
+	area := ui.DashboardArea{Area: access.Servers, Level: access.LevelManage, Order: 20, Title: i18n.T(ctx, "servers.dash.title"), Body: pages.DashboardServers(v)}
 	if v.Total > 0 {
-		area.ActionHref = "/servers"
-		area.ActionLabel = i18n.T(ctx, "servers.dash.all") + " →"
+		area.ActionHref, area.ActionLabel = "/servers", i18n.T(ctx, "servers.dash.all")+" →"
 	}
 	return []ui.DashboardArea{area}, nil
 }
 
-// dashTops ranks the active servers by disk use and by traffic today.
+type dashItem struct {
+	s   store.Server
+	val float64
+}
+
+func top3(items []dashItem, fmtVal func(float64) string) []pages.DashRank {
+	slices.SortStableFunc(items, func(a, b dashItem) int { return cmp.Compare(b.val, a.val) })
+	out := make([]pages.DashRank, 0, min(len(items), 3))
+	for _, r := range items[:min(len(items), 3)] {
+		out = append(out, pages.DashRank{ID: r.s.ID, Name: r.s.Name, Value: fmtVal(r.val)})
+	}
+	return out
+}
+
 func (m *Module) dashTops(ctx context.Context, active []store.Server, v *pages.DashboardView) error {
 	samples, err := store.LatestSamples(ctx, m.deps.DB.R)
 	if err != nil {
 		return err
 	}
-	byID := map[int64]store.Server{}
+	byID := make(map[int64]store.Server, len(active))
+	var disk, traffic []dashItem
 	for _, s := range active {
 		byID[s.ID] = s
-	}
-	type rank struct {
-		s   store.Server
-		val float64
-	}
-	var disk []rank
-	for _, sm := range samples {
-		if s, ok := byID[sm.ServerID]; ok && sm.DiskTotal > 0 {
-			disk = append(disk, rank{s, float64(sm.DiskUsed) / float64(sm.DiskTotal) * 100})
-		}
-	}
-	sort.SliceStable(disk, func(i, j int) bool { return disk[i].val > disk[j].val })
-	for i, r := range disk {
-		if i == 3 {
-			break
-		}
-		v.TopDisk = append(v.TopDisk, pages.DashRank{ID: r.s.ID, Name: r.s.Name, Value: strconv.Itoa(int(r.val+0.5)) + " %"})
-	}
-	var traffic []rank
-	for _, s := range active {
 		rx, tx, err := m.Stats.TrafficToday(ctx, s.ID)
 		if err != nil {
 			return err
 		}
 		if rx+tx > 0 {
-			traffic = append(traffic, rank{s, float64(rx + tx)})
+			traffic = append(traffic, dashItem{s, float64(rx + tx)})
 		}
 	}
-	sort.SliceStable(traffic, func(i, j int) bool { return traffic[i].val > traffic[j].val })
-	for i, r := range traffic {
-		if i == 3 {
-			break
+	for _, sm := range samples {
+		if s, ok := byID[sm.ServerID]; ok && sm.DiskTotal > 0 {
+			disk = append(disk, dashItem{s, float64(sm.DiskUsed) / float64(sm.DiskTotal) * 100})
 		}
-		v.TopTraffic = append(v.TopTraffic, pages.DashRank{ID: r.s.ID, Name: r.s.Name, Value: pages.HumanBytes(int64(r.val))})
 	}
+	v.TopDisk = top3(disk, func(x float64) string { return strconv.Itoa(int(x+0.5)) + " %" })
+	v.TopTraffic = top3(traffic, func(x float64) string { return pages.HumanBytes(int64(x)) })
 	return nil
 }
 
-// RenderNotification gives server.activated its two texts (ready, and active
-// without a passing proxy test when the admin forced it) and
-// server.health_changed its state and reason in the admin's language. The
-// other types use the default text.
 func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i18n.Localizer) (notify.Message, bool, error) {
-	id, err := strconv.ParseInt(e.Subject.ID, 10, 64)
-	if err != nil {
-		return notify.Message{}, false, nil
-	}
-	switch e.Type {
-	case "server.activated", "server.health_changed":
-	default:
+	id, ok := e.Subject.Int64()
+	if !ok || (e.Type != "server.activated" && e.Type != "server.health_changed") {
 		return notify.Message{}, false, nil
 	}
 	s, err := store.GetServer(ctx, m.deps.DB.R, id)
@@ -203,7 +171,7 @@ func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i1
 	}
 	name := country.Flag(s.Country) + " " + s.Name
 	if e.Type == "server.health_changed" {
-		to, _ := e.Payload["to"].(string)
+		to := payloadTo(e.Payload)
 		emoji := map[string]string{"down": "🔴", "blocked": "🟣", "healthy": "🟢"}[to]
 		if emoji == "" || !loc.Has("notify.server.health_changed."+to) {
 			return notify.Message{}, false, nil
@@ -215,8 +183,7 @@ func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i1
 		}
 		return msg, true, nil
 	}
-	forced, _ := e.Payload["forced"].(bool)
-	if forced {
+	if events.Bool(e.Payload, "forced") {
 		return notify.Message{Title: loc.T("notify.server.activated.forced", i18n.Args{"subject": name})}, true, nil
 	}
 	return notify.Message{Title: loc.T("notify.server.activated", i18n.Args{"subject": name}) + " (" + country.Name(s.Country, "en") + " " + strconv.Itoa(s.Number) + ")"}, true, nil

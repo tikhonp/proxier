@@ -5,211 +5,153 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/modules/routing/catalog"
-	"github.com/tikhonp/proxier/internal/modules/routing/domain"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
+	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-const searchPath = "/routing/search"
-
-// previewNames is how many names the preview drawer shows.
-const previewNames = 200
+const (
+	searchPath   = "/routing/search"
+	previewNames = 200
+)
 
 type resultRow struct {
-	Selector, Line string
-	Kind           string
-	Lists          string // "Main", "" for not a service
-	Selectable     bool
-	PreviewHref    string
-	AddHref        string // "" when nothing can be added
-	AddLabel       string // i18n key
+	Selector, Line, Kind, Lists, PreviewHref, AddHref, AddLabel string
 }
 
 type searchView struct {
 	Q, Source, Kind, Portal string
-	Status                  string
+	Status, Empty, Band     string
 	Failing                 []string
-	Empty                   string // the catalog never filled
-	Band                    string
 	Chips                   []ui.Chip
 	Kinds, Portals          []ui.FilterOption
 	Rows                    []resultRow
-	More                    string
-	NoMatch                 string
-	Discover, DiscoverHref  string // "kinopoisk.com": the empty result's hint
+	More, NoMatch           string
+	Discover, DiscoverHref  string
 	Preview                 *previewView
 }
 
 type previewView struct {
-	Selector, Line string
-	Err            string
-	Counts         []string
-	Names          []diffLine
-	More           string
-	Skipped        []skipRow
-	AddHref        string
-	AddNote        string
-	OpenHref       string
-	CloseHref      string
+	Selector, Line, Err string
+	Counts              []string
+	Names               []domEntry
+	More                string
+	Skipped             []snapshot.Skipped
+	AddHref, AddNote    string
+	OpenHref, CloseHref string
 }
 
 func (h *handler) search(c *echo.Context) error {
 	ctx := c.Request().Context()
-	v, err := h.searchView(c)
+	v, q, err := h.searchView(c)
 	if err != nil {
 		return err
 	}
 	if sel := c.QueryParam("selector"); sel != "" {
-		p := h.previewOf(ctx, sel, v.closeHref())
+		p := h.previewOf(ctx, sel, q.Href(searchPath))
 		v.Preview = &p
 	}
-	return web.Render(c, http.StatusOK, searchPage(h.shell(c, i18n.T(ctx, "catalog.title"), searchPath), v))
+	return renderPage(h, c, http.StatusOK, i18n.T(ctx, "catalog.title"), searchPath, searchPage, v)
 }
 
-func (v searchView) query(extra url.Values) url.Values {
-	q := url.Values{}
-	for k, val := range map[string]string{"q": v.Q, "source": v.Source, "kind": v.Kind, "portal": v.Portal} {
-		if val != "" {
-			q.Set(k, val)
-		}
+func (h *handler) searchView(c *echo.Context) (searchView, web.Query, error) {
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
+	v := searchView{
+		Q:      strings.TrimSpace(c.QueryParam("q")),
+		Source: oneOf(c.QueryParam("source"), "v2fly", "iplist"),
+		Kind:   oneOf(c.QueryParam("kind"), "list", "site", "group"),
+		Portal: oneOf(c.QueryParam("portal"), "main", "beta", "russia"),
 	}
-	for k, vals := range extra {
-		q[k] = vals
-	}
-	return q
-}
-
-func (v searchView) href(extra url.Values) string {
-	q := v.query(extra)
-	if len(q) == 0 {
-		return searchPath
-	}
-	return searchPath + "?" + q.Encode()
-}
-
-func (v searchView) closeHref() string { return v.href(nil) }
-
-func (h *handler) searchView(c *echo.Context) (searchView, error) {
-	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
-	v := searchView{Q: strings.TrimSpace(c.QueryParam("q")), Source: c.QueryParam("source"), Kind: c.QueryParam("kind"), Portal: c.QueryParam("portal")}
-	if v.Source != "v2fly" && v.Source != "iplist" {
-		v.Source = ""
-	}
-	if !slices.Contains([]string{"list", "site", "group"}, v.Kind) {
-		v.Kind = ""
-	}
-	if !slices.Contains([]string{"main", "beta", "russia"}, v.Portal) {
-		v.Portal = ""
-	}
+	q := web.NewQuery("q", v.Q, "source", v.Source, "kind", v.Kind, "portal", v.Portal)
 	if err := h.catalogStatus(ctx, &v); err != nil {
-		return v, err
+		return v, q, err
 	}
-	if id, err := strconv.ParseInt(c.QueryParam("queued"), 10, 64); err == nil {
+	if id := web.QueryID(c, "queued"); id > 0 {
 		v.Band = i18n.T(ctx, "catalog.queued_band", i18n.Args{"job": id})
 	}
 	v2, ip, err := h.Catalog.Matches(ctx, catalog.Query{Q: v.Q})
 	if err != nil {
-		return v, err
+		return v, q, err
 	}
-	chip := func(label, source string, n int) ui.Chip {
-		return ui.Chip{Label: label, Href: v.href(url.Values{"source": {source}}), On: v.Source == source}
+	chip := func(label, source string) ui.Chip {
+		return ui.Chip{Label: label, Href: q.With("source", source).Href(searchPath), On: v.Source == source}
 	}
-	all := chip(i18n.T(ctx, "catalog.chip.all"), "", 0)
-	all.Href = searchView{Q: v.Q, Kind: v.Kind, Portal: v.Portal}.href(nil)
-	v.Chips = []ui.Chip{all,
-		chip(i18n.T(ctx, "catalog.chip.v2fly", i18n.Args{"n": v2}), "v2fly", v2),
-		chip(i18n.T(ctx, "catalog.chip.iplist", i18n.Args{"n": ip}), "iplist", ip),
+	v.Chips = []ui.Chip{
+		chip(i18n.T(ctx, "catalog.chip.all"), ""),
+		chip(i18n.T(ctx, "catalog.chip.v2fly", i18n.Args{"n": v2}), "v2fly"),
+		chip(i18n.T(ctx, "catalog.chip.iplist", i18n.Args{"n": ip}), "iplist"),
 	}
-	v.Kinds = []ui.FilterOption{{Value: "", Label: i18n.T(ctx, "catalog.kind.any")}}
-	for _, k := range []string{"list", "group", "site"} {
-		v.Kinds = append(v.Kinds, ui.FilterOption{Value: k, Label: i18n.T(ctx, "catalog.kind."+k)})
+	v.Kinds = []ui.FilterOption{
+		{Value: "", Label: i18n.T(ctx, "catalog.kind.any")},
+		{Value: "list", Label: i18n.T(ctx, "catalog.kind.list")},
+		{Value: "group", Label: i18n.T(ctx, "catalog.kind.group")},
+		{Value: "site", Label: i18n.T(ctx, "catalog.kind.site")},
 	}
-	v.Portals = []ui.FilterOption{{Value: "", Label: i18n.T(ctx, "catalog.portal.any")}}
-	for _, p := range []string{"main", "beta", "russia"} {
-		v.Portals = append(v.Portals, ui.FilterOption{Value: p, Label: p})
+	v.Portals = []ui.FilterOption{
+		{Value: "", Label: i18n.T(ctx, "catalog.portal.any")},
+		{Value: "main", Label: "main"}, {Value: "beta", Label: "beta"}, {Value: "russia", Label: "russia"},
 	}
 	if v.Q == "" {
-		return v, nil
+		return v, q, nil
 	}
-	// a result's lists are those the member may add it to, as the count below
 	results, more, err := h.Catalog.Search(ctx, catalog.Query{Q: v.Q, Source: v.Source, Kind: v.Kind, Portal: v.Portal, Scope: scope(ctx).Writable()})
 	if err != nil {
-		return v, err
+		return v, q, err
 	}
-	all2, err := h.Lists.All(ctx, scope(ctx).Writable())
+	allLists, err := h.writableLists(ctx)
 	if err != nil {
-		return v, err
+		return v, q, err
 	}
-	for _, r := range results {
-		v.Rows = append(v.Rows, h.resultRow(ctx, v, r, len(all2)))
-	}
-	if more > 0 {
-		v.More = loc.N("catalog.more", int64(more))
-	}
+	v.Rows = mapSlice(results, func(r catalog.Result) resultRow { return resultRowOf(ctx, q, r, len(allLists)) })
+	v.More = cond(more > 0, loc.N("catalog.more", int64(more)))
 	if len(results) == 0 {
 		v.NoMatch = i18n.T(ctx, "catalog.no_match", i18n.Args{"q": v.Q})
 		v.Discover = discoverGuess(v.Q)
 		v.DiscoverHref = discoverPath + "?website=" + url.QueryEscape(v.Discover)
 	}
-	return v, nil
+	return v, q, nil
 }
 
-func (h *handler) resultRow(ctx context.Context, v searchView, r catalog.Result, lists int) resultRow {
+func resultRowOf(ctx context.Context, q web.Query, r catalog.Result, listCount int) resultRow {
 	loc := i18n.From(ctx)
-	row := resultRow{Selector: r.Selector, Kind: i18n.T(ctx, "catalog.kind."+r.Kind), Selectable: r.Selectable}
-	var parts []string
+	row := resultRow{Selector: r.Selector, Kind: i18n.T(ctx, "catalog.kind."+r.Kind), PreviewHref: q.With("selector", r.Selector).Href(searchPath)}
+	var head string
 	switch r.Kind {
 	case "list":
-		parts = append(parts, loc.N("catalog.line.list", int64(r.Domains)))
+		head = loc.N("catalog.line.list", int64(r.Domains))
 	case "group":
-		parts = append(parts, loc.N("catalog.line.group", int64(r.Sites), i18n.Args{"domains": loc.Number(int64(r.Domains))}), r.Portal)
+		head = joinDot(loc.N("catalog.line.group", int64(r.Sites), i18n.Args{"domains": loc.Number(int64(r.Domains))}), r.Portal)
 	case "site":
-		parts = append(parts, i18n.T(ctx, "catalog.line.site", i18n.Args{"group": r.Group}), r.Portal)
+		head = joinDot(i18n.T(ctx, "catalog.line.site", i18n.Args{"group": r.Group}), r.Portal)
 	}
-	if r.Portal != "" && r.Portal != "main" && strings.Count(r.Selector, ":") == 2 {
-		parts = append(parts, i18n.T(ctx, "catalog.line.pinned", i18n.Args{"portal": r.Portal}))
+	row.Line = joinDot(
+		head,
+		cond(r.Portal != "" && r.Portal != "main" && strings.Count(r.Selector, ":") == 2, i18n.T(ctx, "catalog.line.pinned", i18n.Args{"portal": r.Portal})),
+		cond(!r.Selectable, i18n.T(ctx, "catalog.line.shadowed")),
+		cond(r.Age > 36*time.Hour, i18n.N(ctx, "catalog.age", int64(r.Age/(24*time.Hour)))),
+	)
+	if r.Service != nil {
+		row.Lists = strings.Join(r.Lists, ", ")
 	}
-	if !r.Selectable {
-		parts = append(parts, i18n.T(ctx, "catalog.line.shadowed"))
-	}
-	if a := ageWord(ctx, r.Age); a != "" {
-		parts = append(parts, a)
-	}
-	row.Line = strings.Join(parts, " · ")
-	row.PreviewHref = v.href(url.Values{"selector": {r.Selector}})
 	switch {
-	case !r.Selectable:
-	case r.Service == nil && !writesAll(ctx):
-		// a new v2fly or iplist service is shared: manage_all adds it
+	case !r.Selectable, r.Service == nil && !writesAll(ctx):
 	case r.Service == nil:
 		row.AddHref, row.AddLabel = listPath+"/add?selector="+url.QueryEscape(r.Selector), "catalog.add"
-	case len(r.Lists) < lists:
-		row.AddHref = svcHref(r.Service.ID) + "/lists"
-		row.AddLabel = "catalog.add_more"
-		row.Lists = strings.Join(r.Lists, ", ")
+	case len(r.Lists) < listCount:
+		row.AddHref, row.AddLabel = svcHref(r.Service.ID)+"/lists", "catalog.add_more"
 	default:
 		row.AddHref, row.AddLabel = svcHref(r.Service.ID), "catalog.open"
-		row.Lists = strings.Join(r.Lists, ", ")
-	}
-	if r.Service != nil && row.Lists == "" {
-		row.Lists = strings.Join(r.Lists, ", ")
 	}
 	return row
 }
 
-// catalogStatus words the status line: what the catalog is, when it was
-// refreshed, the failing sources and an empty catalog.
 func (h *handler) catalogStatus(ctx context.Context, v *searchView) error {
 	loc := i18n.From(ctx)
 	st, err := h.Catalog.Status(ctx)
@@ -222,39 +164,29 @@ func (h *handler) catalogStatus(ctx context.Context, v *searchView) error {
 			newest = s.RefreshedAt
 		}
 		if s.Failures > 0 {
-			args := i18n.Args{"source": s.Source, "since": loc.ShortDate(s.FailingSince), "date": "—"}
-			if !s.RefreshedAt.IsZero() {
-				args["date"] = loc.ShortDate(s.RefreshedAt)
-			}
-			v.Failing = append(v.Failing, i18n.T(ctx, "catalog.status.failing", args))
+			v.Failing = append(v.Failing, i18n.T(ctx, "catalog.status.failing", i18n.Args{
+				"source": s.Source, "since": loc.ShortDate(s.FailingSince),
+				"date": pick(!s.RefreshedAt.IsZero(), loc.ShortDate(s.RefreshedAt), "—"),
+			}))
 		}
 	}
 	at, _ := h.Settings.Get(ctx, "routing.catalog_at")
-	v.Status = i18n.T(ctx, "catalog.status")
-	if newest.IsZero() {
-		v.Empty = i18n.T(ctx, "catalog.empty", i18n.Args{"at": at})
-		return nil
-	}
-	v.Status += " · " + i18n.T(ctx, "catalog.status.refreshed", i18n.Args{"time": loc.Time(newest)})
+	v.Status = joinDot(i18n.T(ctx, "catalog.status"), cond(!newest.IsZero(), i18n.T(ctx, "catalog.status.refreshed", i18n.Args{"time": loc.Time(newest)})))
+	v.Empty = cond(newest.IsZero(), i18n.T(ctx, "catalog.empty", i18n.Args{"at": at}))
 	return nil
 }
 
 func (h *handler) preview(c *echo.Context) error {
-	ctx := c.Request().Context()
 	sel := strings.TrimSpace(c.QueryParam("selector"))
-	if !htmx(c) {
-		q := c.QueryParams()
-		return web.Redirect(c, searchPath+"?"+q.Encode())
+	if !web.HTMX(c) {
+		return web.Redirect(c, searchPath+"?"+c.QueryParams().Encode())
 	}
 	if sel == "" {
 		return c.HTML(http.StatusOK, "")
 	}
-	p := h.previewOf(ctx, sel, "")
-	return web.Render(c, http.StatusOK, previewDrawer(p))
+	return web.Render(c, http.StatusOK, previewDrawer(h.previewOf(c.Request().Context(), sel, "")))
 }
 
-// previewOf resolves a selector now, within the interactive deadline, and
-// words what it holds.
 func (h *handler) previewOf(ctx context.Context, sel, closeHref string) previewView {
 	loc := i18n.From(ctx)
 	v := previewView{Selector: sel, CloseHref: closeHref}
@@ -288,22 +220,8 @@ func (h *handler) previewOf(ctx context.Context, sel, closeHref string) previewV
 		i18n.T(ctx, "catalog.preview.exact", i18n.Args{"n": loc.Number(int64(len(set.Exact)))}),
 		loc.N("services.skipped_n", int64(len(set.Skipped))),
 	}
-	var all []diffLine
-	for _, n := range set.Suffix {
-		all = append(all, diffLine{Name: n, Unicode: domain.Unicode(n), Kind: i18n.T(ctx, "services.kind.suffix")})
-	}
-	for _, n := range set.Exact {
-		all = append(all, diffLine{Name: n, Unicode: domain.Unicode(n), Kind: i18n.T(ctx, "services.kind.exact")})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
-	if len(all) > previewNames {
-		v.More = i18n.T(ctx, "services.diff.more", i18n.Args{"n": len(all) - previewNames})
-		all = all[:previewNames]
-	}
-	v.Names = all
-	for _, s := range set.Skipped {
-		v.Skipped = append(v.Skipped, skipRow{Entry: s.Entry, Reason: i18n.T(ctx, s.Reason)})
-	}
+	v.Names, v.More = capDomains(ctx, set.Suffix, set.Exact, previewNames)
+	v.Skipped = set.Skipped
 	if ee != nil {
 		v.Err, _ = selectorError(ctx, sel, err)
 	}
@@ -311,26 +229,16 @@ func (h *handler) previewOf(ctx context.Context, sel, closeHref string) previewV
 }
 
 func (h *handler) catalogRefresh(c *echo.Context) error {
-	id, err := h.Catalog.RefreshNow(c.Request().Context(), web.Actor(c.Request().Context()))
+	id, err := h.Catalog.RefreshNow(c.Request().Context(), web.ActorOf(c))
 	if err != nil {
 		return err
 	}
-	q := url.Values{"queued": {strconv.FormatInt(id, 10)}}
-	if s := strings.TrimSpace(c.FormValue("q")); s != "" {
-		q.Set("q", s)
-	}
-	return web.Redirect(c, searchPath+"?"+q.Encode())
+	return web.Redirect(c, web.NewQuery("queued", i64(id), "q", strings.TrimSpace(c.FormValue("q"))).Href(searchPath))
 }
 
-// previewURL is the drawer's address for a selector.
 func previewURL(sel string) string { return searchPath + "/preview?selector=" + url.QueryEscape(sel) }
 
-// discoverGuess is the website an empty search suggests discovering: a
-// dotless query gets .com, a query with a dot is used as typed.
 func discoverGuess(q string) string {
 	q = strings.ToLower(strings.TrimSpace(q))
-	if !strings.Contains(q, ".") {
-		return q + ".com"
-	}
-	return q
+	return pick(strings.Contains(q, "."), q, q+".com")
 }

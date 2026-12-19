@@ -1,11 +1,11 @@
 package pages
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -13,80 +13,78 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/domain"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
 	"github.com/tikhonp/proxier/internal/modules/routing/own"
+	"github.com/tikhonp/proxier/internal/modules/routing/refresh"
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
-	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-// ------------------------------------------------------------ the page
-
-type kv struct{ K, V string }
+const (
+	bandNames = 20
+	diffMax   = 500
+)
 
 type domRow struct {
-	Name, Unicode, Kind, Note string
+	Name, Note string
+	Exact      bool
 }
 
 type domainsView struct {
-	ID       int64
-	Q        string
-	Rows     []domRow
-	Info     string
-	NextHref string
-	PrevHref string
+	ID                          int64
+	Q, Info, NextHref, PrevHref string
+	Rows                        []domRow
 }
 
-type skipRow struct{ Entry, Reason string }
-
-type histRow struct {
-	Time, State, Kind string
-	Count, Change     string
-	Href              string
-}
-
-type eventLine struct{ Time, Text string }
-
-type pageView struct {
-	It     services.Item
-	Custom bool
-	// CanChange: the member may change the service: their own custom one,
-	// or any with manage_all (shared services are everyone's).
-	CanChange bool
-	State     string // ok, waiting, failing
-	Word      string
-	Refresh   string // "Refresh queued · job #123"
-	Rejected  *rejectedView
-	Src       sourceView
-	Line      string // "v2fly:netflix · tag netflix · in no list"
-	Band      string // after add or save
-	Counts    string // "212 · 198 suffix, 14 exact · 3 skipped"
-	Domains   domainsView
-	Skipped   []skipRow
-	Dropped   []droppedView
-	History   []histRow
-	Activity  []eventLine
-}
-
-// droppedView is what a service lists but doesn't install in one list.
 type droppedView struct {
 	List, Href string
-	Rows       []domRow
+	Drops      []own.Drop
 }
 
-func (h *handler) page(c *echo.Context) error {
-	it, err := h.load(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
+type sourceView struct {
+	ID, Job int64
+	Rows    [][2]string
+	Check   string
+	Bad     bool
+}
+
+type rejectedView struct {
+	SnapID                                              int64
+	Title, Line, RemovedHead, AddedHead                 string
+	Removed, Added                                      []domEntry
+	MoreRemoved, MoreAdded, DiffHref, Keep, Footer      string
+	AcceptTitle, AcceptBody, Cause, CauseSel, CauseHref string
+}
+
+type pageView struct {
+	It                        services.Item
+	State, Line, Band, Counts string
+	Rejected                  *rejectedView
+	Src                       sourceView
+	Domains                   domainsView
+	Skipped                   []snapshot.Skipped
+	Dropped                   []droppedView
+	History                   []services.Snapshot
+	Activity                  []ui.EventLine
+}
+
+var (
+	stateKinds = map[string]string{store.StateWaiting: "look", store.StateFailing: "broken"}
+	snapKinds  = map[string]string{"accepted": "ok", "rejected": "look"}
+)
+
+func stateKind(state string) string { return cmp.Or(stateKinds[state], "ok") }
+func snapKind(status string) string { return cmp.Or(snapKinds[status], "off") }
+func stateWord(ctx context.Context, s string) string {
+	return i18n.T(ctx, "services.state."+cmp.Or(s, store.StateOK))
+}
+
+func (h *handler) page(c *echo.Context, it services.Item) error {
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	acc, err := h.Services.Accepted(ctx, it.ID)
-	if err != nil {
-		return err
-	}
-	lists, err := h.Services.ListsOf(ctx, it.ID, scope(ctx))
 	if err != nil {
 		return err
 	}
@@ -94,116 +92,168 @@ func (h *handler) page(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	v := pageView{It: it, Custom: it.Source == selector.Custom, CanChange: it.MayChange(scope(ctx))}
-	v.Line = sourceWord(ctx, it) + " · " + i18n.T(ctx, "services.tag_is", i18n.Args{"tag": it.Tag}) + " · " + inLists(ctx, lists) +
-		ownerNote(ctx, it.OwnerID)
+	v := pageView{
+		It: it, Skipped: acc.Set.Skipped,
+		Line: joinDot(sourceWord(ctx, it), i18n.T(ctx, "services.tag_is", i18n.Args{"tag": it.Tag}), inLists(ctx, membershipNames(ms))) + web.OwnerNote(ctx, it.OwnerID),
+		Counts: joinDot(loc.Number(int64(acc.Count())), i18n.T(ctx, "services.counts", i18n.Args{
+			"suffix": loc.Number(int64(acc.SuffixCount)), "exact": loc.Number(int64(acc.ExactCount)),
+		}), loc.N("services.skipped_n", int64(len(acc.Set.Skipped)))),
+	}
 	switch {
 	case c.QueryParam("added") == "1":
 		v.Band = i18n.N(ctx, "services.added_band", int64(acc.Count()), i18n.Args{"tag": it.Tag})
 	case c.QueryParam("saved") == "1":
-		v.Band = i18n.N(ctx, "services.saved_band", int64(acc.Count()), i18n.Args{"tag": it.Tag})
-		if n, _ := strconv.Atoi(c.QueryParam("merged")); n > 0 {
-			v.Band += " " + loc.N("services.saved_merged", int64(n))
-		}
+		v.Band = i18n.N(ctx, "services.saved_band", int64(acc.Count()), i18n.Args{"tag": it.Tag}) +
+			cond(web.QueryInt(c, "merged") > 0, " "+loc.N("services.saved_merged", int64(web.QueryInt(c, "merged"))))
 	case c.QueryParam("switched") == "1":
 		v.Band = i18n.T(ctx, "services.switched_band", i18n.Args{"tag": it.Tag, "selector": it.Selector})
 	case c.QueryParam("accepted") == "1":
 		v.Band = loc.N("refresh.accepted_band", int64(acc.Count()), i18n.Args{"tag": it.Tag})
-	case c.QueryParam("dismissed") == "1":
-		v.Band = i18n.T(ctx, "refresh.dismissed_band")
-	case c.QueryParam("gone") == "1":
-		v.Band = i18n.T(ctx, "refresh.gone_band")
+	default:
+		v.Band = queryBand(c, [2]string{"dismissed", "refresh.dismissed_band"}, [2]string{"gone", "refresh.gone_band"})
 	}
 	if v.State, err = h.Refresh.State(ctx, it.ID); err != nil {
 		return err
 	}
-	v.Word = stateWord(ctx, v.State)
-	if v.Src, err = h.sourceOf(ctx, it, acc); err != nil {
+	if v.Src, err = h.sourceOf(ctx, it, acc, ms); err != nil {
 		return err
 	}
-	if v.Src.Job != 0 {
-		v.Refresh = i18n.T(ctx, "refresh.queued_band", i18n.Args{"job": v.Src.Job})
-	}
-	if !v.Custom {
-		if v.Rejected, err = h.rejectedOf(ctx, it, acc); err != nil {
+	if it.Source != selector.Custom {
+		if v.Rejected, err = h.rejectedOf(ctx, it, acc, ms); err != nil {
 			return err
 		}
-		if v.Rejected != nil {
-			v.Rejected.CanDecide = v.CanChange
-		}
 	}
-	v.Counts = loc.Number(int64(acc.Count())) + " · " + i18n.T(ctx, "services.counts", i18n.Args{
-		"suffix": loc.Number(int64(acc.SuffixCount)), "exact": loc.Number(int64(acc.ExactCount)),
-	}) + " · " + loc.N("services.skipped_n", int64(len(acc.Set.Skipped)))
 	if v.Domains, err = h.domainsView(ctx, it, acc, c.QueryParam("q"), pageOf(c)); err != nil {
 		return err
-	}
-	for _, s := range acc.Set.Skipped {
-		v.Skipped = append(v.Skipped, skipRow{Entry: s.Entry, Reason: i18n.T(ctx, s.Reason)})
 	}
 	if v.Dropped, err = h.droppedViews(ctx, it, ms); err != nil {
 		return err
 	}
-	hist, err := h.Services.Snapshots(ctx, it.ID)
-	if err != nil {
+	if v.History, err = h.Services.Snapshots(ctx, it.ID); err != nil {
 		return err
 	}
-	for _, s := range hist {
-		v.History = append(v.History, histRow{
-			Time: loc.Time(s.FetchedAt), State: i18n.T(ctx, "services.snap."+s.Status), Kind: snapKind(s.Status),
-			Count:  loc.Number(int64(s.Count())),
-			Change: "+" + loc.Number(int64(s.Added)) + " −" + loc.Number(int64(s.Removed)),
-			Href:   svcHref(it.ID) + "/snapshots/" + i64(s.ID),
-		})
-	}
-	if v.Activity, err = h.activity(ctx, it); err != nil {
+	if v.Activity, err = h.recentActivity(ctx, services.Subject(it.ID), it.Tag, "routing.service_updated", func(p map[string]any) string {
+		return "services.event.updated." + firstChange(p)
+	}); err != nil {
 		return err
 	}
-	return web.Render(c, http.StatusOK, servicePage(h.shell(c, it.Tag, listPath), v))
+	return renderPage(h, c, http.StatusOK, it.Tag, listPath, servicePage, v)
 }
 
-func snapKind(status string) string {
-	switch status {
-	case "accepted":
-		return "ok"
-	case "rejected":
-		return "look"
-	}
-	return "off"
+func firstChange(p map[string]any) string {
+	ch, _ := p["changes"].(string)
+	return pick(ch == "source", "source", pick(strings.Contains(ch, "tag"), "tag", pick(strings.Contains(ch, "domains"), "domains", "fields")))
 }
 
-func sourceRows(ctx context.Context, it services.Item, acc services.Snapshot, ms []lists.Membership) []kv {
+func (h *handler) sourceOf(ctx context.Context, it services.Item, acc services.Snapshot, ms []lists.Membership) (sourceView, error) {
 	loc := i18n.From(ctx)
-	var out []kv
+	var rows [][2]string
 	if it.Source == selector.Custom {
-		out = append(out, kv{i18n.T(ctx, "services.source.name"), it.Name})
+		rows = append(rows, [2]string{i18n.T(ctx, "services.source.name"), it.Name})
 		if it.Description != "" {
-			out = append(out, kv{i18n.T(ctx, "services.source.description"), it.Description})
+			rows = append(rows, [2]string{i18n.T(ctx, "services.source.description"), it.Description})
 		}
 	} else {
-		out = append(out, kv{i18n.T(ctx, "services.source.selector"), it.Selector})
+		rows = append(rows, [2]string{i18n.T(ctx, "services.source.selector"), it.Selector})
 	}
-	out = append(out, kv{i18n.T(ctx, "services.source.source"), string(it.Source)})
+	rows = append(rows, [2]string{i18n.T(ctx, "services.source.source"), string(it.Source)})
 	if acc.Portal != "" {
-		out = append(out, kv{i18n.T(ctx, "services.source.portal"), acc.Portal + " · " + i18n.T(ctx, "services.kind."+acc.Kind)})
+		rows = append(rows, [2]string{i18n.T(ctx, "services.source.portal"), acc.Portal + " · " + i18n.T(ctx, "services.kind."+acc.Kind)})
 	}
-	out = append(out,
-		kv{i18n.T(ctx, "services.source.created"), loc.Time(it.CreatedAt)},
-		kv{i18n.T(ctx, "services.source.accepted"), loc.Time(acc.AcceptedAt) + " · " + loc.Number(int64(acc.Count()))},
+	parts := mapSlice(ms, func(m lists.Membership) string { return m.List.Name + " #" + strconv.Itoa(m.Position) })
+	rows = append(rows,
+		[2]string{i18n.T(ctx, "services.source.created"), loc.Time(it.CreatedAt)},
+		[2]string{i18n.T(ctx, "services.source.accepted"), loc.Time(acc.AcceptedAt) + " · " + loc.Number(int64(acc.Count()))},
+		[2]string{i18n.T(ctx, "services.source.lists"), cmp.Or(strings.Join(parts, " · "), i18n.T(ctx, "services.none"))},
 	)
-	l := i18n.T(ctx, "services.none")
-	if len(ms) > 0 {
-		var parts []string
-		for _, m := range ms {
-			parts = append(parts, m.List.Name+" #"+strconv.Itoa(m.Position))
-		}
-		l = strings.Join(parts, " · ")
+	v := sourceView{ID: it.ID, Rows: rows}
+	if it.Source == selector.Custom {
+		return v, nil
 	}
-	return append(out, kv{i18n.T(ctx, "services.source.lists"), l})
+	switch {
+	case it.Failures > 0:
+		v.Bad = true
+		v.Check = joinDot(loc.N("refresh.check.failing", int64(it.Failures), i18n.Args{"error": it.LastError}),
+			cond(!it.LastChecked.IsZero(), i18n.T(ctx, "refresh.check.last_good", i18n.Args{"time": loc.Time(it.LastChecked)})))
+	case it.LastChecked.IsZero():
+		v.Check = i18n.T(ctx, "refresh.check.never")
+	default:
+		v.Check = i18n.T(ctx, "refresh.check.ok", i18n.Args{"time": loc.Time(it.LastChecked)})
+	}
+	var err error
+	v.Job, err = h.Refresh.ActiveJob(ctx, it.ID)
+	return v, err
 }
 
-// droppedViews are the names the service doesn't install, per list holding
-// it, and why: ADR 0013's "owned elsewhere".
+func (h *handler) rejectedOf(ctx context.Context, it services.Item, acc services.Snapshot, ms []lists.Membership) (*rejectedView, error) {
+	w, ok, err := h.Refresh.Waiting(ctx, it.ID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	loc, old, cnt, d := i18n.From(ctx), int64(acc.Count()), int64(w.Count()), snapshot.Compare(acc.Set, w.Set)
+	v := &rejectedView{
+		SnapID: w.ID, DiffHref: svcHref(it.ID) + "/snapshots/" + i64(w.ID),
+		Keep: loc.N("refresh.band.keep", old), Footer: loc.N("refresh.band.footer", old),
+		AcceptTitle: loc.N("refresh.accept.title", cnt, i18n.Args{"tag": it.Tag}),
+		Title: pick(loc.Day(w.FetchedAt) == loc.Day(h.Now()), i18n.T(ctx, "refresh.band.title_today"),
+			i18n.T(ctx, "refresh.band.title_day", i18n.Args{"date": loc.ShortDate(w.FetchedAt)})),
+		RemovedHead: i18n.T(ctx, "refresh.band.removed", i18n.Args{"n": loc.Number(int64(d.Removed()))}),
+		AddedHead:   i18n.T(ctx, "refresh.band.added", i18n.Args{"n": loc.Number(int64(d.Added()))}),
+	}
+	if w.Reason == refresh.ReasonEmpty {
+		v.Line = i18n.T(ctx, "refresh.band.empty")
+	} else if pct, err := h.Settings.GetInt(ctx, "routing.shrink_pct"); err != nil {
+		return nil, err
+	} else {
+		v.Line = loc.N("refresh.band.shrink", cnt, i18n.Args{"old": loc.Number(old), "pct": w.LostPct, "limit": pct})
+	}
+	v.Removed, v.MoreRemoved = capDomains(ctx, d.RemovedSuffix, d.RemovedExact, bandNames)
+	v.Added, v.MoreAdded = capDomains(ctx, d.AddedSuffix, d.AddedExact, bandNames)
+	names := membershipNames(ms)
+	switch {
+	case len(names) == 0:
+		v.AcceptBody = i18n.T(ctx, "refresh.accept.no_lists")
+	case d.Removed() > 0:
+		v.AcceptBody = loc.N("refresh.accept.lose", int64(d.Removed()), i18n.Args{"lists": andList(ctx, names)})
+	default:
+		v.AcceptBody = loc.N("refresh.accept.gain", int64(d.Added()), i18n.Args{"lists": andList(ctx, names)})
+	}
+	v.Cause, v.CauseSel, v.CauseHref, err = h.likelyCause(ctx, it, d.RemovedSuffix, d.RemovedExact, ms)
+	return v, err
+}
+
+func capDomains(ctx context.Context, suffix, exact []string, limit int) ([]domEntry, string) {
+	all := sortedDomains(suffix, exact)
+	if len(all) > limit {
+		return all[:limit], i18n.T(ctx, "services.diff.more", i18n.Args{"n": len(all) - limit})
+	}
+	return all, ""
+}
+
+func (h *handler) likelyCause(ctx context.Context, it services.Item, remSuffix, remExact []string, ms []lists.Membership) (line, sel, href string, err error) {
+	removed := append(append([]string(nil), remSuffix...), remExact...)
+	if len(removed) == 0 || (it.Source != selector.V2fly && it.Source != selector.Iplist) {
+		return "", "", "", nil
+	}
+	holders, at, err := h.Catalog.WhereAre(ctx, removed, it.Selector)
+	if err != nil || len(holders) == 0 || holders[0].Names*2 < len(removed) {
+		return "", "", "", err
+	}
+	if ms == nil {
+		if ms, err = h.Lists.Memberships(ctx, it.ID, scope(ctx)); err != nil {
+			return "", "", "", err
+		}
+	}
+	loc, top := i18n.From(ctx), holders[0]
+	q := url.Values{"selector": {top.Selector}}
+	for _, m := range ms {
+		q.Add("lists", i64(m.List.ID))
+	}
+	return loc.N("refresh.cause", int64(len(removed)), i18n.Args{
+		"held": loc.Number(int64(top.Names)), "selector": top.Selector, "date": loc.ShortDate(at),
+	}), top.Selector, listPath + "/add?" + q.Encode(), nil
+}
+
 func (h *handler) droppedViews(ctx context.Context, it services.Item, ms []lists.Membership) ([]droppedView, error) {
 	var out []droppedView
 	for _, m := range ms {
@@ -212,76 +262,20 @@ func (h *handler) droppedViews(ctx context.Context, it services.Item, ms []lists
 			return nil, err
 		}
 		for _, mem := range v.Members {
-			if mem.Service.ID != it.ID || len(mem.Owned.Dropped) == 0 {
-				continue
+			if mem.Service.ID == it.ID && len(mem.Owned.Dropped) > 0 {
+				out = append(out, droppedView{List: m.List.Name, Href: listHref(m.List.ID), Drops: mem.Owned.Dropped[:min(len(mem.Owned.Dropped), diffMax)]})
 			}
-			dv := droppedView{List: m.List.Name, Href: listHref(m.List.ID)}
-			for _, d := range mem.Owned.Dropped {
-				if len(dv.Rows) == diffMax {
-					break
-				}
-				r := domRow{Name: d.Name, Unicode: domain.Unicode(d.Name), Kind: i18n.T(ctx, "services.kind.suffix"), Note: dropReason(ctx, d, m.List.Name)}
-				if d.Exact {
-					r.Kind = i18n.T(ctx, "services.kind.exact")
-				}
-				dv.Rows = append(dv.Rows, r)
-			}
-			out = append(out, dv)
 		}
 	}
 	return out, nil
 }
 
-// dropReason says why a name isn't installed: "anthropic has it as a
-// suffix", "owned by anthropic (first in Main)", "left out: covers
-// nl-1.hosts.proxier.test (nl-1)".
 func dropReason(ctx context.Context, d own.Drop, list string) string {
 	return i18n.T(ctx, "lists.drop."+d.Reason, i18n.Args{"by": d.By, "via": d.Via, "list": list})
 }
 
-func (h *handler) activity(ctx context.Context, it services.Item) ([]eventLine, error) {
-	loc := i18n.From(ctx)
-	list, err := events.List(ctx, h.DB.R, events.Filter{Subject: services.Subject(it.ID), Limit: 10})
-	if err != nil {
-		return nil, err
-	}
-	var out []eventLine
-	for _, e := range list {
-		args := i18n.Args{"subject": it.Tag, "actor": e.Actor}
-		for k, val := range e.Payload {
-			args[k] = val
-		}
-		text := e.Type
-		key := "event." + e.Type
-		if e.Type == "routing.service_updated" {
-			key = "services.event.updated." + firstChange(e.Payload)
-		}
-		if loc.Has(key) {
-			text = loc.T(key, args)
-		}
-		out = append(out, eventLine{Time: loc.Ago(e.Time.Time), Text: text})
-	}
-	return out, nil
-}
-
-// firstChange picks the wording of a service_updated line.
-func firstChange(p map[string]any) string {
-	ch, _ := p["changes"].(string)
-	switch {
-	case ch == "source":
-		return "source"
-	case strings.Contains(ch, "tag"):
-		return "tag"
-	case strings.Contains(ch, "domains"):
-		return "domains"
-	}
-	return "fields"
-}
-
-// domainsView pages the accepted snapshot's names, filtered by q.
 func (h *handler) domainsView(ctx context.Context, it services.Item, acc services.Snapshot, q string, p int) (domainsView, error) {
-	q = strings.ToLower(strings.TrimSpace(q))
-	notes := map[string]string{}
+	q, notes := strings.ToLower(strings.TrimSpace(q)), map[string]string{}
 	if it.Source == selector.Custom {
 		rows, err := h.Services.CustomRows(ctx, it.ID)
 		if err != nil {
@@ -291,64 +285,33 @@ func (h *handler) domainsView(ctx context.Context, it services.Item, acc service
 			notes[r.Domain] = r.Note
 		}
 	}
-	type name struct {
-		n     string
-		exact bool
-	}
-	var all []name
-	for _, n := range acc.Set.Suffix {
-		all = append(all, name{n, false})
-	}
-	for _, n := range acc.Set.Exact {
-		all = append(all, name{n, true})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].n < all[j].n })
-	var kept []name
-	for _, n := range all {
-		if q == "" || strings.Contains(n.n, q) || strings.Contains(domain.Unicode(n.n), q) {
+	var kept []domEntry
+	for _, n := range sortedDomains(acc.Set.Suffix, acc.Set.Exact) {
+		if q == "" || strings.Contains(n.Name, q) || strings.Contains(domain.Unicode(n.Name), q) {
 			kept = append(kept, n)
 		}
 	}
 	v := domainsView{ID: it.ID, Q: q}
-	from, to := window(len(kept), p)
-	for _, n := range kept[from:to] {
-		r := domRow{Name: n.n, Unicode: domain.Unicode(n.n), Kind: i18n.T(ctx, "services.kind.suffix"), Note: notes[n.n]}
-		if n.exact {
-			r.Kind = i18n.T(ctx, "services.kind.exact")
-		}
-		if under := ownSuffix(acc.Set, n.n, n.exact); under != "" && r.Note == "" {
-			r.Note = i18n.T(ctx, "services.under", i18n.Args{"name": under})
-		}
-		v.Rows = append(v.Rows, r)
-	}
-	if len(kept) > 0 {
-		v.Info = i18n.T(ctx, "services.pager", i18n.Args{"from": from + 1, "to": to, "n": len(kept)})
-	} else if q != "" {
+	var from, to int
+	from, to, v.Info, v.PrevHref, v.NextHref = pagerOf(ctx, len(kept), p, svcHref(it.ID)+"/domains", web.NewQuery("q", q))
+	if len(kept) == 0 && q != "" {
 		v.Info = i18n.T(ctx, "services.domains.no_match")
 	}
-	page := func(n int) string {
-		vals := url.Values{"page": {strconv.Itoa(n)}}
-		if q != "" {
-			vals.Set("q", q)
+	for _, n := range kept[from:to] {
+		note := notes[n.Name]
+		if under := ownSuffix(acc.Set, n.Name, n.Exact); note == "" && under != "" {
+			note = i18n.T(ctx, "services.under", i18n.Args{"name": under})
 		}
-		return svcHref(it.ID) + "/domains?" + vals.Encode()
-	}
-	if to < len(kept) {
-		v.NextHref = page(p + 1)
-	}
-	if p > 1 && from > 0 {
-		v.PrevHref = page(p - 1)
+		v.Rows = append(v.Rows, domRow{Name: n.Name, Exact: n.Exact, Note: note})
 	}
 	return v, nil
 }
 
-// ownSuffix is the topmost suffix of the same set above name ("" for none):
-// a service keeps such names (ADR 0016).
 func ownSuffix(s snapshot.Set, name string, exact bool) string {
-	under := ""
 	if exact && s.Has(name, false) {
 		return name
 	}
+	under := ""
 	for _, p := range domain.Parents(name) {
 		if s.Has(p, false) {
 			under = p
@@ -357,11 +320,7 @@ func ownSuffix(s snapshot.Set, name string, exact bool) string {
 	return under
 }
 
-func (h *handler) domains(c *echo.Context) error {
-	it, err := h.load(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) domains(c *echo.Context, it services.Item) error {
 	ctx := c.Request().Context()
 	acc, err := h.Services.Accepted(ctx, it.ID)
 	if err != nil {
@@ -371,200 +330,139 @@ func (h *handler) domains(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	if !htmx(c) {
-		q := url.Values{}
-		if v.Q != "" {
-			q.Set("q", v.Q)
-		}
-		if p := pageOf(c); p > 1 {
-			q.Set("page", strconv.Itoa(p))
-		}
-		to := svcHref(it.ID)
-		if len(q) > 0 {
-			to += "?" + q.Encode()
-		}
-		return web.Redirect(c, to+"#domains")
+	if !web.HTMX(c) {
+		p := pageOf(c)
+		return web.Redirect(c, web.NewQuery("q", v.Q, "page", cond(p > 1, strconv.Itoa(p))).Href(svcHref(it.ID))+"#domains")
 	}
 	return web.Render(c, http.StatusOK, domainsList(v))
 }
 
-// ------------------------------------------------------------ switch
-
-type switchView struct {
-	It       services.Item
-	Selector string
-	Err      string
-}
-
-func (h *handler) switchPage(c *echo.Context) error {
-	it, err := h.load(c)
+func (h *handler) sourceArea(c *echo.Context, it services.Item) error {
+	if !web.HTMX(c) {
+		return web.Redirect(c, svcHref(it.ID))
+	}
+	ctx := c.Request().Context()
+	acc, err := h.Services.Accepted(ctx, it.ID)
 	if err != nil {
 		return err
 	}
+	ms, err := h.Lists.Memberships(ctx, it.ID, scope(ctx))
+	if err != nil {
+		return err
+	}
+	v, err := h.sourceOf(ctx, it, acc, ms)
+	if err != nil {
+		return err
+	}
+	if v.Job == 0 && c.QueryParam("polling") == "1" {
+		c.Response().Header().Set("HX-Refresh", "true")
+	}
+	return web.Render(c, http.StatusOK, sourceAreaView(v))
+}
+
+func (h *handler) decide(act func(ctx context.Context, id, snap int64, actor string) error, band string) echo.HandlerFunc {
+	return postAct(h.load, func(c *echo.Context, it services.Item) (string, error) {
+		snap, err := web.ParamID(c, "snap")
+		if err != nil {
+			return "", err
+		}
+		err = act(c.Request().Context(), it.ID, snap, web.ActorOf(c))
+		if errors.Is(err, refresh.ErrNotWaiting) {
+			return svcHref(it.ID) + "?gone=1", nil
+		}
+		return svcHref(it.ID) + "?" + band + "=1", err
+	})
+}
+
+func acceptAction(id int64, v *rejectedView) ui.Action {
+	return ui.Action{
+		ID: "refresh.accept", Label: "refresh.accept", Method: "POST", Small: true,
+		Href:    svcHref(id) + "/snapshots/" + i64(v.SnapID) + "/accept",
+		Confirm: &ui.Confirm{Strength: 2, Title: v.AcceptTitle, Body: v.AcceptBody},
+	}
+}
+
+func (h *handler) renderSwitch(c *echo.Context, status int, it services.Item, sel, errMsg string) error {
+	title := i18n.T(c.Request().Context(), "services.switch.title", i18n.Args{"tag": it.Tag})
+	return web.Render(c, status, switchPage(h.shell(c, title, listPath), it, sel, errMsg))
+}
+
+func (h *handler) switchPage(c *echo.Context, it services.Item) error {
 	if it.Source == selector.Custom {
 		return echo.ErrNotFound
 	}
-	sel := c.QueryParam("selector")
-	if sel == "" {
-		sel = it.Selector
-	}
-	return h.renderSwitch(c, http.StatusOK, switchView{It: it, Selector: sel})
+	return h.renderSwitch(c, http.StatusOK, it, cmp.Or(c.QueryParam("selector"), it.Selector), "")
 }
 
-func (h *handler) renderSwitch(c *echo.Context, status int, v switchView) error {
-	ctx := c.Request().Context()
-	return web.Render(c, status, switchPage(h.shell(c, i18n.T(ctx, "services.switch.title", i18n.Args{"tag": v.It.Tag}), listPath), v))
-}
-
-func (h *handler) switchPost(c *echo.Context) error {
-	it, err := h.load(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	raw := strings.TrimSpace(c.FormValue("selector"))
-	err = h.Services.Switch(ctx, it.ID, scope(ctx), raw, web.Actor(ctx))
-	if errors.Is(err, services.ErrCustom) {
-		return echo.ErrNotFound
-	}
-	if err == nil {
+func (h *handler) switchPost(c *echo.Context, it services.Item) error {
+	ctx, raw := c.Request().Context(), strings.TrimSpace(c.FormValue("selector"))
+	if err := h.Services.Switch(ctx, it.ID, scope(ctx), raw, web.ActorOf(c)); err == nil {
 		return web.Redirect(c, svcHref(it.ID)+"?switched=1")
-	}
-	msg, ok := selectorError(ctx, raw, err)
-	if !ok {
+	} else if errors.Is(err, services.ErrCustom) {
+		return echo.ErrNotFound
+	} else if msg, ok := selectorError(ctx, raw, err); ok {
+		return h.renderSwitch(c, http.StatusUnprocessableEntity, it, raw, msg)
+	} else {
 		return err
 	}
-	return h.renderSwitch(c, http.StatusUnprocessableEntity, switchView{It: it, Selector: raw, Err: msg})
 }
-
-// ------------------------------------------------------------ the diff
-
-type diffLine struct{ Name, Unicode, Kind string }
 
 type diffView struct {
-	It                     services.Item
-	Cause, CauseHref       string
-	Title, Line            string
-	Added, Removed         []diffLine
-	MoreAdded, MoreRemoved string
-	AddedHead, RemovedHead string
+	It                                             services.Item
+	Cause, CauseHref, Title, Line                  string
+	Added, Removed                                 []domEntry
+	MoreAdded, MoreRemoved, AddedHead, RemovedHead string
 }
 
-const diffMax = 500
-
-func (h *handler) diff(c *echo.Context) error {
-	it, err := h.load(c)
+func (h *handler) diff(c *echo.Context, it services.Item) error {
+	snap, err := web.ParamID(c, "snap")
 	if err != nil {
 		return err
 	}
-	snap, err := strconv.ParseInt(c.Param("snap"), 10, 64)
-	if err != nil {
-		return echo.ErrNotFound
-	}
-	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	s, prev, err := h.Services.Snapshot(ctx, it.ID, snap)
-	if errors.Is(err, services.ErrNotFound) {
-		return echo.ErrNotFound
-	}
-	if err != nil {
+	if err = web.NotFound(err, services.ErrNotFound); err != nil {
 		return err
 	}
 	d := snapshot.Compare(prev.Set, s.Set)
-	v := diffView{It: it, Title: i18n.T(ctx, "services.diff.title", i18n.Args{"time": loc.Time(s.FetchedAt)})}
-	v.Line = i18n.T(ctx, "services.snap."+s.Status) + " · " + loc.Number(int64(s.Set.Count())) + " · +" +
-		loc.Number(int64(d.Added())) + " −" + loc.Number(int64(d.Removed()))
-	if prev.ID == 0 {
-		v.Line += " · " + i18n.T(ctx, "services.diff.first")
-	} else {
-		v.Line += " · " + i18n.T(ctx, "services.diff.against", i18n.Args{"time": loc.Time(prev.FetchedAt)})
+	v := diffView{
+		It: it, Title: i18n.T(ctx, "services.diff.title", i18n.Args{"time": loc.Time(s.FetchedAt)}),
+		Line: joinDot(
+			i18n.T(ctx, "services.snap."+s.Status), loc.Number(int64(s.Set.Count())),
+			"+"+loc.Number(int64(d.Added()))+" −"+loc.Number(int64(d.Removed())),
+			pick(prev.ID == 0, i18n.T(ctx, "services.diff.first"), i18n.T(ctx, "services.diff.against", i18n.Args{"time": loc.Time(prev.FetchedAt)})),
+		),
+		AddedHead:   i18n.T(ctx, "services.diff.added", i18n.Args{"n": d.Added()}),
+		RemovedHead: i18n.T(ctx, "services.diff.removed", i18n.Args{"n": d.Removed()}),
 	}
-	v.AddedHead = i18n.T(ctx, "services.diff.added", i18n.Args{"n": d.Added()})
-	v.RemovedHead = i18n.T(ctx, "services.diff.removed", i18n.Args{"n": d.Removed()})
-	v.Added, v.MoreAdded = diffLines(ctx, d.AddedSuffix, d.AddedExact)
-	v.Removed, v.MoreRemoved = diffLines(ctx, d.RemovedSuffix, d.RemovedExact)
 	if prev.ID != 0 {
-		removed := append(append([]string(nil), d.RemovedSuffix...), d.RemovedExact...)
-		if err := h.likelyCause(ctx, it, removed, func(line, _, href string) { v.Cause, v.CauseHref = line, href }); err != nil {
+		if v.Cause, _, v.CauseHref, err = h.likelyCause(ctx, it, d.RemovedSuffix, d.RemovedExact, nil); err != nil {
 			return err
 		}
 	}
-	return web.Render(c, http.StatusOK, diffPage(h.shell(c, it.Tag, listPath), v))
+	v.Added, v.MoreAdded = capDomains(ctx, d.AddedSuffix, d.AddedExact, diffMax)
+	v.Removed, v.MoreRemoved = capDomains(ctx, d.RemovedSuffix, d.RemovedExact, diffMax)
+	return renderPage(h, c, http.StatusOK, it.Tag, listPath, diffPage, v)
 }
 
-func diffLines(ctx context.Context, suffix, exact []string) ([]diffLine, string) {
-	var out []diffLine
-	for _, n := range suffix {
-		out = append(out, diffLine{Name: n, Unicode: domain.Unicode(n), Kind: i18n.T(ctx, "services.kind.suffix")})
-	}
-	for _, n := range exact {
-		out = append(out, diffLine{Name: n, Unicode: domain.Unicode(n), Kind: i18n.T(ctx, "services.kind.exact")})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	if len(out) > diffMax {
-		return out[:diffMax], i18n.T(ctx, "services.diff.more", i18n.Args{"n": len(out) - diffMax})
-	}
-	return out, ""
-}
-
-// ------------------------------------------------------------ remove
-
-type removeView struct {
-	It    services.Item
-	Lists []listLink
-	Err   string
-}
-
-type listLink struct{ Name, Href string }
-
-func (h *handler) removePage(c *echo.Context) error {
-	it, err := h.loadToChange(c)
-	if err != nil {
-		return err
-	}
-	links, err := h.listLinks(c.Request().Context(), it.ID)
-	if err != nil {
-		return err
-	}
-	return h.renderRemove(c, http.StatusOK, removeView{It: it, Lists: links})
-}
-
-func (h *handler) listLinks(ctx context.Context, id int64) ([]listLink, error) {
-	ms, err := h.Lists.Memberships(ctx, id, scope(ctx))
-	if err != nil {
-		return nil, err
-	}
-	var out []listLink
-	for _, m := range ms {
-		out = append(out, listLink{Name: m.List.Name, Href: listHref(m.List.ID)})
-	}
-	return out, nil
-}
-
-func (h *handler) renderRemove(c *echo.Context, status int, v removeView) error {
+func (h *handler) renderRemove(c *echo.Context, status int, it services.Item, errMsg string) error {
 	ctx := c.Request().Context()
-	return web.Render(c, status, removePage(h.shell(c, i18n.T(ctx, "services.remove.title", i18n.Args{"tag": v.It.Tag}), listPath), v))
-}
-
-func (h *handler) removePost(c *echo.Context) error {
-	it, err := h.loadToChange(c)
+	ms, err := h.Lists.Memberships(ctx, it.ID, scope(ctx))
 	if err != nil {
 		return err
 	}
+	title := i18n.T(ctx, "services.remove.title", i18n.Args{"tag": it.Tag})
+	return web.Render(c, status, removePage(h.shell(c, title, listPath), it, ms, errMsg))
+}
+
+func (h *handler) removePost(c *echo.Context, it services.Item) error {
 	ctx := c.Request().Context()
-	err = h.Services.Remove(ctx, it.ID, scope(ctx), web.Actor(ctx))
+	err := h.Services.Remove(ctx, it.ID, scope(ctx), web.ActorOf(c))
 	var in *services.InListsError
 	if errors.As(err, &in) {
-		links, lerr := h.listLinks(ctx, it.ID)
-		if lerr != nil {
-			return lerr
-		}
-		return h.renderRemove(c, http.StatusConflict, removeView{It: it, Lists: links, Err: i18n.T(ctx, "services.remove.in_lists")})
+		return h.renderRemove(c, http.StatusConflict, it, i18n.T(ctx, "services.remove.in_lists"))
 	}
-	if errors.Is(err, services.ErrNotFound) {
-		return echo.ErrNotFound
-	}
-	if err != nil {
+	if err = web.NotFound(err, services.ErrNotFound); err != nil {
 		return err
 	}
 	return web.Redirect(c, listPath)

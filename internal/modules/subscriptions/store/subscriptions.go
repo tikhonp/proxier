@@ -8,19 +8,18 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/db"
 )
 
-// Subscription is a row of subs_subscriptions.
 type Subscription struct {
 	ID             int64   `db:"id"`
 	OwnerID        int64   `db:"owner_id"`
 	Name           string  `db:"name"`
 	Title          string  `db:"title"`
 	Description    string  `db:"description"`
-	Formats        string  `db:"formats"`
+	Formats        db.CSV  `db:"formats"`
 	DefaultFormat  string  `db:"default_format"`
 	ScoreNames     string  `db:"score_names"`
 	UpdateHours    int     `db:"update_hours"`
 	HideUnhealthy  bool    `db:"hide_unhealthy"`
-	HideStates     string  `db:"hide_states"`
+	HideStates     db.CSV  `db:"hide_states"`
 	HideGraceMin   int     `db:"hide_grace_min"`
 	AutoAdd        bool    `db:"auto_add"`
 	AutoAddSince   db.Time `db:"auto_add_since"`
@@ -28,65 +27,31 @@ type Subscription struct {
 	CreatedAt      db.Time `db:"created_at"`
 }
 
-const subCols = `id, owner_id, name, title, description, formats, default_format, score_names, update_hours, hide_unhealthy, hide_states,
-	hide_grace_min, auto_add, auto_add_since, all_unhealthy_at, created_at`
+const subCols = `id, owner_id, name, title, description, formats, default_format, score_names, update_hours, hide_unhealthy, hide_states, hide_grace_min, auto_add, auto_add_since, all_unhealthy_at, created_at`
 
-// InsertSubscription adds one of owner with the table's defaults.
 func InsertSubscription(ctx context.Context, x sqlx.ExtContext, owner int64, name, title, description string, at db.Time) (int64, error) {
-	res, err := x.ExecContext(ctx, `INSERT INTO subs_subscriptions (owner_id, name, title, description, created_at) VALUES (?, ?, ?, ?, ?)`,
-		owner, name, title, description, at)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	return db.Insert(ctx, x, `INSERT INTO subs_subscriptions (owner_id, name, title, description, created_at) VALUES (?, ?, ?, ?, ?)`, owner, name, title, description, at)
 }
-
-// GetSubscription reads one by id within scope.
 func GetSubscription(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (Subscription, error) {
-	var s Subscription
-	err := sqlx.GetContext(ctx, q, &s, `SELECT `+subCols+` FROM subs_subscriptions WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
-	return s, notFound(err)
+	return db.Get[Subscription](ctx, q, `SELECT `+subCols+` FROM subs_subscriptions WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
 }
-
-// ListSubscriptions reads every subscription within scope, by name.
 func ListSubscriptions(ctx context.Context, q sqlx.QueryerContext, scope access.Scope) ([]Subscription, error) {
-	var out []Subscription
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT `+subCols+` FROM subs_subscriptions WHERE ? IN (0, owner_id) ORDER BY name, id`, scope)
-	return out, err
+	return db.Select[Subscription](ctx, q, `SELECT `+subCols+` FROM subs_subscriptions WHERE ? IN (0, owner_id) ORDER BY name, id`, scope)
 }
-
-// NameTaken reports whether another subscription has the name (exact match).
 func NameTaken(ctx context.Context, q sqlx.QueryerContext, name string, except int64) (bool, error) {
-	var n int
-	err := sqlx.GetContext(ctx, q, &n, `SELECT count(*) FROM subs_subscriptions WHERE name = ? AND id <> ?`, name, except)
-	return n > 0, err
+	return db.Exists(ctx, q, `SELECT count(*) FROM subs_subscriptions WHERE name = ? AND id <> ?`, name, except)
 }
-
-// UpdateSubscription writes every settings column of s.
 func UpdateSubscription(ctx context.Context, x sqlx.ExtContext, s Subscription) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_subscriptions SET name = ?, title = ?, description = ?, formats = ?, default_format = ?,
-		update_hours = ?, hide_unhealthy = ?, hide_states = ?, hide_grace_min = ?, auto_add = ?, auto_add_since = ?, score_names = ? WHERE id = ?`,
-		s.Name, s.Title, s.Description, s.Formats, s.DefaultFormat, s.UpdateHours, s.HideUnhealthy, s.HideStates, s.HideGraceMin,
-		s.AutoAdd, s.AutoAddSince, s.ScoreNames, s.ID)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_subscriptions SET name = ?, title = ?, description = ?, formats = ?, default_format = ?, update_hours = ?, hide_unhealthy = ?, hide_states = ?, hide_grace_min = ?, auto_add = ?, auto_add_since = ?, score_names = ? WHERE id = ?`,
+		s.Name, s.Title, s.Description, s.Formats, s.DefaultFormat, s.UpdateHours, s.HideUnhealthy, s.HideStates, s.HideGraceMin, s.AutoAdd, s.AutoAddSince, s.ScoreNames, s.ID)
 }
-
-// DeleteSubscription removes it with its members; deleted links keep their
-// rows with no subscription.
 func DeleteSubscription(ctx context.Context, x sqlx.ExtContext, id int64) error {
-	_, err := x.ExecContext(ctx, `DELETE FROM subs_subscriptions WHERE id = ?`, id)
-	return err
+	return db.Exec(ctx, x, `DELETE FROM subs_subscriptions WHERE id = ?`, id)
 }
-
-// AutoAddSubscriptions are the subscriptions that add new servers, with the
-// time the switch was turned on.
 func AutoAddSubscriptions(ctx context.Context, q sqlx.QueryerContext) ([]Subscription, error) {
-	var out []Subscription
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT `+subCols+` FROM subs_subscriptions WHERE auto_add = 1 ORDER BY id`)
-	return out, err
+	return db.Select[Subscription](ctx, q, `SELECT `+subCols+` FROM subs_subscriptions WHERE auto_add = 1 ORDER BY id`)
 }
 
-// Member is a row of subs_subscription_servers.
 type Member struct {
 	SubscriptionID int64   `db:"subscription_id"`
 	ServerID       int64   `db:"server_id"`
@@ -95,75 +60,39 @@ type Member struct {
 	AddedAt        db.Time `db:"added_at"`
 }
 
-// Members of a subscription, in order.
 func Members(ctx context.Context, q sqlx.QueryerContext, subID int64) ([]Member, error) {
-	var out []Member
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT subscription_id, server_id, server_name, position, added_at
-		FROM subs_subscription_servers WHERE subscription_id = ? ORDER BY position`, subID)
-	return out, err
+	return db.Select[Member](ctx, q, `SELECT subscription_id, server_id, server_name, position, added_at FROM subs_subscription_servers WHERE subscription_id = ? ORDER BY position`, subID)
 }
-
-// AllMembers of every subscription, by subscription and position.
 func AllMembers(ctx context.Context, q sqlx.QueryerContext) ([]Member, error) {
-	var out []Member
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT subscription_id, server_id, server_name, position, added_at
-		FROM subs_subscription_servers ORDER BY subscription_id, position`)
-	return out, err
+	return db.Select[Member](ctx, q, `SELECT subscription_id, server_id, server_name, position, added_at FROM subs_subscription_servers ORDER BY subscription_id, position`)
 }
-
-// SubscriptionsOfServer are the ids of the subscriptions holding the server.
 func SubscriptionsOfServer(ctx context.Context, q sqlx.QueryerContext, serverID int64) ([]int64, error) {
-	var out []int64
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT subscription_id FROM subs_subscription_servers WHERE server_id = ? ORDER BY subscription_id`, serverID)
-	return out, err
+	return db.Select[int64](ctx, q, `SELECT subscription_id FROM subs_subscription_servers WHERE server_id = ? ORDER BY subscription_id`, serverID)
 }
-
-// AddMember appends a server at position.
+func ServerSubscriptionNames(ctx context.Context, q sqlx.QueryerContext, serverID int64) ([]string, error) {
+	return db.Select[string](ctx, q, `SELECT s.name FROM subs_subscriptions s JOIN subs_subscription_servers m ON m.subscription_id = s.id WHERE m.server_id = ? ORDER BY s.name, s.id`, serverID)
+}
 func AddMember(ctx context.Context, x sqlx.ExtContext, subID, serverID int64, name string, position int, at db.Time) error {
-	_, err := x.ExecContext(ctx, `INSERT INTO subs_subscription_servers (subscription_id, server_id, server_name, position, added_at) VALUES (?, ?, ?, ?, ?)`,
-		subID, serverID, name, position, at)
-	return err
+	return db.Exec(ctx, x, `INSERT INTO subs_subscription_servers (subscription_id, server_id, server_name, position, added_at) VALUES (?, ?, ?, ?, ?)`, subID, serverID, name, position, at)
 }
-
-// RemoveMember deletes one member; the caller re-densifies the positions.
 func RemoveMember(ctx context.Context, x sqlx.ExtContext, subID, serverID int64) (bool, error) {
-	res, err := x.ExecContext(ctx, `DELETE FROM subs_subscription_servers WHERE subscription_id = ? AND server_id = ?`, subID, serverID)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	return db.ExecChanged(ctx, x, `DELETE FROM subs_subscription_servers WHERE subscription_id = ? AND server_id = ?`, subID, serverID)
 }
-
-// SetPositions writes positions 1…n in the order of serverIDs.
 func SetPositions(ctx context.Context, x sqlx.ExtContext, subID int64, serverIDs []int64) error {
 	for i, id := range serverIDs {
-		if _, err := x.ExecContext(ctx, `UPDATE subs_subscription_servers SET position = ? WHERE subscription_id = ? AND server_id = ?`,
-			i+1, subID, id); err != nil {
+		if err := db.Exec(ctx, x, `UPDATE subs_subscription_servers SET position = ? WHERE subscription_id = ? AND server_id = ?`, i+1, subID, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-// LinkCounts are the links of each subscription that aren't deleted.
 func LinkCounts(ctx context.Context, q sqlx.QueryerContext) (map[int64]int, error) {
-	var rows []struct {
-		ID int64 `db:"subscription_id"`
-		N  int   `db:"n"`
-	}
-	if err := sqlx.SelectContext(ctx, q, &rows, `SELECT subscription_id, count(*) AS n FROM subs_links
-		WHERE state <> 'deleted' GROUP BY subscription_id`); err != nil {
-		return nil, err
-	}
-	out := map[int64]int{}
-	for _, r := range rows {
-		out[r.ID] = r.N
-	}
-	return out, nil
+	return db.SelectMap[int64, int](ctx, q, `SELECT subscription_id AS k, count(*) AS v FROM subs_links WHERE state <> 'deleted' GROUP BY subscription_id`)
+}
+func SubNames(ctx context.Context, q sqlx.QueryerContext) (map[int64]string, error) {
+	return db.SelectMap[int64, string](ctx, q, `SELECT id AS k, name AS v FROM subs_subscriptions`)
 }
 
-// LinkRef is a link pointing to a subscription.
 type LinkRef struct {
 	ID        int64   `db:"id"`
 	Name      string  `db:"name"`
@@ -171,25 +100,19 @@ type LinkRef struct {
 	DeletedAt db.Time `db:"deleted_at"`
 }
 
-// LinksOf are every link pointing to the subscription, deleted ones included,
-// by name.
 func LinksOf(ctx context.Context, q sqlx.QueryerContext, subID int64) ([]LinkRef, error) {
-	var out []LinkRef
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT id, name, state, deleted_at FROM subs_links WHERE subscription_id = ? ORDER BY name, id`, subID)
-	return out, err
+	return db.Select[LinkRef](ctx, q, `SELECT id, name, state, deleted_at FROM subs_links WHERE subscription_id = ? ORDER BY name, id`, subID)
+}
+func ActiveLinksOfServer(ctx context.Context, q sqlx.QueryerContext, serverID int64, now db.Time) (int, error) {
+	return db.Count(ctx, q, `SELECT count(*) FROM subs_links WHERE subscription_id IN (SELECT subscription_id FROM subs_subscription_servers WHERE server_id = ?) AND state = 'active' AND (expires_at IS NULL OR expires_at > ?)`, serverID, now)
 }
 
-// ActiveLinks counts the active, unexpired links of the subscriptions.
-func ActiveLinks(ctx context.Context, q sqlx.QueryerContext, subIDs []int64, now db.Time) (int, error) {
-	if len(subIDs) == 0 {
-		return 0, nil
-	}
-	query, args, err := sqlx.In(`SELECT count(*) FROM subs_links WHERE subscription_id IN (?) AND state = 'active'
-		AND (expires_at IS NULL OR expires_at > ?)`, subIDs, now)
-	if err != nil {
-		return 0, err
-	}
-	var n int
-	err = sqlx.GetContext(ctx, q, &n, query, args...)
-	return n, err
+type SubSummary struct {
+	ID      int64  `db:"id"`
+	Name    string `db:"name"`
+	Servers int    `db:"servers"`
+}
+
+func ListSubSummaries(ctx context.Context, q sqlx.QueryerContext, scope access.Scope) ([]SubSummary, error) {
+	return db.Select[SubSummary](ctx, q, `SELECT s.id, s.name, count(m.server_id) AS servers FROM subs_subscriptions s LEFT JOIN subs_subscription_servers m ON m.subscription_id = s.id WHERE ? IN (0, s.owner_id) GROUP BY s.id ORDER BY s.name, s.id`, scope)
 }

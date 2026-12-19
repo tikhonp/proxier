@@ -11,13 +11,11 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/settings"
 )
 
-// Settings keys of the integration.
 const (
 	TokenKey = "cloudflare.api_token"
 	ZonesKey = "cloudflare.zones"
+	provider = "cloudflare"
 )
-
-const provider = "cloudflare"
 
 // Section is the integration's settings section.
 var Section = settings.Section{
@@ -33,8 +31,7 @@ type driver struct {
 	newClient func(token string) *Client
 }
 
-// NewDriver is settings-backed: it reads the token and the allowed zones on
-// every call, so a change in Settings applies at once.
+// NewDriver is settings-backed so changes in Settings apply immediately.
 func NewDriver(st *settings.Store, newClient func(token string) *Client) dns.Driver {
 	if newClient == nil {
 		newClient = New
@@ -44,10 +41,7 @@ func NewDriver(st *settings.Store, newClient func(token string) *Client) dns.Dri
 
 func (d *driver) allowed(ctx context.Context) ([]string, error) {
 	v, err := d.st.Get(ctx, ZonesKey)
-	if err != nil {
-		return nil, err
-	}
-	return dns.SplitZones(v), nil
+	return dns.SplitZones(v), err
 }
 
 func (d *driver) client(ctx context.Context) (*Client, error) {
@@ -70,7 +64,6 @@ func (d *driver) Covers(ctx context.Context, name string) (string, bool, error) 
 	return z, ok, nil
 }
 
-// zone finds the id of the zone name belongs to.
 func (d *driver) zone(ctx context.Context, c *Client, name string) (id, zone string, err error) {
 	allowed, err := d.allowed(ctx)
 	if err != nil {
@@ -92,7 +85,6 @@ func (d *driver) zone(ctx context.Context, c *Client, name string) (id, zone str
 	return "", "", jobs.Permanent(fmt.Errorf("cloudflare: the token does not see the zone %s", zone))
 }
 
-// wrap names the zone in a rejected token's error and marks it permanent.
 func (d *driver) wrap(err error, zone string) error {
 	if errors.Is(err, ErrTokenRejected) {
 		return jobs.Permanent(fmt.Errorf("%w on %s", ErrTokenRejected, zone))
@@ -127,7 +119,6 @@ func (d *driver) Ensure(ctx context.Context, name, ip, serverName string, overwr
 		return rec, nil
 
 	case len(existing) == 1 && existing[0].Comment == mine:
-		// A retry of this server's own record: bring it to the IP if it moved.
 		cur := existing[0]
 		rec.RecordID = cur.ID
 		if cur.Content != ip || cur.Proxied || cur.TTL != 60 {
@@ -138,7 +129,6 @@ func (d *driver) Ensure(ctx context.Context, name, ip, serverName string, overwr
 		return rec, nil
 	}
 
-	// Something else is at the name.
 	if !overwrite {
 		contents := make([]string, len(existing))
 		for i, e := range existing {
@@ -150,7 +140,7 @@ func (d *driver) Ensure(ctx context.Context, name, ip, serverName string, overwr
 	if _, err := c.UpdateA(ctx, zoneID, first.ID, want); err != nil {
 		return dns.Record{}, d.wrap(err, zone)
 	}
-	for _, extra := range existing[1:] { // the name must lead to the one IP
+	for _, extra := range existing[1:] {
 		if err := c.DeleteRecord(ctx, zoneID, extra.ID); err != nil && !errors.Is(err, ErrNotFound) {
 			return dns.Record{}, d.wrap(err, zone)
 		}
@@ -165,10 +155,10 @@ func (d *driver) Remove(ctx context.Context, r dns.Record, serverName, ip string
 		return false, dns.Kept{}, err
 	}
 	cur, err := c.GetA(ctx, r.ZoneID, r.RecordID)
-	switch {
-	case errors.Is(err, ErrNotFound):
+	if errors.Is(err, ErrNotFound) {
 		return true, dns.Kept{}, nil
-	case err != nil:
+	}
+	if err != nil {
 		return false, dns.Kept{}, d.wrap(err, r.Zone)
 	}
 	if cur.Content != ip {

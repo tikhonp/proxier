@@ -9,13 +9,11 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// Lang is a supported language.
 type Lang string
 
 const (
@@ -23,20 +21,16 @@ const (
 	RU Lang = "ru"
 )
 
-// Langs lists the supported languages.
 var Langs = []Lang{EN, RU}
 
-// Valid reports whether l is supported.
 func (l Lang) Valid() bool { return slices.Contains(Langs, l) }
 
 // Message is one text in both languages. Plural texts hold their forms
 // separated by "|": EN one|other, RU one|few|many.
 type Message struct{ EN, RU string }
 
-// Messages is a module's catalog: key → message.
 type Messages map[string]Message
 
-// Merge combines several Messages maps into one.
 func Merge(sets ...Messages) Messages {
 	n := 0
 	for _, s := range sets {
@@ -49,7 +43,6 @@ func Merge(sets ...Messages) Messages {
 	return out
 }
 
-// Args fill {name} placeholders.
 type Args map[string]any
 
 // PlainArgs converts a JSON/event payload map into Args, formatting whole
@@ -75,43 +68,35 @@ func PlainArgs(m map[string]any) Args {
 	return out
 }
 
-// Truncate cuts s to at most maxRunes runes, appending suffix when cut.
 func Truncate(s string, maxRunes int, suffix string) string {
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
+	if r := []rune(s); len(r) > maxRunes {
+		return string(r[:maxRunes]) + suffix
 	}
-	return string(r[:maxRunes]) + suffix
+	return s
 }
 
-// Catalog holds every module's messages.
 type Catalog struct {
 	mu    sync.RWMutex
 	msgs  map[string]Message
 	owner map[string]string
 }
 
-// NewCatalog returns an empty catalog.
 func NewCatalog() *Catalog {
 	return &Catalog{msgs: map[string]Message{}, owner: map[string]string{}}
 }
 
 var placeholder = regexp.MustCompile(`\{([a-z_][a-z0-9_]*)\}`)
 
-// placeholders lists the {names} in s, ignoring escaped "{{".
 func placeholders(s string) []string {
 	s = strings.ReplaceAll(s, "{{", "")
 	var out []string
 	for _, m := range placeholder.FindAllStringSubmatch(s, -1) {
 		out = append(out, m[1])
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return slices.Compact(out)
 }
 
-// Add registers a module's messages. A key added twice, a message missing a
-// language, or EN and RU with different placeholder sets is an error; nothing
-// is added then.
 func (c *Catalog) Add(module string, m Messages) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -131,13 +116,11 @@ func (c *Catalog) Add(module string, m Messages) error {
 		return err
 	}
 	for k, msg := range m {
-		c.msgs[k] = msg
-		c.owner[k] = module
+		c.msgs[k], c.owner[k] = msg, module
 	}
 	return nil
 }
 
-// Has reports whether key is defined.
 func (c *Catalog) Has(key string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -145,16 +128,10 @@ func (c *Catalog) Has(key string) bool {
 	return ok
 }
 
-// Keys lists every defined key, sorted.
 func (c *Catalog) Keys() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := make([]string, 0, len(c.msgs))
-	for k := range c.msgs {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(c.msgs))
 }
 
 func (c *Catalog) get(key string) (Message, bool) {

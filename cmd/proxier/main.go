@@ -7,8 +7,8 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,8 +33,6 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/obs"
 )
 
-// modules are the enabled modules, in migration order. Removing one here
-// removes its pages, jobs and tables from use (ADR 0002).
 func modules() []module.Module {
 	srv := servers.New()
 	subs := subscriptions.New(subscriptions.Ports{Catalog: srv.EndpointCatalog(), Rotator: srv.Rotator()})
@@ -57,9 +55,7 @@ const usage = `Usage:
   proxier version
 `
 
-func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
-}
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -94,7 +90,6 @@ func serve() int {
 	for _, w := range cfg.Warnings() {
 		log.Warn(w)
 	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -105,16 +100,12 @@ func serve() int {
 	}
 	defer func() { _ = app.Close() }()
 
-	// A failing migration keeps the previous schema and stops the start.
 	if err := app.Migrate(ctx); err != nil {
 		log.Error("migrate", "error", err)
 		return 1
 	}
-
-	log.Info("starting", "version", obs.AppVersion, "listen", cfg.Listen, "base_url", cfg.BaseURL.String(),
-		"modules", len(app.Modules))
-	err = app.Serve(ctx, func(a net.Addr) { log.Info("listening", "addr", a.String()) })
-	if err != nil {
+	log.Info("starting", "version", obs.AppVersion, "listen", cfg.Listen, "base_url", cfg.BaseURL.String(), "modules", len(app.Modules))
+	if err := app.Serve(ctx, func(a net.Addr) { log.Info("listening", "addr", a.String()) }); err != nil {
 		log.Error("serve", "error", err)
 		return 1
 	}
@@ -122,15 +113,10 @@ func serve() int {
 	return 0
 }
 
-// healthcheck asks the server of this container whether it is well. The image
-// has no curl, so compose runs this. It needs no configuration beyond
-// PROXIER_LISTEN, so a broken PROXIER_MASTER_KEY shows as an unhealthy server
-// and not as a failing check.
+const healthTimeout = 3 * time.Second
+
 func healthcheck(getenv func(string) string, stderr io.Writer) int {
-	listen := strings.TrimSpace(getenv("PROXIER_LISTEN"))
-	if listen == "" {
-		listen = ":8080"
-	}
+	listen := cmp.Or(strings.TrimSpace(getenv("PROXIER_LISTEN")), ":8080")
 	_, port, err := net.SplitHostPort(listen)
 	if err != nil {
 		sayf(stderr, "PROXIER_LISTEN %q: %v\n", listen, err)
@@ -156,8 +142,6 @@ func healthcheck(getenv func(string) string, stderr io.Writer) int {
 	return 0
 }
 
-const healthTimeout = 3 * time.Second
-
 func manage(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		say(stderr, usage)
@@ -181,12 +165,16 @@ func manage(args []string, stdout, stderr io.Writer) int {
 	case len(args) == 2 && args[0] == "migrate" && args[1] == "up":
 		err = app.Migrate(ctx)
 	case len(args) == 3 && args[0] == "migrate" && args[1] == "down":
-		m, ok := app.Module(args[2])
-		if !ok {
+		if m, ok := app.Module(args[2]); !ok {
 			err = fmt.Errorf("no module %q", args[2])
-			break
+		} else {
+			err = db.MigrateDown(ctx, app.DB, log, m)
 		}
-		err = db.MigrateDown(ctx, app.DB, log, m)
+	case len(args) == 2 && args[0] == "migrate" && args[1] == "status":
+		var st []db.MigrationStatus
+		if st, err = app.MigrationStatus(ctx); err == nil {
+			printStatus(stdout, st)
+		}
 	case len(args) == 1 && args[0] == "create-admin":
 		err = memberCommand(ctx, app, stdout, func(p Prompter) error { return createAdmin(ctx, app.Auth, p, stdout) })
 	case len(args) == 2 && args[0] == "reset-password":
@@ -195,15 +183,7 @@ func manage(args []string, stdout, stderr io.Writer) int {
 		if err = app.Migrate(ctx); err == nil {
 			err = resetSecondFactor(ctx, app.Auth, args[1], stdout)
 		}
-	case len(args) == 2 && args[0] == "migrate" && args[1] == "status":
-		var st []db.MigrationStatus
-		if st, err = app.MigrationStatus(ctx); err == nil {
-			printStatus(stdout, st)
-		}
 	default:
-		err = errUnknownManage
-	}
-	if errors.Is(err, errUnknownManage) {
 		sayf(stderr, "unknown manage command\n\n%s", usage)
 		return 2
 	}
@@ -214,9 +194,7 @@ func manage(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// memberCommand runs create-admin or reset-password on the terminal. It
-// migrates first, so it works on a database that never served.
-func memberCommand(ctx context.Context, app *platform.App, out io.Writer, run func(Prompter) error) error {
+func memberCommand(ctx context.Context, app *platform.App, out io.Writer, fn func(Prompter) error) error {
 	p, err := newTTYPrompter(os.Stdin, out)
 	if err != nil {
 		return err
@@ -224,12 +202,9 @@ func memberCommand(ctx context.Context, app *platform.App, out io.Writer, run fu
 	if err := app.Migrate(ctx); err != nil {
 		return err
 	}
-	return run(p)
+	return fn(p)
 }
 
-var errUnknownManage = errors.New("unknown manage command")
-
-// Output to the terminal is best effort.
 func say(w io.Writer, a ...any)                 { _, _ = fmt.Fprint(w, a...) }
 func sayln(w io.Writer, a ...any)               { _, _ = fmt.Fprintln(w, a...) }
 func sayf(w io.Writer, format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) }

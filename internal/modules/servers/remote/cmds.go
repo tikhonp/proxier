@@ -1,11 +1,14 @@
+// Package remote builds, parses, and executes all SSH commands on managed servers.
 package remote
 
 import (
 	"errors"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 )
 
-// Op names a command, for Parse.
 type Op string
 
 const (
@@ -42,36 +45,69 @@ const (
 	OpCertExpiry     Op = "proxier-cert-expiry"
 	OpDisk           Op = "disk"
 	OpStats          Op = "proxier-stats"
+
+	DeployUser     = "proxier"
+	SudoersLine    = DeployUser + " ALL=(ALL) NOPASSWD:ALL\n"
+	SSHDDropinPath = "/etc/ssh/sshd_config.d/00-proxier.conf"
+	SSHDDropin     = "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n"
+	BBRConfPath    = "/etc/sysctl.d/90-proxier-bbr.conf"
+	aptLock        = "-o DPkg::Lock::Timeout=300"
 )
 
-// DeployUser is the SSH account that password-access provisioning creates.
-const DeployUser = "proxier"
-
-// SudoersLine is what /etc/sudoers.d/proxier holds.
-const SudoersLine = DeployUser + " ALL=(ALL) NOPASSWD:ALL\n"
-
-// SSHDDropinPath and its content turn password and root login off.
-const SSHDDropinPath = "/etc/ssh/sshd_config.d/00-proxier.conf"
-
-const SSHDDropin = "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n"
-
-// Call is a parsed command: what it does and with which variable parts.
 type Call struct {
 	Op   Op
 	Args []string
-	// Sudo: the command ran as `sudo -n …`.
 	Sudo bool
 }
 
-// script builds `[sudo -n ]sh -c <script> <tag> <args…>`: the tag names the
-// command for Parse, the arguments reach the script as "$@".
-func script(sudo bool, body string, tag Op, args ...string) string {
-	words := []string{"sh", "-c", body, string(tag)}
-	words = append(words, args...)
-	if sudo {
-		words = append([]string{"sudo", "-n"}, words...)
+func safe(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("@%+=:,./_-", r)
+}
+
+func Quote(s string) string {
+	if s != "" && !strings.ContainsFunc(s, func(r rune) bool { return !safe(r) }) {
+		return s
 	}
-	return Join(words...)
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func Join(words ...string) string {
+	q := make([]string, len(words))
+	for i, w := range words {
+		q[i] = Quote(w)
+	}
+	return strings.Join(q, " ")
+}
+
+func Split(cmd string) (words []string, err error) {
+	for i := 0; i < len(cmd); {
+		if cmd[i] == ' ' {
+			i++
+			continue
+		}
+		var w strings.Builder
+		for i < len(cmd) && cmd[i] != ' ' {
+			switch {
+			case cmd[i] == '\'':
+				end := strings.IndexByte(cmd[i+1:], '\'')
+				if end < 0 {
+					return nil, errors.New("remote: unterminated quote")
+				}
+				w.WriteString(cmd[i+1 : i+1+end])
+				i += end + 2
+			case cmd[i] == '\\' && i+1 < len(cmd) && cmd[i+1] == '\'':
+				w.WriteByte('\'')
+				i += 2
+			case safe(rune(cmd[i])):
+				w.WriteByte(cmd[i])
+				i++
+			default:
+				return nil, errors.New("remote: not a command of ours: " + cmd)
+			}
+		}
+		words = append(words, w.String())
+	}
+	return words, nil
 }
 
 func plain(sudo bool, words ...string) string {
@@ -80,356 +116,181 @@ func plain(sudo bool, words ...string) string {
 	}
 	return Join(words...)
 }
+func script(sudo bool, body string, tag Op, args ...string) string {
+	return plain(sudo, append([]string{"sh", "-c", body, string(tag)}, args...)...)
+}
+func composeCmd(dir string, sub ...string) string {
+	return plain(true, append([]string{"docker", "compose", "--project-directory", dir}, sub...)...)
+}
 
-// --- facts, as root before the deploy user exists
-
-func CmdOSRelease() string { return "cat /etc/os-release" }
-func CmdArch() string      { return "uname -m" }
-func CmdListeners() string { return "ss -ltnpH" }
-
-// --- install access, as root
-
-// CmdEnsureUser creates the deploy user with a locked password unless it
-// exists; an existing one is left as it is.
+func CmdOSRelease() string   { return "cat /etc/os-release" }
+func CmdArch() string        { return "uname -m" }
+func CmdListeners() string   { return "ss -ltnpH" }
+func CmdSudoCheck() string   { return plain(true, "true") }
+func CmdHushlogin() string   { return plain(false, "touch", ".hushlogin") }
+func CmdDockerCheck() string { return plain(true, "docker", "compose", "version") }
+func CmdReboot() string      { return plain(true, "systemctl", "reboot") }
+func CmdBootID() string      { return "cat /proc/sys/kernel/random/boot_id" }
+func CmdDisk() string        { return plain(false, "df", "-P", "/") }
 func CmdEnsureUser() string {
 	return script(false, `if ! id -u `+DeployUser+` >/dev/null 2>&1; then useradd -m -s /bin/bash `+DeployUser+` && passwd -l `+DeployUser+` >/dev/null; fi`, OpEnsureUser)
 }
-
-// CmdInstallSudoers reads the sudoers line from stdin and installs it only
-// when visudo accepts it; the existing configuration is untouched otherwise.
-// A minimal image may not have sudo at all: it is installed first, as root,
-// because nothing else can run until the deploy user has it.
 func CmdInstallSudoers() string {
 	return script(false, `set -e; if ! command -v visudo >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get `+aptLock+` update && apt-get `+aptLock+` install -y sudo; fi; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; cat > "$tmp"; visudo -cf "$tmp"; install -m 0440 -o root -g root "$tmp" /etc/sudoers.d/`+DeployUser, OpInstallSudoer)
 }
-
-// CmdInstallKeys reads public key lines from stdin and appends those the
-// deploy user's authorized_keys lacks, with the permissions sshd insists on.
 func CmdInstallKeys() string {
-	return script(false, `set -e; home=$(getent passwd `+DeployUser+` | cut -d: -f6); install -d -m 700 -o `+DeployUser+` -g `+DeployUser+` "$home/.ssh"; f="$home/.ssh/authorized_keys"; touch "$f"; `+
-		`if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; `+
-		`while IFS= read -r line; do [ -n "$line" ] || continue; grep -qxF -- "$line" "$f" || printf '%s\n' "$line" >> "$f"; done; `+
-		`chown `+DeployUser+`:`+DeployUser+` "$f"; chmod 600 "$f"`, OpInstallKeys)
+	return script(false, `set -e; home=$(getent passwd `+DeployUser+` | cut -d: -f6); install -d -m 700 -o `+DeployUser+` -g `+DeployUser+` "$home/.ssh"; f="$home/.ssh/authorized_keys"; touch "$f"; if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi; while IFS= read -r line; do [ -n "$line" ] || continue; grep -qxF -- "$line" "$f" || printf '%s\n' "$line" >> "$f"; done; chown `+DeployUser+`:`+DeployUser+` "$f"; chmod 600 "$f"`, OpInstallKeys)
 }
-
-// CmdSudoCheck proves passwordless sudo works.
-func CmdSudoCheck() string { return plain(true, "true") }
-
-// --- base bootstrap, as the deploy user
-
-// CmdSSHDDropin writes the hardening drop-in from stdin.
 func CmdSSHDDropin() string {
 	return script(true, `install -d -m 755 /etc/ssh/sshd_config.d && cat > `+SSHDDropinPath, OpSSHDDropin)
 }
-
-// CmdSSHDReload checks the configuration and reloads sshd.
 func CmdSSHDReload() string {
 	return script(true, `/usr/sbin/sshd -t && { systemctl reload ssh || systemctl reload sshd; }`, OpSSHDReload)
 }
-
-// CmdSSHDRollback removes the drop-in and reloads sshd.
 func CmdSSHDRollback() string {
 	return script(true, `rm -f `+SSHDDropinPath+`; systemctl reload ssh || systemctl reload sshd`, OpSSHDRollback)
 }
-
-// CmdHushlogin silences the login banner for the deploy user (the working
-// directory of an SSH command is the home).
-func CmdHushlogin() string { return plain(false, "touch", ".hushlogin") }
-
-// aptLock makes apt wait for the lock instead of failing: a fresh VPS is often
-// still running its first-boot updates.
-const aptLock = "-o DPkg::Lock::Timeout=300"
-
-// CmdApt installs the prerequisites the steps rely on.
 func CmdApt() string {
 	return script(true, `export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a; apt-get `+aptLock+` update && apt-get `+aptLock+` install -y curl ca-certificates openssl ufw`, OpApt)
 }
-
-// BBRConfPath keeps TCP BBR on across reboots.
-const BBRConfPath = "/etc/sysctl.d/90-proxier-bbr.conf"
-
-// CmdBBR makes BBR the kernel's TCP congestion control when the kernel has it,
-// writing the sysctl file only then, and prints the congestion control in use.
-// The fq qdisc BBR was designed with is best effort: newer kernels pace
-// without it.
 func CmdBBR() string {
-	return script(true, `if sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then `+
-		`sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true; `+
-		`printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > `+BBRConfPath+`; `+
-		`else rm -f `+BBRConfPath+`; fi; cat /proc/sys/net/ipv4/tcp_congestion_control`, OpBBR)
+	return script(true, `if sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true; printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > `+BBRConfPath+`; else rm -f `+BBRConfPath+`; fi; cat /proc/sys/net/ipv4/tcp_congestion_control`, OpBBR)
 }
-
-// CmdDockerCheck succeeds when Docker with the compose plugin is installed.
-func CmdDockerCheck() string { return plain(true, "docker", "compose", "version") }
-
-// CmdDockerInstall installs Docker with the vendor's script.
 func CmdDockerInstall() string {
 	return script(true, `curl -fsSL https://get.docker.com | sh`, OpDockerInstall)
 }
-
-// CmdFirewall makes ufw's rule set exactly ports ("22/tcp") with every other
-// incoming connection denied, and turns ufw on. The reset drops whatever
-// rules the image came with; nothing of a template's is lost, because base
-// bootstrap runs before its steps. Docker's published ports bypass ufw; they
-// are allowed anyway so the rule set says what is meant.
 func CmdFirewall(ports []string) string {
-	return script(true, `set -e; ufw --force reset; ufw default deny incoming; ufw default allow outgoing; `+
-		`for p in "$@"; do ufw allow "$p"; done; ufw --force enable`, OpFirewall, ports...)
+	return script(true, `set -e; ufw --force reset; ufw default deny incoming; ufw default allow outgoing; for p in "$@"; do ufw allow "$p"; done; ufw --force enable`, OpFirewall, ports...)
 }
-
-// --- files
-
-// CmdPrepareDirs creates directories owned by user, the account Proxier logs
-// in as. The group is left alone, so an account whose group differs from its
-// name still works.
 func CmdPrepareDirs(user string, dirs []string) string {
-	words := append([]string{"install", "-d", "-o", user, "-m", "755", "--"}, dirs...)
-	return plain(true, words...)
+	return plain(true, append([]string{"install", "-d", "-o", user, "-m", "755", "--"}, dirs...)...)
 }
-
-// CmdRemove deletes files Proxier put there and the new version no longer has.
 func CmdRemove(paths []string) string {
 	return plain(true, append([]string{"rm", "-f", "--"}, paths...)...)
 }
-
-// CmdRemoveDir deletes a stack's directory with everything in it (retirement).
-// The caller has checked the path (see StackDirOK).
-func CmdRemoveDir(dir string) string {
-	return plain(true, "rm", "-rf", "--", dir)
-}
-
-// --- template steps
-
-// CmdRun runs command in dir as root.
+func CmdRemoveDir(dir string) string { return plain(true, "rm", "-rf", "--", dir) }
 func CmdRun(dir, command string) string {
 	return plain(true, "sh", "-c", "cd "+Quote(dir)+" && "+command)
 }
-
-// CmdComposePull pulls the images of the stack in dir.
-func CmdComposePull(dir string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "pull")
+func CmdComposePull(dir string) string    { return composeCmd(dir, "pull") }
+func CmdComposeUp(dir string) string      { return composeCmd(dir, "up", "-d", "--remove-orphans") }
+func CmdComposePS(dir string) string      { return composeCmd(dir, "ps", "--all", "--format", "json") }
+func CmdComposeRestart(dir string) string { return composeCmd(dir, "restart") }
+func CmdComposeImages(dir string) string  { return composeCmd(dir, "images", "--format", "json") }
+func CmdComposeLogs(dir, svc string) string {
+	return composeCmd(dir, "logs", "--no-color", "--tail", "200", svc)
 }
-
-// CmdComposeUp starts the stack in dir.
-func CmdComposeUp(dir string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "up", "-d", "--remove-orphans")
-}
-
-// CmdComposeDown stops the stack, with its volumes when asked.
 func CmdComposeDown(dir string, volumes bool) string {
-	words := []string{"docker", "compose", "--project-directory", dir, "down"}
 	if volumes {
-		words = append(words, "-v")
+		return composeCmd(dir, "down", "-v")
 	}
-	return plain(true, words...)
+	return composeCmd(dir, "down")
 }
-
-// CmdComposePS lists the stack's containers as JSON.
-func CmdComposePS(dir string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "ps", "--all", "--format", "json")
-}
-
-// CmdComposeRestart restarts the stack's containers in place.
-func CmdComposeRestart(dir string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "restart")
-}
-
-// CmdComposeImages lists the images of the stack's containers as JSON.
-func CmdComposeImages(dir string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "images", "--format", "json")
-}
-
-// CmdComposeLogs prints the last 200 lines of one service.
-func CmdComposeLogs(dir, service string) string {
-	return plain(true, "docker", "compose", "--project-directory", dir, "logs", "--no-color", "--tail", "200", service)
-}
-
-// CmdReboot restarts the machine. The connection drops while it runs, so the
-// caller expects no answer.
-func CmdReboot() string { return plain(true, "systemctl", "reboot") }
-
-// CmdBootID prints the id of the current boot: it differs after a reboot, so
-// a reconnect can tell the machine that came back from the one that has not
-// gone down yet.
-func CmdBootID() string { return "cat /proc/sys/kernel/random/boot_id" }
-
-// CmdHTTP requests url once on the server and prints the status code. With
-// resolve set ("127.0.0.1"), the request goes there instead of to the host in
-// the URL (curl --resolve), whatever DNS says; the port is the URL's, else 443
-// for https and 80 for http.
-func CmdHTTP(url, resolve string) (string, error) {
-	words := []string{"curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10"}
-	if resolve != "" {
-		host, port, err := hostPort(url)
-		if err != nil {
-			return "", err
-		}
-		words = append(words, "--resolve", host+":"+port+":"+resolve)
-	}
-	// "--": otherwise a manifest URL starting with "-" would be an option to curl.
-	return plain(false, append(words, "--", url)...), nil
-}
-
-// hostPort is the host and port a URL connects to.
-func hostPort(raw string) (host, port string, err error) {
-	scheme, rest, ok := strings.Cut(raw, "://")
-	if !ok || (scheme != "http" && scheme != "https") {
-		return "", "", errors.New("remote: only http and https URLs: " + raw)
-	}
-	authority, _, _ := strings.Cut(rest, "/")
-	authority, _, _ = strings.Cut(authority, "?")
-	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		authority = authority[at+1:]
-	}
-	host, port, hasPort := strings.Cut(authority, ":")
-	if host == "" {
-		return "", "", errors.New("remote: no host in " + raw)
-	}
-	if !hasPort {
-		port = "80"
-		if scheme == "https" {
-			port = "443"
-		}
-	}
-	return host, port, nil
-}
-
-// --- checks
-
-// CmdCertExpiry prints the certificate's end date; exit 3 when the file is
-// missing or empty.
 func CmdCertExpiry(path string) string {
 	return script(true, `test -s "$1" || { echo missing >&2; exit 3; }; openssl x509 -enddate -noout -in "$1"`, OpCertExpiry, path)
 }
-
-// CmdDisk prints the root file system's usage in POSIX format.
-func CmdDisk() string { return plain(false, "df", "-P", "/") }
-
-// CmdStats reads, in one go, what the stats tab shows: load, CPU counters,
-// memory, the root file system, the default route's device and the byte
-// counters of all devices, uptime, and the stack's containers (name, state,
-// restart count, image). Sections are introduced by "##name" lines.
 func CmdStats(dir string) string {
-	return script(true, `echo '##loadavg'; cat /proc/loadavg; `+
-		`echo '##stat'; head -n1 /proc/stat; `+
-		`echo '##meminfo'; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; `+
-		`echo '##df'; df -P -B1 /; `+
-		`echo '##route'; ip route show default; `+
-		`echo '##netdev'; cat /proc/net/dev; `+
-		`echo '##uptime'; cat /proc/uptime; `+
-		`echo '##docker'; ids=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$1" 2>/dev/null); `+
-		`[ -z "$ids" ] || docker inspect --format '{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Config.Image}}' $ids 2>/dev/null; true`, OpStats, dir)
+	return script(true, `echo '##loadavg'; cat /proc/loadavg; echo '##stat'; head -n1 /proc/stat; echo '##meminfo'; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; echo '##df'; df -P -B1 /; echo '##route'; ip route show default; echo '##netdev'; cat /proc/net/dev; echo '##uptime'; cat /proc/uptime; echo '##docker'; ids=$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$1" 2>/dev/null); [ -z "$ids" ] || docker inspect --format '{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Config.Image}}' $ids 2>/dev/null; true`, OpStats, dir)
 }
 
-// Parse is the inverse of the builders, for serverstest.VPS: which command
-// this is, and its variable parts. ok is false for anything else.
+func CmdHTTP(rawURL, resolve string) (string, error) {
+	words := []string{"curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10"}
+	if resolve != "" {
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return "", errors.New("remote: only http and https URLs: " + rawURL)
+		}
+		if u.Hostname() == "" {
+			return "", errors.New("remote: no host in " + rawURL)
+		}
+		port := u.Port()
+		if port == "" {
+			port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		}
+		words = append(words, "--resolve", u.Hostname()+":"+port+":"+resolve)
+	}
+	return plain(false, append(words, "--", rawURL)...), nil
+}
+
+var (
+	fixedCmds = []struct {
+		sudo  int
+		exact bool
+		words []string
+		op    Op
+	}{
+		{0, true, []string{"cat", "/etc/os-release"}, OpOSRelease},
+		{0, true, []string{"uname", "-m"}, OpArch},
+		{0, true, []string{"cat", "/proc/sys/kernel/random/boot_id"}, OpBootID},
+		{0, true, []string{"ss", "-ltnpH"}, OpListeners},
+		{1, true, []string{"true"}, OpSudoCheck},
+		{-1, false, []string{"touch", ".hushlogin"}, OpHushlogin},
+		{-1, false, []string{"df", "-P", "/"}, OpDisk},
+		{1, true, []string{"systemctl", "reboot"}, OpReboot},
+		{-1, false, []string{"docker", "compose", "version"}, OpDockerCheck},
+	}
+	composeOps = map[string]Op{"pull": OpComposePull, "up": OpComposeUp, "ps": OpComposePS, "restart": OpComposeRestart, "images": OpComposeImages}
+)
+
 func Parse(cmd string) (Call, bool) {
 	words, err := Split(cmd)
 	if err != nil || len(words) == 0 {
 		return Call{}, false
 	}
-	c := Call{}
+	var c Call
 	if len(words) >= 2 && words[0] == "sudo" && words[1] == "-n" {
 		c.Sudo, words = true, words[2:]
 	}
 	if len(words) == 0 {
 		return Call{}, false
 	}
-	is := func(prefix ...string) bool {
-		if len(words) < len(prefix) {
-			return false
-		}
-		for i, p := range prefix {
-			if words[i] != p {
-				return false
-			}
-		}
-		return true
-	}
-	set := func(op Op, args ...string) (Call, bool) { c.Op, c.Args = op, args; return c, true }
+	has := func(p ...string) bool { return len(words) >= len(p) && slices.Equal(words[:len(p)], p) }
+	ret := func(op Op, args ...string) (Call, bool) { c.Op, c.Args = op, args; return c, true }
 
-	switch {
-	case !c.Sudo && is("cat", "/etc/os-release") && len(words) == 2:
-		return set(OpOSRelease)
-	case !c.Sudo && is("uname", "-m") && len(words) == 2:
-		return set(OpArch)
-	case !c.Sudo && is("cat", "/proc/sys/kernel/random/boot_id") && len(words) == 2:
-		return set(OpBootID)
-	case !c.Sudo && is("ss", "-ltnpH") && len(words) == 2:
-		return set(OpListeners)
-	case c.Sudo && is("true") && len(words) == 1:
-		return set(OpSudoCheck)
-	case is("touch", ".hushlogin"):
-		return set(OpHushlogin)
-	case is("df", "-P", "/"):
-		return set(OpDisk)
-	case c.Sudo && is("systemctl", "reboot") && len(words) == 2:
-		return set(OpReboot)
-	case is("docker", "compose", "version"):
-		return set(OpDockerCheck)
-	case is("docker", "compose", "--project-directory") && len(words) >= 5:
-		dir, rest := words[3], words[4:]
-		switch rest[0] {
-		case "pull":
-			return set(OpComposePull, dir)
-		case "up":
-			return set(OpComposeUp, dir)
-		case "down":
-			return set(OpComposeDown, dir, boolArg(len(rest) > 1 && rest[1] == "-v"))
-		case "ps":
-			return set(OpComposePS, dir)
-		case "restart":
-			return set(OpComposeRestart, dir)
-		case "images":
-			return set(OpComposeImages, dir)
-		case "logs":
-			if len(rest) >= 5 && rest[1] == "--no-color" && rest[2] == "--tail" {
-				return set(OpComposeLogs, dir, rest[4])
-			}
+	for _, fc := range fixedCmds {
+		if (fc.sudo == 0 && c.Sudo) || (fc.sudo == 1 && !c.Sudo) {
+			continue
 		}
-	case is("install", "-d") && indexOf(words, "--") > 0:
-		return set(OpPrepareDirs, words[indexOf(words, "--")+1:]...)
-	case is("rm", "-f", "--"):
-		return set(OpRemove, words[3:]...)
-	case is("rm", "-rf", "--") && len(words) == 4:
-		return set(OpRemoveDir, words[3])
-	case is("curl", "-sk") && words[len(words)-2] == "--":
-		url := words[len(words)-1]
+		if fc.exact && slices.Equal(words, fc.words) || !fc.exact && has(fc.words...) {
+			return ret(fc.op)
+		}
+	}
+	switch {
+	case has("docker", "compose", "--project-directory") && len(words) >= 5:
+		dir, rest := words[3], words[4:]
+		if op, ok := composeOps[rest[0]]; ok {
+			return ret(op, dir)
+		}
+		if rest[0] == "down" {
+			return ret(OpComposeDown, dir, strconv.FormatBool(len(rest) > 1 && rest[1] == "-v"))
+		}
+		if rest[0] == "logs" && len(rest) >= 5 && rest[1] == "--no-color" && rest[2] == "--tail" {
+			return ret(OpComposeLogs, dir, rest[4])
+		}
+	case has("install", "-d"):
+		if i := slices.Index(words, "--"); i > 0 {
+			return ret(OpPrepareDirs, words[i+1:]...)
+		}
+	case has("rm", "-f", "--"):
+		return ret(OpRemove, words[3:]...)
+	case has("rm", "-rf", "--") && len(words) == 4:
+		return ret(OpRemoveDir, words[3])
+	case has("curl", "-sk") && len(words) >= 4 && words[len(words)-2] == "--":
 		resolve := ""
-		if i := indexOf(words, "--resolve"); i > 0 && i+1 < len(words) {
+		if i := slices.Index(words, "--resolve"); i > 0 && i+1 < len(words) {
 			if parts := strings.Split(words[i+1], ":"); len(parts) == 3 {
 				resolve = parts[2]
 			}
 		}
-		return set(OpHTTP, url, resolve)
-	case is("sh", "-c") && len(words) == 3 && strings.HasPrefix(words[2], "cd "):
-		dir, command, ok := strings.Cut(strings.TrimPrefix(words[2], "cd "), " && ")
-		if !ok {
-			return Call{}, false
+		return ret(OpHTTP, words[len(words)-1], resolve)
+	case has("sh", "-c") && len(words) == 3 && strings.HasPrefix(words[2], "cd "):
+		if dir, command, ok := strings.Cut(strings.TrimPrefix(words[2], "cd "), " && "); ok {
+			if parts, err := Split(dir); err == nil && len(parts) == 1 {
+				return ret(OpRun, parts[0], command)
+			}
 		}
-		parts, err := Split(dir)
-		if err != nil || len(parts) != 1 {
-			return Call{}, false
-		}
-		return set(OpRun, parts[0], command)
-	case is("sh", "-c") && len(words) >= 4:
-		return set(Op(words[3]), words[4:]...)
+	case has("sh", "-c") && len(words) >= 4:
+		return ret(Op(words[3]), words[4:]...)
 	}
 	return Call{}, false
-}
-
-func boolArg(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
-}
-
-func indexOf(words []string, w string) int {
-	for i, x := range words {
-		if x == w {
-			return i
-		}
-	}
-	return -1
 }

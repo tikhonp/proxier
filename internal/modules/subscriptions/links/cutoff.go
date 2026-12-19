@@ -3,6 +3,7 @@ package links
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,49 +18,30 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 )
 
-// Cut off disables a link and, when the setting subscriptions.cutoff_rotates is
-// on, rotates every server of its subscription, one at a time
-// (docs/processes/servers/credential-rotation.md#steps-cut-off-rotating-for-a-link):
-// an event subscriber starts the next rotation when the previous one ends.
-
 var (
-	// ErrNoRotator: the servers module offers no rotation, so there is no cut-off.
-	ErrNoRotator = errors.New("links: no rotator")
-	// ErrNotRetryable: the server's rotation hasn't failed.
+	ErrNoRotator    = errors.New("links: no rotator")
 	ErrNotRetryable = errors.New("links: only a failed rotation can be retried")
 )
 
-// Why a server is skipped. Pages translate them (cutoff.reason.*).
 const (
-	ReasonNotInService = "not in service"
-	ReasonNothing      = "no rotatable values"
-	ReasonRotationOff  = "rotation off"
+	ReasonNotInService   = "not in service"
+	ReasonNothing        = "no rotatable values"
+	ReasonRotationOff    = "rotation off"
+	CutOffSubscriberName = "subscriptions.cutoff"
 )
 
-// CutOffSubscriberName is the subscriber that moves cut-offs on.
-const CutOffSubscriberName = "subscriptions.cutoff"
-
-// CutOffPlan is what Cut off will do, shown before it starts.
 type CutOffPlan struct {
-	Link   Link
-	Rotate []PlanServer // in subscription order
-	Skip   []PlanServer // with Reason
-	// OtherLinks are the active, unexpired links other than this one whose
-	// subscription holds a server that will rotate; OtherSubs their subscriptions.
-	OtherLinks int
-	OtherSubs  int
-	// RotationOff: the setting is off, so every server is skipped.
-	RotationOff bool
+	Link                  Link
+	Rotate, Skip          []PlanServer
+	OtherLinks, OtherSubs int
+	RotationOff           bool
 }
 
-// PlanServer is a member of the link's subscription.
 type PlanServer struct {
-	ServerID     int64
-	Name, Health string // Health "" when not in service
-	Reason       string // skipped only
+	ServerID             int64
+	Name, Health, Reason string
 }
 
-// CutOff is a cut-off with its servers.
 type CutOff struct {
 	ID        int64
 	CreatedAt time.Time
@@ -67,42 +49,24 @@ type CutOff struct {
 	Items     []CutOffItem
 }
 
-// Busy: a rotation waits or runs.
 func (c CutOff) Busy() bool {
-	for _, it := range c.Items {
-		if it.State == "waiting" || it.State == "running" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(c.Items, func(it CutOffItem) bool { return it.State == "waiting" || it.State == "running" })
 }
 
-// CutOffItem is one server of a cut-off.
 type CutOffItem struct {
-	Position   int
-	ServerID   int64
-	ServerName string
-	State      string // waiting, running, done, failed, skipped
-	JobID      int64
-	Error      string // failed: the rotation's error; skipped: the reason
+	Position                 int
+	ServerID, JobID          int64
+	ServerName, State, Error string
 }
 
-// CanCutOff: the servers module offers rotation.
 func (s *Service) CanCutOff() bool { return s.d.Rotator != nil }
-
-// Rotates reports whether a cut-off rotates servers (subscriptions.cutoff_rotates).
 func (s *Service) Rotates(ctx context.Context) (bool, error) {
 	return s.d.Settings.GetBool(ctx, conf.CutOffRotates)
 }
 
-// request asks the rotator for the server's rotation; reason is why it can't
-// be rotated instead. The setting is read for every server, so turning it off
-// stops a cut-off that is under way before its next server.
 func (s *Service) request(ctx context.Context, serverID int64, actor string) (req jobs.Request, reason string, err error) {
-	if on, err := s.Rotates(ctx); err != nil {
-		return req, "", err
-	} else if !on {
-		return req, ReasonRotationOff, nil
+	if on, err := s.Rotates(ctx); err != nil || !on {
+		return req, ReasonRotationOff, err
 	}
 	req, err = s.d.Rotator.RotationRequest(ctx, serverID, actor)
 	switch {
@@ -114,7 +78,6 @@ func (s *Service) request(ctx context.Context, serverID int64, actor string) (re
 	return req, "", err
 }
 
-// PlanCutOff says what Cut off would do; nothing is enqueued.
 func (s *Service) PlanCutOff(ctx context.Context, linkID int64, scope access.Scope) (CutOffPlan, error) {
 	if s.d.Rotator == nil {
 		return CutOffPlan{}, ErrNoRotator
@@ -128,35 +91,30 @@ func (s *Service) PlanCutOff(ctx context.Context, linkID int64, scope access.Sco
 	if err != nil {
 		return CutOffPlan{}, err
 	}
-	p := CutOffPlan{Link: l}
 	on, err := s.Rotates(ctx)
 	if err != nil {
 		return CutOffPlan{}, err
 	}
-	p.RotationOff = !on
+	p := CutOffPlan{Link: l, RotationOff: !on}
 	var rotating []int64
 	for _, m := range members {
 		ps := PlanServer{ServerID: m.ServerID, Name: m.Name}
 		if m.InService {
 			ps.Health = m.Server.Health
 		}
-		// only the reason counts: the request is never enqueued, so it has no actor
 		if _, ps.Reason, err = s.request(ctx, m.ServerID, ""); err != nil {
 			return CutOffPlan{}, err
 		}
 		if ps.Reason != "" {
 			p.Skip = append(p.Skip, ps)
-			continue
+		} else {
+			p.Rotate, rotating = append(p.Rotate, ps), append(rotating, m.ServerID)
 		}
-		p.Rotate = append(p.Rotate, ps)
-		rotating = append(rotating, m.ServerID)
 	}
 	p.OtherLinks, p.OtherSubs, err = store.OtherActiveLinks(ctx, s.d.DB.R, rotating, linkID, s.now())
 	return p, err
 }
 
-// CutOff disables the link (when active) and queues the rotation of the first
-// server of its subscription; the others follow one at a time.
 func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, actor string) (int64, error) {
 	if s.d.Rotator == nil {
 		return 0, ErrNoRotator
@@ -171,15 +129,13 @@ func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, 
 				return err
 			}
 		}
-		members, err := store.Members(ctx, tx, l.SubscriptionID.Int64)
+		members, err := store.Members(ctx, tx, int64(l.SubscriptionID))
 		if err != nil {
 			return err
 		}
 		if id, err = store.InsertCutOff(ctx, tx, linkID, s.now(), actor); err != nil {
 			return err
 		}
-		// A server that can't be rotated is skipped now, so the page names it
-		// at once and the event lists it.
 		var rotate, skipped []string
 		for i, m := range members {
 			it := store.CutOffItem{CutOffID: id, Position: i + 1, ServerID: m.ServerID, ServerName: m.ServerName, State: "waiting"}
@@ -187,8 +143,7 @@ func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, 
 				return err
 			}
 			if it.Error != "" {
-				it.State = "skipped"
-				skipped = append(skipped, m.ServerName)
+				it.State, skipped = "skipped", append(skipped, m.ServerName)
 			} else {
 				rotate = append(rotate, m.ServerName)
 			}
@@ -203,24 +158,16 @@ func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, 
 			"servers": strings.Join(rotate, ", "), "skipped": strings.Join(skipped, ", "),
 		})
 	})
-	if err != nil {
-		return 0, err
+	if err == nil {
+		s.d.Jobs.Kick()
 	}
-	s.d.Jobs.Kick()
-	return id, nil
+	return id, err
 }
 
-// advance queues the next waiting server's rotation when none runs. A server
-// that can't be rotated any more is skipped and the next one tried.
 func (s *Service) advance(ctx context.Context, tx *sqlx.Tx, cutoffID int64, actor string) error {
 	items, err := store.CutOffItems(ctx, tx, cutoffID)
-	if err != nil {
+	if err != nil || slices.ContainsFunc(items, func(it store.CutOffItem) bool { return it.State == "running" }) {
 		return err
-	}
-	for _, it := range items {
-		if it.State == "running" {
-			return nil
-		}
 	}
 	for _, it := range items {
 		if it.State != "waiting" {
@@ -245,8 +192,6 @@ func (s *Service) advance(ctx context.Context, tx *sqlx.Tx, cutoffID int64, acto
 	return nil
 }
 
-// RetryCutOff queues a failed server of the link's latest cut-off again: at
-// once when nothing runs, else after the running one.
 func (s *Service) RetryCutOff(ctx context.Context, linkID int64, scope access.Scope, position int, actor string) error {
 	if s.d.Rotator == nil {
 		return ErrNoRotator
@@ -263,19 +208,14 @@ func (s *Service) RetryCutOff(ctx context.Context, linkID int64, scope access.Sc
 		if err != nil {
 			return err
 		}
-		for _, it := range items {
-			if it.Position != position {
-				continue
-			}
-			if it.State != "failed" {
-				return ErrNotRetryable
-			}
-			if err := store.SetCutOffItem(ctx, tx, c.ID, position, "waiting", 0, ""); err != nil {
-				return err
-			}
-			return s.advance(ctx, tx, c.ID, actor)
+		i := slices.IndexFunc(items, func(it store.CutOffItem) bool { return it.Position == position })
+		if i < 0 || items[i].State != "failed" {
+			return ErrNotRetryable
 		}
-		return ErrNotRetryable
+		if err := store.SetCutOffItem(ctx, tx, c.ID, position, "waiting", 0, ""); err != nil {
+			return err
+		}
+		return s.advance(ctx, tx, c.ID, actor)
 	})
 	if err == nil {
 		s.d.Jobs.Kick()
@@ -283,7 +223,6 @@ func (s *Service) RetryCutOff(ctx context.Context, linkID int64, scope access.Sc
 	return err
 }
 
-// LatestCutOff is the newest cut-off of the link; false when it has none.
 func (s *Service) LatestCutOff(ctx context.Context, linkID int64) (CutOff, bool, error) {
 	c, err := store.LatestCutOff(ctx, s.d.DB.R, linkID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -298,39 +237,23 @@ func (s *Service) LatestCutOff(ctx context.Context, linkID int64) (CutOff, bool,
 	}
 	out := CutOff{ID: c.ID, CreatedAt: c.CreatedAt.Time, CreatedBy: c.CreatedBy, Items: make([]CutOffItem, len(rows))}
 	for i, r := range rows {
-		out.Items[i] = CutOffItem{
-			Position: r.Position, ServerID: r.ServerID, ServerName: r.ServerName, State: r.State, JobID: r.JobID.Int64, Error: r.Error,
-		}
+		out.Items[i] = CutOffItem{Position: r.Position, ServerID: r.ServerID, ServerName: r.ServerName, State: r.State, JobID: int64(r.JobID), Error: r.Error}
 	}
 	return out, true, nil
 }
 
-// CutOffSubscriber is subscriptions.cutoff: when a cut-off's rotation ends,
-// it records how and starts the next one. A failure doesn't stop the rest.
 func (s *Service) CutOffSubscriber() events.Subscriber {
-	return events.Subscriber{
-		Name:   CutOffSubscriberName,
-		Types:  []string{"server.credentials_rotated", "server.redeploy_failed"},
-		Handle: s.onRotationEnded,
-	}
+	return events.Subscriber{Name: CutOffSubscriberName, Types: []string{"server.credentials_rotated", "server.redeploy_failed"}, Handle: s.onRotationEnded}
 }
 
 func (s *Service) onRotationEnded(ctx context.Context, tx *sqlx.Tx, e events.Event) error {
-	if s.d.Rotator == nil {
+	jobID, ok := events.JobID(e.Actor)
+	if s.d.Rotator == nil || !ok || (e.Type == "server.redeploy_failed" && e.Payload["kind"] != "rotate") {
 		return nil
-	}
-	jobID, ok := jobOf(e.Actor)
-	if !ok {
-		return nil
-	}
-	if e.Type == "server.redeploy_failed" {
-		if kind, _ := e.Payload["kind"].(string); kind != "rotate" {
-			return nil
-		}
 	}
 	it, err := store.RunningCutOffItem(ctx, tx, jobID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil // already handled, or not a cut-off's rotation
+		return nil
 	}
 	if err != nil {
 		return err
@@ -338,25 +261,14 @@ func (s *Service) onRotationEnded(ctx context.Context, tx *sqlx.Tx, e events.Eve
 	state, msg := "done", ""
 	if e.Type == "server.redeploy_failed" {
 		state = "failed"
-		msg, _ = e.Payload["error"].(string)
-		if cancelled, _ := e.Payload["cancelled"].(bool); cancelled {
+		if events.Bool(e.Payload, "cancelled") {
 			msg = "cancelled"
+		} else {
+			msg, _ = e.Payload["error"].(string)
 		}
 	}
 	if err := store.SetCutOffItem(ctx, tx, it.CutOffID, it.Position, state, jobID, msg); err != nil {
 		return err
 	}
-	// The workers find the queued job on their next poll: a kick here would
-	// come before the dispatcher commits.
 	return s.advance(ctx, tx, it.CutOffID, "event:"+strconv.FormatInt(e.ID, 10))
-}
-
-// jobOf is the job id of a "job:<id>" actor.
-func jobOf(actor string) (int64, bool) {
-	rest, ok := strings.CutPrefix(actor, "job:")
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(rest, 10, 64)
-	return n, err == nil
 }

@@ -1,7 +1,9 @@
 package routers
 
 import (
-	"sort"
+	"cmp"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
@@ -9,29 +11,105 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
 )
 
-// Want is a tag a router's list wants, with what it installs.
-type Want struct {
-	Tag       string
-	ServiceID int64
-	Selector  string // or "custom"
-	Position  int
-	Entries   []routeros.Entry
+type State struct {
+	Tags     map[string]*TagState
+	Untagged int
+	Pins     map[string]string
+	ReadAt   time.Time
+	Names    routeros.Names
+	DNSTook  time.Duration
 }
 
-// Applied is what Proxier last installed under a tag.
+type TagState struct {
+	DNS  []routeros.DNSEntry
+	List []string
+}
+
+func (t *TagState) Entries() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.DNS)
+}
+
+func (t *TagState) empty() bool { return t == nil || len(t.DNS)+len(t.List) == 0 }
+
+func Interpret(dns []routeros.DNSEntry, list []routeros.ListEntry, n routeros.Names, at time.Time) State {
+	st := State{Tags: map[string]*TagState{}, Pins: map[string]string{}, ReadAt: at, Names: n}
+	for _, d := range dns {
+		switch {
+		case d.Comment == "":
+			st.Untagged++
+		case !strings.HasPrefix(d.Comment, routeros.InfraPrefix):
+			if st.Tags[d.Comment] == nil {
+				st.Tags[d.Comment] = &TagState{}
+			}
+			st.Tags[d.Comment].DNS = append(st.Tags[d.Comment].DNS, d)
+		}
+	}
+	for _, e := range list {
+		switch {
+		case e.Comment == "":
+			st.Untagged++
+		case strings.HasPrefix(e.Comment, routeros.InfraPrefix):
+			st.Pins[e.Address] = e.Comment
+		default:
+			if t := st.Tags[e.Comment]; t != nil {
+				t.List = append(t.List, e.Address)
+			}
+		}
+	}
+	return st
+}
+
+func Matches(t *TagState, want []routeros.Entry, n routeros.Names) bool {
+	if t == nil {
+		return len(want) == 0
+	}
+	if len(t.DNS) != len(want) || len(t.List) != len(want) {
+		return false
+	}
+	type key struct {
+		name string
+		sub  bool
+	}
+	need, names := map[key]int{}, map[string]int{}
+	for _, e := range want {
+		need[key{e.Name, !e.Exact}]++
+		names[e.Name]++
+	}
+	for _, d := range t.DNS {
+		k := key{d.Name, d.Subdomain}
+		if d.Type != "FWD" || d.ForwardTo != n.Forwarder || need[k] == 0 {
+			return false
+		}
+		need[k]--
+	}
+	for _, a := range t.List {
+		if names[a] == 0 {
+			return false
+		}
+		names[a]--
+	}
+	return true
+}
+
+type Want struct {
+	Tag, Selector string
+	ServiceID     int64
+	Position      int
+	Entries       []routeros.Entry
+}
 type Applied struct {
 	Hash          string
 	Suffix, Exact int
 	At            time.Time
 }
-
-// Extra is what the admin asked for besides the list.
 type Extra struct {
-	Remove    []string // unmanaged tags to remove
-	RemoveAll bool     // removing the router: every applied tag goes, nothing is desired
+	Remove    []string
+	RemoveAll bool
 }
 
-// Plan actions and reasons.
 const (
 	Unchanged = "unchanged"
 	Record    = "record"
@@ -49,12 +127,11 @@ const (
 	WhyAsked          = "asked"
 )
 
-// TagPlan is what a sync does with one tag.
 type TagPlan struct {
 	Tag     string           `json:"tag"`
 	Service string           `json:"service"`
-	Want    int              `json:"want"` // -1: not desired
-	Have    int              `json:"have"` // DNS entries on the router
+	Want    int              `json:"want"`
+	Have    int              `json:"have"`
 	Action  string           `json:"action"`
 	Why     string           `json:"why,omitempty"`
 	Gains   bool             `json:"gains,omitempty"`
@@ -62,13 +139,10 @@ type TagPlan struct {
 	pos     int
 }
 
-// Pushes reports whether the row sends anything to the router.
 func (p TagPlan) Pushes() bool { return p.Action == Update || p.Action == Remove }
 
-// Desired is what a router following the list gets: every member's tag with
-// the names it owns (a tag owning nothing is desired with none).
 func Desired(v lists.View) []Want {
-	out := make([]Want, 0, len(v.Members))
+	out := make([]Want, len(v.Members))
 	for i, m := range v.Members {
 		o := v.Result.Services[i]
 		w := Want{Tag: m.Service.Tag, ServiceID: m.Service.ID, Selector: m.Service.Selector, Position: m.Position}
@@ -81,22 +155,13 @@ func Desired(v lists.View) []Want {
 		for _, n := range o.Exact {
 			w.Entries = append(w.Entries, routeros.Entry{Name: n, Exact: true})
 		}
-		out = append(out, w)
+		out[i] = w
 	}
 	return out
 }
 
-// MakePlan decides per tag of want ∪ router ∪ applied (router-sync.md step
-// 4). Rows come in push order first: updates that gain names (list order),
-// other updates (list order), removals (by tag); then the rest, desired tags
-// in list order before the others by tag.
 func MakePlan(want []Want, st State, applied map[string]Applied, x Extra) []TagPlan {
-	asked := map[string]bool{}
-	for _, t := range x.Remove {
-		asked[t] = true
-	}
-	desired := map[string]bool{}
-	var out []TagPlan
+	desired, out := map[string]bool{}, []TagPlan(nil)
 	if !x.RemoveAll {
 		for i, w := range want {
 			desired[w.Tag] = true
@@ -119,14 +184,11 @@ func MakePlan(want []Want, st State, applied map[string]Applied, x Extra) []TagP
 					p.Action = Unchanged
 				}
 			default:
-				p.Action = Update
-				switch {
-				case t.empty() && !was:
+				p.Action, p.Why = Update, WhyChanged
+				if t.empty() && !was {
 					p.Why = WhyNew
-				case was && app.Hash == routeros.EntriesHash(w.Entries):
+				} else if was && app.Hash == routeros.EntriesHash(w.Entries) {
 					p.Why = WhyDrift
-				default:
-					p.Why = WhyChanged
 				}
 				have := map[string]bool{}
 				if t != nil {
@@ -134,12 +196,7 @@ func MakePlan(want []Want, st State, applied map[string]Applied, x Extra) []TagP
 						have[d.Name] = true
 					}
 				}
-				for _, e := range w.Entries {
-					if !have[e.Name] {
-						p.Gains = true
-						break
-					}
-				}
+				p.Gains = slices.ContainsFunc(w.Entries, func(e routeros.Entry) bool { return !have[e.Name] })
 			}
 			out = append(out, p)
 		}
@@ -159,7 +216,7 @@ func MakePlan(want []Want, st State, applied map[string]Applied, x Extra) []TagP
 		_, was := applied[tag]
 		p := TagPlan{Tag: tag, Want: -1, Have: t.Entries(), pos: len(want)}
 		switch {
-		case !t.empty() && (was || asked[tag]):
+		case !t.empty() && (was || slices.Contains(x.Remove, tag)):
 			p.Action, p.Why = Remove, WhyLeftList
 			if !was {
 				p.Why = WhyAsked
@@ -184,37 +241,28 @@ func MakePlan(want []Want, st State, applied map[string]Applied, x Extra) []TagP
 		}
 		return 3
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if ra, rb := rank(a), rank(b); ra != rb {
-			return ra < rb
+	slices.SortStableFunc(out, func(a, b TagPlan) int {
+		if c := cmp.Compare(rank(a), rank(b)); c != 0 {
+			return c
 		}
-		if rank(a) == 2 {
-			return a.Tag < b.Tag
+		if rank(a) == 2 || a.pos == b.pos {
+			return strings.Compare(a.Tag, b.Tag)
 		}
-		if a.pos != b.pos {
-			return a.pos < b.pos
-		}
-		return a.Tag < b.Tag
+		return cmp.Compare(a.pos, b.pos)
 	})
 	return out
 }
 
-// Blocks are the plan's pushes in order.
 func Blocks(plan []TagPlan) []routeros.Block {
 	var out []routeros.Block
 	for _, p := range plan {
-		switch p.Action {
-		case Update:
-			out = append(out, routeros.Block{Tag: p.Tag, Entries: p.Entries})
-		case Remove:
-			out = append(out, routeros.Block{Tag: p.Tag, Remove: true})
+		if p.Pushes() {
+			out = append(out, routeros.Block{Tag: p.Tag, Remove: p.Action == Remove, Entries: p.Entries})
 		}
 	}
 	return out
 }
 
-// Count tallies a plan as a sync row stores it.
 func Count(plan []TagPlan) (added, updated, removed, unchanged, recorded int) {
 	for _, p := range plan {
 		switch p.Action {

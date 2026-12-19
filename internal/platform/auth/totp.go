@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,17 +17,15 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 )
 
-// RFC 6238 as every authenticator app reads an otpauth:// URI without
-// parameters: HMAC-SHA1, 6 digits, 30 s steps.
 const (
 	totpPeriod    = 30 * time.Second
 	totpDigits    = 6
 	totpSecretLen = 20
-	// How long the secret shown by Set up stays good for Turn on.
-	TOTPSetupTTL = 15 * time.Minute
+	TOTPSetupTTL  = 15 * time.Minute
 )
 
 var (
@@ -37,11 +34,9 @@ var (
 	ErrWrongCode    = errors.New("auth: wrong code")
 	ErrSetupExpired = errors.New("auth: the authenticator app setup ran out; start again")
 	ErrSetupInvalid = errors.New("auth: the authenticator app setup is not of this session")
+	b32             = base32.StdEncoding.WithPadding(base32.NoPadding)
 )
 
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-// hotp is RFC 4226's code of counter, digits long.
 func hotp(secret []byte, counter uint64, digits int) string {
 	m := hmac.New(sha1.New, secret)
 	_ = binary.Write(m, binary.BigEndian, counter)
@@ -57,47 +52,42 @@ func hotp(secret []byte, counter uint64, digits int) string {
 
 func totpStep(t time.Time) int64 { return t.Unix() / int64(totpPeriod/time.Second) }
 
-// matchTOTP finds the step of code among now's step and its neighbours (clock
-// drift) that is newer than last, the step of the code used before.
 func matchTOTP(secret []byte, code string, now time.Time, last int64) (int64, bool) {
-	code = strings.ReplaceAll(code, " ", "")
-	if len(code) != totpDigits {
+	if code = strings.ReplaceAll(code, " ", ""); len(code) != totpDigits {
 		return 0, false
 	}
 	cur := totpStep(now)
 	for step := cur - 1; step <= cur+1; step++ {
-		if step <= last || step < 0 {
-			continue
-		}
-		if subtle.ConstantTimeCompare([]byte(hotp(secret, uint64(step), totpDigits)), []byte(code)) == 1 {
+		if step > last && step >= 0 && subtle.ConstantTimeCompare([]byte(hotp(secret, uint64(step), totpDigits)), []byte(code)) == 1 {
 			return step, true
 		}
 	}
 	return 0, false
 }
 
-// TOTPSetup is what Set up shows: the secret for the QR code and for typing
-// in, and Token, the sealed secret the form posts back with the first code.
-type TOTPSetup struct {
-	Secret string // base32
-	URI    string // otpauth://
-	Token  string
-}
+// TOTPSetup holds the secret, otpauth URI, and sealed session token.
+type TOTPSetup struct{ Secret, URI, Token string }
 
-// totpAAD names where a member's secret lives. Member 1's secret was sealed
-// as the one admin's before members existed and keeps that AAD: migrations
-// are SQL without the master key, so they can't re-seal it.
 func totpAAD(member int64) string {
 	if member == 1 {
-		return "admin:totp"
+		return "admin:totp" // preserved from pre-members schema
 	}
 	return "member:" + strconv.FormatInt(member, 10) + ":totp"
 }
 
 func setupAAD(sessionID int64) string { return "totp-setup:" + strconv.FormatInt(sessionID, 10) }
 
-// BeginTOTP checks the password and makes a new secret. Nothing is stored
-// until EnableTOTP: the secret travels sealed to this session.
+func (s *Service) totpForMember(ctx context.Context, memberID int64, secret []byte, token string) (TOTPSetup, error) {
+	m, err := s.Member(ctx, memberID)
+	if err != nil {
+		return TOTPSetup{}, err
+	}
+	sec := b32.EncodeToString(secret)
+	q := url.Values{"secret": {sec}, "issuer": {"Proxier"}}
+	return TOTPSetup{Secret: sec, URI: "otpauth://totp/" + url.PathEscape("Proxier:"+m.Username) + "?" + q.Encode(), Token: token}, nil
+}
+
+// BeginTOTP verifies password and generates a new sealed TOTP setup for sess.
 func (s *Service) BeginTOTP(ctx context.Context, sess Session, password string) (TOTPSetup, error) {
 	if on, err := s.TOTPEnabled(ctx, sess.MemberID); err != nil {
 		return TOTPSetup{}, err
@@ -107,26 +97,12 @@ func (s *Service) BeginTOTP(ctx context.Context, sess Session, password string) 
 	if err := s.checkCurrentPassword(ctx, sess.MemberID, password); err != nil {
 		return TOTPSetup{}, err
 	}
-	m, err := s.Member(ctx, sess.MemberID)
-	if err != nil {
-		return TOTPSetup{}, err
-	}
 	secret := make([]byte, totpSecretLen)
 	_, _ = rand.Read(secret)
 	plain := binary.BigEndian.AppendUint64(append([]byte(nil), secret...), uint64(s.Now().Unix()))
-	return totpSetup(secret, m.Username, base64.RawURLEncoding.EncodeToString(s.vault.Seal(plain, setupAAD(sess.ID)))), nil
+	return s.totpForMember(ctx, sess.MemberID, secret, base64.RawURLEncoding.EncodeToString(s.vault.Seal(plain, setupAAD(sess.ID))))
 }
 
-func totpSetup(secret []byte, username, token string) TOTPSetup {
-	q := url.Values{"secret": {b32.EncodeToString(secret)}, "issuer": {"Proxier"}}
-	return TOTPSetup{
-		Secret: b32.EncodeToString(secret),
-		URI:    "otpauth://totp/" + url.PathEscape("Proxier:"+username) + "?" + q.Encode(),
-		Token:  token,
-	}
-}
-
-// openSetup returns the secret of a setup token of this session.
 func (s *Service) openSetup(sessionID int64, token string) ([]byte, error) {
 	blob, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
@@ -136,28 +112,20 @@ func (s *Service) openSetup(sessionID int64, token string) ([]byte, error) {
 	if err != nil || len(plain) != totpSecretLen+8 {
 		return nil, ErrSetupInvalid
 	}
-	made := time.Unix(int64(binary.BigEndian.Uint64(plain[totpSecretLen:])), 0)
-	if s.Now().Sub(made) > TOTPSetupTTL {
+	if s.Now().Sub(time.Unix(int64(binary.BigEndian.Uint64(plain[totpSecretLen:])), 0)) > TOTPSetupTTL {
 		return nil, ErrSetupExpired
 	}
 	return plain[:totpSecretLen], nil
 }
 
-// ResumeTOTP shows a setup again after a wrong code.
 func (s *Service) ResumeTOTP(ctx context.Context, sess Session, token string) (TOTPSetup, error) {
 	secret, err := s.openSetup(sess.ID, token)
 	if err != nil {
 		return TOTPSetup{}, err
 	}
-	m, err := s.Member(ctx, sess.MemberID)
-	if err != nil {
-		return TOTPSetup{}, err
-	}
-	return totpSetup(secret, m.Username, token), nil
+	return s.totpForMember(ctx, sess.MemberID, secret, token)
 }
 
-// EnableTOTP turns the member's authenticator app on once they type a code
-// from the secret BeginTOTP made for this session.
 func (s *Service) EnableTOTP(ctx context.Context, sess Session, token, code string) error {
 	secret, err := s.openSetup(sess.ID, token)
 	if err != nil {
@@ -168,14 +136,12 @@ func (s *Service) EnableTOTP(ctx context.Context, sess Session, token, code stri
 		return ErrWrongCode
 	}
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		var n int
-		if err := sqlx.GetContext(ctx, tx, &n, `SELECT COUNT(*) FROM totp WHERE member_id = ?`, sess.MemberID); err != nil {
+		if on, err := db.Exists(ctx, tx, `SELECT COUNT(*) FROM totp WHERE member_id = ?`, sess.MemberID); err != nil {
 			return err
-		}
-		if n > 0 {
+		} else if on {
 			return ErrTOTPOn
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO totp (member_id, secret, created_at, last_step) VALUES (?, ?, ?, ?)`,
+		if err := db.Exec(ctx, tx, `INSERT INTO totp (member_id, secret, created_at, last_step) VALUES (?, ?, ?, ?)`,
 			sess.MemberID, s.vault.Seal(secret, totpAAD(sess.MemberID)), s.now(), step); err != nil {
 			return err
 		}
@@ -183,64 +149,49 @@ func (s *Service) EnableTOTP(ctx context.Context, sess Session, token, code stri
 	})
 }
 
-// DisableTOTP needs the member's current password.
 func (s *Service) DisableTOTP(ctx context.Context, memberID int64, password string) error {
 	if err := s.checkCurrentPassword(ctx, memberID, password); err != nil {
 		return err
 	}
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM totp WHERE member_id = ?`, memberID)
+		ok, err := db.ExecChanged(ctx, tx, `DELETE FROM totp WHERE member_id = ?`, memberID)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		if !ok {
 			return ErrTOTPOff
 		}
 		return s.record(ctx, tx, "auth.totp_disabled", events.MemberActor(memberID), MemberSubject(memberID), nil)
 	})
 }
 
-// TOTPEnabled reports whether the member's password sign-in asks for a code.
 func (s *Service) TOTPEnabled(ctx context.Context, memberID int64) (bool, error) {
-	var n int
-	err := sqlx.GetContext(ctx, s.db.R, &n, `SELECT COUNT(*) FROM totp WHERE member_id = ?`, memberID)
-	return n > 0, err
+	return db.Exists(ctx, s.db.R, `SELECT COUNT(*) FROM totp WHERE member_id = ?`, memberID)
 }
 
-// totpSecret reads the member's secret and last used step inside tx. ok is
-// false when the app is off.
-func (s *Service) totpSecret(ctx context.Context, tx sqlx.QueryerContext, member int64) (secret []byte, last int64, ok bool, err error) {
-	var r struct {
+func (s *Service) totpSecret(ctx context.Context, tx sqlx.QueryerContext, member int64) ([]byte, int64, bool, error) {
+	r, ok, err := db.GetOpt[struct {
 		Secret []byte `db:"secret"`
 		Last   int64  `db:"last_step"`
-	}
-	err = sqlx.GetContext(ctx, tx, &r, `SELECT secret, last_step FROM totp WHERE member_id = ?`, member)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, false, nil
-	}
-	if err != nil {
+	}](ctx, tx, `SELECT secret, last_step FROM totp WHERE member_id = ?`, member)
+	if err != nil || !ok {
 		return nil, 0, false, err
 	}
-	secret, err = s.vault.Open(r.Secret, totpAAD(member))
+	secret, err := s.vault.Open(r.Secret, totpAAD(member))
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("auth: open the authenticator app secret: %w", err)
 	}
 	return secret, r.Last, true, nil
 }
 
-// checkCurrentPassword guards the changes a stolen session must not be able
-// to make: adding or removing a way to sign in.
 func (s *Service) checkCurrentPassword(ctx context.Context, member int64, password string) error {
 	phc, err := s.passwordHash(ctx, member)
 	if err != nil {
 		return err
 	}
 	ok, err := s.verify(ctx, phc, password)
-	if err != nil {
-		return err
-	}
-	if !ok {
+	if err == nil && !ok {
 		return ErrWrongCredentials
 	}
-	return nil
+	return err
 }

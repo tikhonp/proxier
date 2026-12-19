@@ -18,31 +18,7 @@ import (
 )
 
 // Clock is a clock tests move by hand.
-type Clock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-// Now implements jobs.System.Now.
-func (c *Clock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-// Advance moves the clock forward.
-func (c *Clock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.t = c.t.Add(d)
-	c.mu.Unlock()
-}
-
-// Set moves the clock to t.
-func (c *Clock) Set(t time.Time) {
-	c.mu.Lock()
-	c.t = t
-	c.mu.Unlock()
-}
+type Clock = dbtest.Clock
 
 // Harness is a System with what tests need around it.
 type Harness struct {
@@ -71,13 +47,10 @@ func New(t testing.TB) *Harness {
 		t.Fatal(err)
 	}
 	ev := events.NewCatalog()
-	if err := ev.Declare(Types...); err != nil {
+	if err := ev.Declare(append(Types, settings.ChangedEvent)...); err != nil {
 		t.Fatal(err)
 	}
 	st := settings.New(d, v, ev)
-	if err := ev.Declare(settings.ChangedEvent); err != nil {
-		t.Fatal(err)
-	}
 	if err := st.Register(settings.Section{Name: "general", Module: "platform", Fields: []settings.Field{
 		{Key: "general.instance_name", Kind: settings.String, Default: "Proxier", MaxLen: 64},
 		{Key: "general.time_zone", Kind: settings.String, Default: "UTC", MaxLen: 64},
@@ -88,7 +61,7 @@ func New(t testing.TB) *Harness {
 		t.Fatal(err)
 	}
 	h := &Harness{T: t, DB: d, Vault: v, Events: ev, Settings: st,
-		Clock: &Clock{t: time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)}}
+		Clock: dbtest.NewClock(time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC))}
 	h.Sys = h.NewSystem()
 	return h
 }
@@ -124,15 +97,10 @@ func (h *Harness) Start(sys *jobs.System) (stop func()) {
 func (h *Harness) Drain() {
 	h.T.Helper()
 	deadline := testwait.Deadline(60 * time.Second)
-	calm := 0
-	for time.Now().Before(deadline) {
-		var n int
-		err := h.DB.R.Get(&n, `
+	for calm := 0; time.Now().Before(deadline); {
+		n := dbtest.Count(h.T, h.DB, `
 			SELECT count(*) FROM jobs
 			WHERE state IN ('running', 'interrupted') OR (state = 'queued' AND run_after <= ?)`, db.At(h.Clock.Now()))
-		if err != nil {
-			h.T.Fatal(err)
-		}
 		if n == 0 {
 			if calm++; calm >= 3 {
 				return
@@ -148,14 +116,7 @@ func (h *Harness) Drain() {
 // WaitFor polls cond for up to 30 seconds.
 func (h *Harness) WaitFor(what string, cond func() bool) {
 	h.T.Helper()
-	deadline := testwait.Deadline(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	h.T.Fatalf("timed out waiting for %s", what)
+	dbtest.WaitFor(h.T, 30*time.Second, what, cond)
 }
 
 // State returns a job's state.

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/tikhonp/proxier/internal/platform/db"
 )
 
 // Run is what a step gets: the job's identity, payload, secrets and log.
@@ -46,16 +48,13 @@ func (r *Run) SavePayload(ctx context.Context, v any) error {
 	if len(b) > MaxPayload {
 		return ErrPayloadTooLarge
 	}
-	err = r.s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ? WHERE id = ?`, string(b), r.info.ID)
-		return err
-	})
-	if err != nil {
+	if err := r.s.d.Write(ctx, func(tx *sqlx.Tx) error {
+		return db.Exec(ctx, tx, `UPDATE jobs SET payload = ? WHERE id = ?`, string(b), r.info.ID)
+	}); err != nil {
 		return err
 	}
 	r.mu.Lock()
-	r.payload = b
-	r.info.RawPayload = b
+	r.payload, r.info.RawPayload = b, b
 	r.mu.Unlock()
 	return nil
 }
@@ -92,22 +91,16 @@ func (r *Run) DeleteSecret(ctx context.Context, name string) error {
 		r.mu.Unlock()
 		return nil
 	}
-	rest := map[string]string{}
-	for k, v := range r.secrets {
-		if k != name {
-			rest[k] = v
-		}
-	}
+	rest := maps.Clone(r.secrets)
+	delete(rest, name)
 	r.mu.Unlock()
 	blob, err := r.s.sealSecrets(r.info.ID, rest)
 	if err != nil {
 		return err
 	}
-	err = r.s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE jobs SET secrets = ? WHERE id = ?`, blob, r.info.ID)
-		return err
-	})
-	if err != nil {
+	if err := r.s.d.Write(ctx, func(tx *sqlx.Tx) error {
+		return db.Exec(ctx, tx, `UPDATE jobs SET secrets = ? WHERE id = ?`, blob, r.info.ID)
+	}); err != nil {
 		return fmt.Errorf("jobs: delete secret: %w", err)
 	}
 	r.mu.Lock()

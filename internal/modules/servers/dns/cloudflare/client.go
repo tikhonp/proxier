@@ -1,5 +1,4 @@
-// Package cloudflare is the DNS driver for Cloudflare (docs/integrations/cloudflare.md):
-// a small API client and the rules for which records Proxier may touch.
+// Package cloudflare is the DNS driver for Cloudflare (docs/integrations/cloudflare.md).
 package cloudflare
 
 import (
@@ -19,30 +18,33 @@ import (
 // DefaultBaseURL is Cloudflare's API.
 const DefaultBaseURL = "https://api.cloudflare.com/client/v4"
 
-// ErrTokenRejected: Cloudflare answered 401 or 403. No retry fixes it.
-var ErrTokenRejected = errors.New("cloudflare: token rejected or lacks DNS edit")
-
-// ErrNotFound: Cloudflare answered 404 for a record.
-var ErrNotFound = errors.New("cloudflare: not found")
+var (
+	ErrTokenRejected = errors.New("cloudflare: token rejected or lacks DNS edit")
+	ErrNotFound      = errors.New("cloudflare: not found")
+)
 
 // Zone is a zone the token can see.
-type Zone struct{ ID, Name string }
+type Zone struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
 
 // A is an A record.
 type A struct {
-	ID, Name, Content, Comment string
-	TTL                        int
-	Proxied                    bool
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Comment string `json:"comment"`
+	TTL     int    `json:"ttl"`
+	Proxied bool   `json:"proxied"`
 }
 
 // Client talks to the API with one token.
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
-	// Sleep waits between retries; tests replace it. It returns early with the
-	// context's error.
-	Sleep func(ctx context.Context, d time.Duration) error
-	token string
+	Sleep   func(ctx context.Context, d time.Duration) error
+	token   string
 }
 
 // New returns a client for token: 15 s per request.
@@ -61,8 +63,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Retry limits (cloudflare.md): 429 waits what Cloudflare asks, up to five
-// times; 5xx and network errors retry after 1, 3 and 9 seconds.
 const maxRateLimited = 5
 
 var serverBackoff = []time.Duration{time.Second, 3 * time.Second, 9 * time.Second}
@@ -82,8 +82,6 @@ type envelope struct {
 	} `json:"result_info"`
 }
 
-// do sends one API call with the retry rules and returns the envelope of the
-// answer. The token never appears in an error.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) (*envelope, error) {
 	var payload []byte
 	if body != nil {
@@ -97,6 +95,16 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		u += "?" + query.Encode()
 	}
 	rateLimited, serverErrors := 0, 0
+	retryServer := func() (bool, error) {
+		if serverErrors >= len(serverBackoff) {
+			return false, nil
+		}
+		if err := c.Sleep(ctx, serverBackoff[serverErrors]); err != nil {
+			return false, err
+		}
+		serverErrors++
+		return true, nil
+	}
 	for {
 		req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(payload))
 		if err != nil {
@@ -117,11 +125,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if serverErrors < len(serverBackoff) {
-				if serr := c.Sleep(ctx, serverBackoff[serverErrors]); serr != nil {
-					return nil, serr
-				}
-				serverErrors++
+			if again, serr := retryServer(); serr != nil {
+				return nil, serr
+			} else if again {
 				continue
 			}
 			return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: %w", method, path, err))
@@ -138,11 +144,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			}
 			continue
 		case resp.StatusCode >= 500:
-			if serverErrors < len(serverBackoff) {
-				if serr := c.Sleep(ctx, serverBackoff[serverErrors]); serr != nil {
-					return nil, serr
-				}
-				serverErrors++
+			if again, serr := retryServer(); serr != nil {
+				return nil, serr
+			} else if again {
 				continue
 			}
 			return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: HTTP %d%s", method, path, resp.StatusCode, messageOf(raw)))
@@ -163,8 +167,6 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-// retryAfter is how long Cloudflare asks to wait: its Retry-After seconds up
-// to a minute, else ten seconds.
 func retryAfter(h string) time.Duration {
 	if n, err := strconv.Atoi(strings.TrimSpace(h)); err == nil && n >= 0 && n <= 60 {
 		return time.Duration(n) * time.Second
@@ -194,7 +196,6 @@ func messageOf(raw []byte) string {
 	return ""
 }
 
-// scrub removes the token from an error, wherever it ended up.
 func (c *Client) scrub(err error) error {
 	if c.token == "" || !strings.Contains(err.Error(), c.token) {
 		return err
@@ -223,37 +224,36 @@ func (c *Client) Zones(ctx context.Context) ([]Zone, error) {
 		if err != nil {
 			return nil, err
 		}
-		var zs []struct{ ID, Name string }
+		var zs []Zone
 		if err := json.Unmarshal(env.Result, &zs); err != nil {
 			return nil, fmt.Errorf("cloudflare: unreadable zone list: %w", err)
 		}
-		for _, z := range zs {
-			out = append(out, Zone{ID: z.ID, Name: z.Name})
-		}
+		out = append(out, zs...)
 		if page >= env.ResultInfo.TotalPages {
 			return out, nil
 		}
 	}
 }
 
-type record struct {
-	ID      string `json:"id,omitempty"`
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	TTL     int    `json:"ttl"`
-	Proxied bool   `json:"proxied"`
-	Comment string `json:"comment"`
+type wireA struct {
+	Type string `json:"type"`
+	A
 }
 
-func (r record) a() A {
-	return A{ID: r.ID, Name: r.Name, Content: r.Content, Comment: r.Comment, TTL: r.TTL, Proxied: r.Proxied}
+func wire(a A) wireA {
+	return wireA{Type: "A", A: A{Name: a.Name, Content: a.Content, TTL: 60, Proxied: false, Comment: a.Comment}}
 }
 
-// wire is the record Proxier writes: DNS-only (clients connect straight to
-// nginx, and Let's Encrypt must reach port 80), TTL 60.
-func wire(a A) record {
-	return record{Type: "A", Name: a.Name, Content: a.Content, TTL: 60, Proxied: false, Comment: a.Comment}
+func (c *Client) doRecord(ctx context.Context, method, path string, body any) (A, error) {
+	env, err := c.do(ctx, method, path, nil, body)
+	if err != nil {
+		return A{}, err
+	}
+	var r A
+	if err := json.Unmarshal(env.Result, &r); err != nil {
+		return A{}, fmt.Errorf("cloudflare: unreadable record: %w", err)
+	}
+	return r, nil
 }
 
 // FindA lists the A records at name.
@@ -262,57 +262,29 @@ func (c *Client) FindA(ctx context.Context, zoneID, name string) ([]A, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rs []record
-	if err := json.Unmarshal(env.Result, &rs); err != nil {
+	var out []A
+	if err := json.Unmarshal(env.Result, &out); err != nil {
 		return nil, fmt.Errorf("cloudflare: unreadable record list: %w", err)
-	}
-	out := make([]A, len(rs))
-	for i, r := range rs {
-		out[i] = r.a()
 	}
 	return out, nil
 }
 
-// GetA fetches a record by id; ErrNotFound when it is gone.
+// GetA fetches a record by id; ErrNotFound when gone.
 func (c *Client) GetA(ctx context.Context, zoneID, id string) (A, error) {
-	env, err := c.do(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records/"+id, nil, nil)
-	if err != nil {
-		return A{}, err
-	}
-	var r record
-	if err := json.Unmarshal(env.Result, &r); err != nil {
-		return A{}, fmt.Errorf("cloudflare: unreadable record: %w", err)
-	}
-	return r.a(), nil
+	return c.doRecord(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records/"+id, nil)
 }
 
-// CreateA writes a new record; only the name, content and comment of a count.
+// CreateA writes a new record (DNS-only, TTL 60).
 func (c *Client) CreateA(ctx context.Context, zoneID string, a A) (A, error) {
-	env, err := c.do(ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", nil, wire(a))
-	if err != nil {
-		return A{}, err
-	}
-	var r record
-	if err := json.Unmarshal(env.Result, &r); err != nil {
-		return A{}, fmt.Errorf("cloudflare: unreadable record: %w", err)
-	}
-	return r.a(), nil
+	return c.doRecord(ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", wire(a))
 }
 
-// UpdateA replaces record id with a.
+// UpdateA replaces record id with a (DNS-only, TTL 60).
 func (c *Client) UpdateA(ctx context.Context, zoneID, id string, a A) (A, error) {
-	env, err := c.do(ctx, http.MethodPut, "/zones/"+zoneID+"/dns_records/"+id, nil, wire(a))
-	if err != nil {
-		return A{}, err
-	}
-	var r record
-	if err := json.Unmarshal(env.Result, &r); err != nil {
-		return A{}, fmt.Errorf("cloudflare: unreadable record: %w", err)
-	}
-	return r.a(), nil
+	return c.doRecord(ctx, http.MethodPut, "/zones/"+zoneID+"/dns_records/"+id, wire(a))
 }
 
-// DeleteRecord removes record id; ErrNotFound when it is already gone.
+// DeleteRecord removes record id; ErrNotFound when already gone.
 func (c *Client) DeleteRecord(ctx context.Context, zoneID, id string) error {
 	_, err := c.do(ctx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+id, nil, nil)
 	return err

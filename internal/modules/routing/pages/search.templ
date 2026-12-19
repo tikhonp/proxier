@@ -9,7 +9,7 @@ templ searchPage(s ui.Shell, v searchView) {
 	@ui.Layout(s) {
 		<div class="titleblock">
 			<div class="head">
-				<h1>{ i18n.T(ctx, "catalog.title") }</h1>
+				<h1>{ s.Title }</h1>
 				<p class="subtle">{ v.Status }</p>
 				for _, f := range v.Failing {
 					<p class="sm gold">{ f }</p>
@@ -19,16 +19,8 @@ templ searchPage(s ui.Shell, v searchView) {
 				@ui.ActionButton(ui.Action{ID: "catalog.refresh", Label: "catalog.refresh", Method: "POST", Href: "/routing/catalog/refresh", Fields: map[string]string{"q": v.Q}})
 			</div>
 		</div>
-		if v.Band != "" {
-			@ui.Alert("iris", "status") {
-				{ v.Band }
-			}
-		}
-		if v.Empty != "" {
-			@ui.Alert("gold", "status") {
-				{ v.Empty }
-			}
-		}
+		@optAlert("iris", "status", v.Band)
+		@optAlert("gold", "status", v.Empty)
 		<form method="get" action={ templ.SafeURL(searchPath) } class="search-form" hx-get={ searchPath } hx-select="#search-results" hx-target="#search-results" hx-swap="outerHTML" hx-push-url="true" hx-trigger="input changed delay:300ms from:find input[name=q], change from:find select, submit">
 			<input class="pc-inp" type="search" name="q" value={ v.Q } placeholder={ i18n.T(ctx, "catalog.placeholder") } aria-label={ i18n.T(ctx, "catalog.placeholder") } autocomplete="off" autocapitalize="off" spellcheck="false" autofocus/>
 			if v.Source != "" {
@@ -57,7 +49,6 @@ templ searchPage(s ui.Shell, v searchView) {
 	}
 }
 
-// searchResults is the part the query field swaps: the chips and the rows.
 templ searchResults(v searchView) {
 	<div id="search-results" class="search-results">
 		@ui.FilterBar(v.Chips, nil, "")
@@ -73,19 +64,11 @@ templ searchResults(v searchView) {
 			}
 		} else {
 			<div class="tbl">
-				<div class="colhead cat" aria-hidden="true">
-					<span>{ i18n.T(ctx, "catalog.col.selector") }</span>
-					<span>{ i18n.T(ctx, "catalog.col.kind") }</span>
-					<span>{ i18n.T(ctx, "catalog.col.lists") }</span>
-					<span></span>
-				</div>
+				@colhead("cat", "catalog.col.selector", "catalog.col.kind", "catalog.col.lists", "")
 				for _, r := range v.Rows {
 					<div class="row cat pc-row" data-row={ r.Selector } data-href={ r.PreviewHref } data-hint={ i18n.T(ctx, "catalog.hints.row") }>
 						<span class="caret" aria-hidden="true">›</span>
-						<span class="col">
-							<span class="bold seltext" title={ r.Selector }>{ r.Selector }</span>
-							<span class="sm subtle">{ r.Line }</span>
-						</span>
+						<span class="col"><span class="bold seltext" title={ r.Selector }>{ r.Selector }</span><span class="sm subtle">{ r.Line }</span></span>
 						<span class="subtle">{ r.Kind }</span>
 						if r.Lists != "" {
 							<span class="sm">{ r.Lists }</span>
@@ -101,14 +84,11 @@ templ searchResults(v searchView) {
 					</div>
 				}
 			</div>
-			if v.More != "" {
-				<p class="pager">{ v.More }</p>
-			}
+			@optPager(v.More, "")
 		}
 	</div>
 }
 
-// previewDrawer is what a selector holds right now.
 templ previewDrawer(p previewView) {
 	<section class="area drawer-panel stick" aria-label={ p.Selector }>
 		<div class="pc-title">
@@ -120,9 +100,7 @@ templ previewDrawer(p previewView) {
 				<a href="/routing/search/preview" class="pc-seg pc-close" hx-get="/routing/search/preview" hx-target="#preview" hx-swap="innerHTML" data-esc aria-label={ i18n.T(ctx, "ui.close") }>×</a>
 			}
 		</div>
-		if p.Line != "" {
-			<p class="sm subtle area-body">{ p.Line }</p>
-		}
+		@optP("sm subtle area-body", p.Line)
 		if p.Err != "" {
 			<p class="err area-body" role="alert">{ p.Err }</p>
 		}
@@ -137,15 +115,13 @@ templ previewDrawer(p previewView) {
 			</p>
 		}
 		for _, d := range p.Names {
-			<div class="row dline"><span></span><span>{ d.Name }</span><span class="sm subtle">{ d.Kind }</span></div>
+			<div class="row dline"><span></span><span>{ d.Name }</span><span class="sm subtle">{ kindWord(ctx, d.Exact) }</span></div>
 		}
-		if p.More != "" {
-			<p class="pager">{ p.More }</p>
-		}
+		@optPager(p.More, "")
 		if len(p.Skipped) > 0 {
 			<p class="sm bold area-body">{ i18n.N(ctx, "services.skipped_n", int64(len(p.Skipped))) }</p>
 			for _, sk := range p.Skipped {
-				<div class="row skip"><span class="seltext">{ sk.Entry }</span><span class="sm subtle">{ sk.Reason }</span></div>
+				<div class="row skip"><span class="seltext">{ sk.Entry }</span><span class="sm subtle">{ i18n.T(ctx, sk.Reason) }</span></div>
 			}
 		}
 		if p.AddHref != "" {

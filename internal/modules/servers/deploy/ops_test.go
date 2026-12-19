@@ -2,6 +2,7 @@ package deploy_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,204 +13,147 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 )
 
-// ran lists the ops of the commands the server got after the first n.
-func ran(h *serverstest.Harness, n int) []remote.Op {
-	var ops []remote.Op
-	for _, c := range h.VPS.Commands()[n:] {
-		if call, ok := remote.Parse(c[strings.Index(c, ": ")+2:]); ok {
-			ops = append(ops, call.Op)
-		}
-	}
-	return ops
-}
-
-func has(ops []remote.Op, want remote.Op) bool {
-	for _, op := range ops {
-		if op == want {
-			return true
-		}
-	}
-	return false
-}
-
 func TestRestartStack(t *testing.T) {
-	h, id := stubbed(t)
-	seen := len(h.VPS.Commands())
+	h, id := serverstest.NewActive(t)
+	opsBefore := len(h.VPS.Ops())
 	job, err := h.Mod.Deploy.Restart(bg, id, "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.Drain()
-	mustState(t, h, job, jobs.Succeeded)
-	ops := ran(h, seen)
-	restart, ps := -1, -1
-	for i, op := range ops {
-		if op == remote.OpComposeRestart && restart < 0 {
-			restart = i
-		}
-		if op == remote.OpComposePS {
-			ps = i
-		}
+	h.MustJobState(job, jobs.Succeeded)
+	ops := h.VPS.Ops()[opsBefore:]
+	restart := slices.Index(ops, remote.OpComposeRestart)
+	ps := slices.Index(ops[max(restart, 0):], remote.OpComposePS)
+	if restart < 0 || ps < 0 {
+		t.Fatalf("expected restart then self-check, ran %v", ops)
 	}
-	if restart < 0 || ps < restart {
-		t.Fatalf("expected a restart and then the self-check, ran %v", ops)
-	}
-	d := latest(t, h, id)
-	if d.Kind != "restart" || d.State != "succeeded" || d.Uploaded || d.FilesChanged != 0 {
+	if d := latest(t, h, id); d.Kind != "restart" || d.State != "succeeded" || d.Uploaded || d.FilesChanged != 0 {
 		t.Fatalf("deployment: %+v", d)
 	}
-	ev := h.Events("server.redeployed")
-	if len(ev) != 1 || ev[0].Payload["kind"] != "restart" {
+	if ev := h.Events("server.redeployed"); len(ev) != 1 || ev[0].Payload["kind"] != "restart" {
 		t.Fatalf("events: %+v", ev)
 	}
-	// Only an active server can be restarted.
 	if _, err := h.Mod.Deploy.Restart(bg, 9999, "admin"); err == nil {
-		t.Error("restarted a server that does not exist")
+		t.Error("restarted missing server")
 	}
 }
 
-func TestUpdateImagesNoChange(t *testing.T) {
-	h, id := stubbed(t)
-	seen := len(h.VPS.Commands())
+func TestUpdateImages(t *testing.T) {
+	h, id := serverstest.NewActive(t)
+	opsBefore := len(h.VPS.Ops())
 	job, err := h.Mod.Deploy.UpdateImages(bg, id, "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.Drain()
-	mustState(t, h, job, jobs.Succeeded)
-	ops := ran(h, seen)
+	h.MustJobState(job, jobs.Succeeded)
+	ops := h.VPS.Ops()[opsBefore:]
 	for _, want := range []remote.Op{remote.OpComposePull, remote.OpComposeUp, remote.OpComposeImages} {
-		if !has(ops, want) {
+		if !slices.Contains(ops, want) {
 			t.Errorf("%s did not run: %v", want, ops)
 		}
 	}
 	ev := h.Events("server.redeployed")
-	imgs, ok := ev[0].Payload["changed_images"].([]any)
-	if len(ev) != 1 || ev[0].Payload["kind"] != "images" || !ok || len(imgs) != 0 {
+	if imgs, ok := ev[0].Payload["changed_images"].([]any); len(ev) != 1 || ev[0].Payload["kind"] != "images" || !ok || len(imgs) != 0 {
 		t.Fatalf("events: %+v", ev)
 	}
 	if d := latest(t, h, id); d.Kind != "images" || d.State != "succeeded" {
 		t.Fatalf("deployment: %+v", d)
 	}
-}
 
-func TestUpdateImagesReportsChangedImages(t *testing.T) {
-	h, id := stubbed(t)
 	h.VPS.NewImage("xray")
-	if _, err := h.Mod.Deploy.UpdateImages(bg, id, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	h.Drain()
-	ev := h.Events("server.redeployed")
-	imgs, _ := ev[0].Payload["changed_images"].([]any)
-	if len(imgs) != 1 || imgs[0] != "xray:latest" {
-		t.Fatalf("changed images: %+v", ev[0].Payload)
-	}
-}
-
-func TestRebootTimeout(t *testing.T) {
-	h, id := stubbed(t)
-	h.VPS.RebootNeverReturns = true
-	h.Mod.Deploy.RebootTimeout = 150 * time.Millisecond
-	job, err := h.Mod.Deploy.Reboot(bg, id, "admin")
+	job, err = h.Mod.Deploy.UpdateImages(bg, id, "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.Drain()
-	j := mustState(t, h, job, jobs.Failed)
-	if j.ErrorStep != "wait-ssh" || !strings.Contains(j.Error, "did not come back") {
-		t.Fatalf("job: %q at %q", j.Error, j.ErrorStep)
-	}
-	if h.VPS.Reboots() != 1 {
-		t.Errorf("%d reboots", h.VPS.Reboots())
-	}
-	ev := h.Events("server.redeploy_failed")
-	if len(ev) != 1 || ev[0].Payload["kind"] != "reboot" || ev[0].Payload["step"] != "wait-ssh" {
-		t.Fatalf("events: %+v", ev)
-	}
-	if d := latest(t, h, id); d.Kind != "reboot" || d.State != "failed" {
-		t.Fatalf("deployment: %+v", d)
-	}
-	if h.Server(id).State != "active" {
-		t.Error("the server left the active state")
+	h.MustJobState(job, jobs.Succeeded)
+	if imgs, _ := h.Events("server.redeployed")[0].Payload["changed_images"].([]any); len(imgs) != 1 || imgs[0] != "xray:latest" {
+		t.Fatalf("changed images: %+v", h.Events("server.redeployed")[0].Payload)
 	}
 }
 
-func TestRebootWaitsForTheMachine(t *testing.T) {
-	h, id := stubbed(t)
-	h.VPS.RebootDowntime = 120 * time.Millisecond
-	job, err := h.Mod.Deploy.Reboot(bg, id, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.Drain()
-	mustState(t, h, job, jobs.Succeeded)
-	if ev := h.Events("server.redeployed"); len(ev) != 1 || ev[0].Payload["kind"] != "reboot" {
-		t.Fatalf("events: %+v", ev)
-	}
-	if !strings.Contains(h.Log(job), "The server is back") {
-		t.Errorf("log:\n%s", h.Log(job))
-	}
+func TestReboot(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		h, id := serverstest.NewActive(t)
+		h.VPS.RebootNeverReturns = true
+		h.Mod.Deploy.RebootTimeout = 150 * time.Millisecond
+		job, err := h.Mod.Deploy.Reboot(bg, id, "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Drain()
+		j := h.MustJobState(job, jobs.Failed)
+		if j.ErrorStep != "wait-ssh" || !strings.Contains(j.Error, "did not come back") || h.VPS.Reboots() != 1 || h.Server(id).State != "active" {
+			t.Fatalf("job=%q/%q reboots=%d state=%s", j.Error, j.ErrorStep, h.VPS.Reboots(), h.Server(id).State)
+		}
+		if ev := h.Events("server.redeploy_failed"); len(ev) != 1 || ev[0].Payload["kind"] != "reboot" || ev[0].Payload["step"] != "wait-ssh" {
+			t.Fatalf("events: %+v", ev)
+		}
+		if d := latest(t, h, id); d.Kind != "reboot" || d.State != "failed" {
+			t.Fatalf("deployment: %+v", d)
+		}
+	})
+
+	t.Run("waits for machine", func(t *testing.T) {
+		h, id := serverstest.NewActive(t)
+		h.VPS.RebootDowntime = 120 * time.Millisecond
+		job, err := h.Mod.Deploy.Reboot(bg, id, "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Drain()
+		h.MustJobState(job, jobs.Succeeded)
+		if ev := h.Events("server.redeployed"); len(ev) != 1 || ev[0].Payload["kind"] != "reboot" || !strings.Contains(h.Log(job), "The server is back") {
+			t.Fatalf("events=%+v log=%s", ev, h.Log(job))
+		}
+	})
 }
 
 func TestContainerLogs(t *testing.T) {
-	h, id := stubbed(t)
+	h, id := serverstest.NewActive(t)
 	services := h.VPS.Services()
 	if len(services) < 2 {
 		t.Fatalf("services: %v", services)
 	}
-	var events int
-	if err := h.App.DB.R.Get(&events, `SELECT count(*) FROM events`); err != nil {
-		t.Fatal(err)
-	}
-	deps := len(deployments(t, h, id))
+	evBefore, depsBefore := h.Count(`SELECT count(*) FROM events`), len(deployments(t, h, id))
 	job, err := h.Mod.Deploy.ContainerLogs(bg, id, "admin")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.Drain()
-	mustState(t, h, job, jobs.Succeeded)
+	h.MustJobState(job, jobs.Succeeded)
 	log := h.Log(job)
 	for name := range services {
 		if n := strings.Count(log, name+"-1  | log line "); n != 200 {
 			t.Errorf("%d lines of %s, want 200", n, name)
 		}
 	}
-	var after int
-	if err := h.App.DB.R.Get(&after, `SELECT count(*) FROM events`); err != nil || after != events {
-		t.Errorf("events: %d → %d (%v)", events, after, err)
+	if h.Count(`SELECT count(*) FROM events`) != evBefore || len(deployments(t, h, id)) != depsBefore {
+		t.Error("container logs mutated events or deployments")
 	}
-	if n := len(deployments(t, h, id)); n != deps {
-		t.Errorf("a deployment was recorded: %d → %d", deps, n)
-	}
-}
 
-func TestContainerLogsOnFailedServer(t *testing.T) {
-	// A server that failed after its stack was uploaded has logs to read.
-	h := serverstest.NewHarness(t, serverstest.StubProxy())
-	h.StallSmoke(true)
-	id := h.Create(h.Form())
-	h.Drain()
-	if s := h.Server(id); s.State != "failed" {
-		t.Fatalf("server %s", s.State)
-	}
-	job, err := h.Mod.Deploy.ContainerLogs(bg, id, "admin")
+	// Failed server with uploaded stack allows logs (but not Restart); without a stack refuses logs.
+	hFail := serverstest.NewHarness(t, serverstest.StubProxy())
+	hFail.StallSmoke(true)
+	fID := hFail.Create(hFail.Form())
+	hFail.Drain()
+	job, err = hFail.Mod.Deploy.ContainerLogs(bg, fID, "admin")
 	if err != nil {
-		t.Fatalf("logs of a failed server with a stack: %v", err)
+		t.Fatalf("logs of failed server with stack: %v", err)
 	}
-	h.Drain()
-	mustState(t, h, job, jobs.Succeeded)
-	// The other operations are for active servers only.
-	if _, err := h.Mod.Deploy.Restart(bg, id, "admin"); !errors.Is(err, deploy.ErrNotActive) {
-		t.Errorf("restart of a failed server: %v", err)
+	hFail.Drain()
+	hFail.MustJobState(job, jobs.Succeeded)
+	if _, err := hFail.Mod.Deploy.Restart(bg, fID, "admin"); !errors.Is(err, deploy.ErrNotActive) {
+		t.Errorf("restart of failed server: %v", err)
 	}
 
-	// One that never got a stack has none.
-	h2 := serverstest.NewHarness(t, serverstest.StubProxy())
-	h2.VPS.PortsInUse[443] = "nginx (pid 812)"
-	id2 := h2.Create(h2.Form())
-	h2.Drain()
-	if _, err := h2.Mod.Deploy.ContainerLogs(bg, id2, "admin"); !errors.Is(err, deploy.ErrNotAllowed) {
-		t.Errorf("logs of a server without a stack: %v", err)
+	hNoStack := serverstest.NewHarness(t, serverstest.StubProxy())
+	hNoStack.VPS.PortsInUse[443] = "nginx (pid 812)"
+	nID := hNoStack.Create(hNoStack.Form())
+	hNoStack.Drain()
+	if _, err := hNoStack.Mod.Deploy.ContainerLogs(bg, nID, "admin"); !errors.Is(err, deploy.ErrNotAllowed) {
+		t.Errorf("logs without stack: %v", err)
 	}
 }

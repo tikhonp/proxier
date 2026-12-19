@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"regexp"
 	"strings"
 )
@@ -10,14 +11,11 @@ import (
 // Masked stands in for every hidden value the agent reads.
 const Masked = "MASKED-BY-PROXIER"
 
-// Hidden values are the ones that unlock something on their own: a [Proxy]
-// line holds a server's address and password, and [MITM]'s ca-p12 and
-// ca-passphrase are the phone's MITM certificate authority with its private
-// key. Proxies normally come from the link subscription, so most bases have
-// none of them.
-var mitmKeys = map[string]bool{"ca-p12": true, "ca-passphrase": true}
-
-var sectionLine = regexp.MustCompile(`^\[([^\]]+)\]$`)
+var (
+	mitmKeys    = map[string]bool{"ca-p12": true, "ca-passphrase": true}
+	sectionLine = regexp.MustCompile(`^\[([^\]]+)\]$`)
+	errMaskOut  = errors.New(Masked + " is outside a hidden value")
+)
 
 // Spot is one hidden value: where it is and under which key.
 type Spot struct {
@@ -26,53 +24,46 @@ type Spot struct {
 	Line    int    `json:"line"`
 }
 
-// line is one line of a base cut where a value can be hidden.
 type line struct {
-	text    string // without its terminator
-	end     string // "\n", "\r\n" or ""
-	section string // the section it is in, lower case
-	key     string // "" when the line holds no value that can be hidden
-	eq      int    // index of the '=' in text
+	text, end, section, key string
+	eq                      int
 }
 
 func (l line) value() string { return l.text[l.eq+1:] }
 
-func split(body string) []line {
-	var out []line
-	section := ""
-	for body != "" {
-		var l line
-		if i := strings.IndexByte(body, '\n'); i >= 0 {
-			l.text, body = body[:i], body[i+1:]
-			l.end = "\n"
-			if strings.HasSuffix(l.text, "\r") {
-				l.text, l.end = l.text[:len(l.text)-1], "\r\n"
+func splitLines(body string) iter.Seq2[int, line] {
+	return func(yield func(int, line) bool) {
+		section, idx := "", 0
+		for raw := range strings.Lines(body) {
+			idx++
+			var l line
+			switch {
+			case strings.HasSuffix(raw, "\r\n"):
+				l.text, l.end = raw[:len(raw)-2], "\r\n"
+			case strings.HasSuffix(raw, "\n"):
+				l.text, l.end = raw[:len(raw)-1], "\n"
+			default:
+				l.text = raw
 			}
-		} else {
-			l.text, body = body, ""
-		}
-		t := strings.TrimSpace(l.text)
-		if m := sectionLine.FindStringSubmatch(t); m != nil {
-			section = strings.ToLower(strings.TrimSpace(m[1]))
-		}
-		l.section = section
-		if eq := strings.IndexByte(l.text, '='); eq > 0 && !comment(t) && strings.TrimSpace(l.text[eq+1:]) != "" {
-			key := strings.TrimSpace(l.text[:eq])
-			if section == "proxy" || section == "mitm" && mitmKeys[strings.ToLower(key)] {
-				l.key, l.eq = key, eq
+			t := strings.TrimSpace(l.text)
+			if m := sectionLine.FindStringSubmatch(t); m != nil {
+				section = strings.ToLower(strings.TrimSpace(m[1]))
+			}
+			l.section = section
+			comment := strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.HasPrefix(t, "//")
+			if eq := strings.IndexByte(l.text, '='); eq > 0 && !comment && strings.TrimSpace(l.text[eq+1:]) != "" {
+				key := strings.TrimSpace(l.text[:eq])
+				if section == "proxy" || section == "mitm" && mitmKeys[strings.ToLower(key)] {
+					l.key, l.eq = key, eq
+				}
+			}
+			if !yield(idx, l) {
+				return
 			}
 		}
-		out = append(out, l)
 	}
-	return out
 }
 
-func comment(t string) bool {
-	return strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.HasPrefix(t, "//")
-}
-
-// spotKey names a hidden value for matching a save to the stored base:
-// proxy names keep their case, MITM keys don't have one.
 func spotKey(section, key string) string {
 	if section == "mitm" {
 		key = strings.ToLower(key)
@@ -80,7 +71,6 @@ func spotKey(section, key string) string {
 	return section + "\x00" + key
 }
 
-// sectionName is how the agent reads a section's name.
 func sectionName(section string) string {
 	if section == "mitm" {
 		return "MITM"
@@ -91,20 +81,18 @@ func sectionName(section string) string {
 // Spots lists the base's hidden values.
 func Spots(body string) []Spot {
 	var out []Spot
-	for i, l := range split(body) {
+	for i, l := range splitLines(body) {
 		if l.key != "" {
-			out = append(out, Spot{Section: sectionName(l.section), Key: l.key, Line: i + 1})
+			out = append(out, Spot{Section: sectionName(l.section), Key: l.key, Line: i})
 		}
 	}
 	return out
 }
 
-// maskBody is the base as the agent reads it: every hidden value replaced by
-// Masked, the space around it and every other byte kept.
 func maskBody(body string) string {
 	var b strings.Builder
 	b.Grow(len(body))
-	for _, l := range split(body) {
+	for _, l := range splitLines(body) {
 		if l.key == "" {
 			b.WriteString(l.text + l.end)
 			continue
@@ -116,19 +104,12 @@ func maskBody(body string) string {
 	return b.String()
 }
 
-var errMaskOutside = errors.New(Masked + " is outside a hidden value")
-
-// unmask puts the stored base's hidden values back into a base the agent
-// wrote: where a hidden key still reads Masked, its stored value returns, in
-// order when a key is there more than once. A real value written there
-// replaces it. A mask on a key that held no hidden value, or anywhere else,
-// is an error, so the mask never becomes a value.
 func unmask(body, stored string) (string, error) {
 	if !strings.Contains(body, Masked) {
 		return body, nil
 	}
 	kept := map[string][]string{}
-	for _, l := range split(stored) {
+	for _, l := range splitLines(stored) {
 		if l.key != "" {
 			k := spotKey(l.section, l.key)
 			kept[k] = append(kept[k], l.value())
@@ -136,10 +117,10 @@ func unmask(body, stored string) (string, error) {
 	}
 	var b strings.Builder
 	b.Grow(len(body))
-	for _, l := range split(body) {
+	for _, l := range splitLines(body) {
 		if l.key == "" || strings.TrimSpace(l.value()) != Masked {
 			if strings.Contains(l.text, Masked) {
-				return "", errMaskOutside
+				return "", errMaskOut
 			}
 			b.WriteString(l.text + l.end)
 			continue

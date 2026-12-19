@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,9 +24,7 @@ type Resolver struct {
 	UDP  string // "1.1.1.1:53": the fallback
 }
 
-// DefaultResolvers are the two Proxier waits for. Proxier sits behind a home
-// router that may intercept port 53, so they are asked over DNS-over-HTTPS at
-// IP-addressed URLs (no DNS needed to find them).
+// DefaultResolvers are the two Proxier waits for, queried over IP-addressed DoH.
 var DefaultResolvers = []Resolver{
 	{Name: "Cloudflare", DoH: "https://1.1.1.1/dns-query", UDP: "1.1.1.1:53"},
 	{Name: "Google", DoH: "https://8.8.8.8/dns-query", UDP: "8.8.8.8:53"},
@@ -46,7 +44,6 @@ func (nopLog) Warn(string, ...any) {}
 // Clock is the time a wait runs on; tests pass a fake one.
 type Clock interface {
 	Now() time.Time
-	// Sleep returns the context's error at once when it is cancelled.
 	Sleep(ctx context.Context, d time.Duration) error
 }
 
@@ -65,38 +62,26 @@ func (realClock) Sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// DefaultNegativeTTL stands in for the zone's negative TTL when its SOA can't
-// be read: Cloudflare's SOA MINIMUM, 1800 s.
+// DefaultNegativeTTL stands in when a zone's SOA cannot be read (Cloudflare's 1800s).
 const DefaultNegativeTTL = 30 * time.Minute
 
-// Waiter waits until the zone's own nameservers serve a name's IP, then until
-// every public resolver answers it.
-//
-// A resolver asked before the nameservers serve the record gets "no such
-// name" and may keep that answer for the zone's negative TTL (30 min at
-// Cloudflare), longer than Timeout. So the public resolvers are asked only
-// once the nameservers have the record, and a resolver that still answers
-// nothing at Timeout gets until its negative answer must have expired.
+// Waiter waits until the zone's nameservers serve a name's IP, then until every
+// public resolver answers it, extending past Timeout when a negative answer may
+// still be cached.
 type Waiter struct {
 	Resolvers []Resolver
-	Every     time.Duration // between rounds of the public resolvers (10 s)
-	Timeout   time.Duration // in all (10 min), unless a negative answer may still be cached
-	AuthEvery time.Duration // between rounds of the zone's nameservers (2 s)
-	// Settle is the pause before the first public round when the zone's
-	// nameservers can't be asked (10 s): long enough for Cloudflare to
-	// publish a new record, so the first questions don't meet its absence.
-	Settle time.Duration
-	Margin time.Duration // added to the negative TTL (1 min)
-	HTTP   *http.Client
-	Clock  Clock // nil is the real one
+	Every     time.Duration
+	Timeout   time.Duration
+	AuthEvery time.Duration
+	Settle    time.Duration
+	Margin    time.Duration
+	HTTP      *http.Client
+	Clock     Clock
 
-	// Lookup replaces both transports in tests; transport is "doh" or "udp".
-	Lookup func(ctx context.Context, r Resolver, name string) (addrs []netip.Addr, transport string, err error)
-	// FindZone replaces finding the zone's nameservers and negative TTL in tests.
+	// Test hooks:
+	Lookup   func(ctx context.Context, r Resolver, name string) (addrs []netip.Addr, transport string, err error)
 	FindZone func(ctx context.Context, zone string) (Zone, error)
-	// Ask replaces a question to one of the zone's nameservers in tests: the
-	// name's A records, ErrNotAuthoritative, or why there was no answer.
-	Ask func(ctx context.Context, ns NameServer, name string) ([]netip.Addr, error)
+	Ask      func(ctx context.Context, ns NameServer, name string) ([]netip.Addr, error)
 }
 
 // NewWaiter is the production waiter.
@@ -107,18 +92,10 @@ func NewWaiter() Waiter {
 }
 
 func (w Waiter) defaults() Waiter {
-	if w.Every <= 0 {
-		w.Every = 10 * time.Second
-	}
-	if w.Timeout <= 0 {
-		w.Timeout = 10 * time.Minute
-	}
-	if w.AuthEvery <= 0 {
-		w.AuthEvery = 2 * time.Second
-	}
-	if w.Settle <= 0 {
-		w.Settle = 10 * time.Second
-	}
+	w.Every = cmp.Or(w.Every, 10*time.Second)
+	w.Timeout = cmp.Or(w.Timeout, 10*time.Minute)
+	w.AuthEvery = cmp.Or(w.AuthEvery, 2*time.Second)
+	w.Settle = cmp.Or(w.Settle, 10*time.Second)
 	if w.Clock == nil {
 		w.Clock = realClock{}
 	}
@@ -135,8 +112,7 @@ func (w Waiter) defaults() Waiter {
 }
 
 // Wait returns nil when every resolver answers name (in zone) with ip,
-// ErrNotVisible (naming what each answered) once it gives up, or the
-// context's error at once when it is cancelled.
+// ErrNotVisible once it gives up, or ctx.Err() when cancelled.
 func (w Waiter) Wait(ctx context.Context, zone, name, ip string, log Log) error {
 	if log == nil {
 		log = nopLog{}
@@ -151,16 +127,12 @@ func (w Waiter) Wait(ctx context.Context, zone, name, ip string, log Log) error 
 	if err != nil {
 		return err
 	}
-	// A negative answer a resolver holds now was cached before the record was
-	// served, so it is gone by then.
-	expired := w.Clock.Now().Add(negTTL + w.Margin)
-	if negTTL <= 0 {
-		expired = time.Time{}
+	var expired time.Time
+	if negTTL > 0 {
+		expired = w.Clock.Now().Add(negTTL + w.Margin)
 	}
 	extended := false
 
-	// last is what each resolver last said, and over which transport; empty,
-	// whether that was "nothing".
 	last, lastVia, empty := map[string]string{}, map[string]string{}, map[string]bool{}
 	for {
 		ok := true
@@ -173,16 +145,12 @@ func (w Waiter) Wait(ctx context.Context, zone, name, ip string, log Log) error 
 			empty[r.Name] = false
 			switch {
 			case err != nil:
-				said = "failed: " + err.Error()
-				ok = false
-			case contains(addrs, want):
+				said, ok = "failed: "+err.Error(), false
+			case slices.Contains(addrs, want):
 				said = "answered " + want.String()
 			default:
-				said = "answered " + describe(addrs)
-				empty[r.Name] = len(addrs) == 0
-				ok = false
+				said, empty[r.Name], ok = "answered "+describe(addrs), len(addrs) == 0, false
 			}
-			// A line when the answer changes, so a long wait stays readable.
 			if last[r.Name] != said || lastVia[r.Name] != transport {
 				last[r.Name], lastVia[r.Name] = said, transport
 				log.Info("%s (%s) %s", r.Name, transport, said)
@@ -198,8 +166,12 @@ func (w Waiter) Wait(ctx context.Context, zone, name, ip string, log Log) error 
 				return w.notVisible(last, empty, negTTL)
 			}
 			extended, deadline = true, expired
+			verb := "answer"
+			if len(stale) == 1 {
+				verb = "answers"
+			}
 			log.Warn("%s still %s nothing after %s: probably a negative answer cached before the record existed, which the zone lets resolvers keep for %s; waiting up to %s more",
-				strings.Join(stale, " and "), plural(len(stale), "answers", "answer"), human(w.Timeout), human(negTTL), human(expired.Sub(now)))
+				strings.Join(stale, " and "), verb, human(w.Timeout), human(negTTL), human(expired.Sub(now)))
 		}
 		if err := w.Clock.Sleep(ctx, min(w.Every, deadline.Sub(now))); err != nil {
 			return err
@@ -207,8 +179,6 @@ func (w Waiter) Wait(ctx context.Context, zone, name, ip string, log Log) error 
 	}
 }
 
-// staleNegative names the resolvers that answer nothing, when every other
-// one answers the IP: only then does waiting out the negative TTL help.
 func (w Waiter) staleNegative(last map[string]string, empty map[string]bool, want netip.Addr) []string {
 	var names []string
 	for _, r := range w.Resolvers {
@@ -223,12 +193,9 @@ func (w Waiter) staleNegative(last map[string]string, empty map[string]bool, wan
 }
 
 func (w Waiter) notVisible(last map[string]string, empty map[string]bool, negTTL time.Duration) error {
-	var parts []string
+	parts := make([]string, 0, len(w.Resolvers))
 	for _, r := range w.Resolvers {
-		said := last[r.Name]
-		if said == "" {
-			said = "gave no answer"
-		}
+		said := cmp.Or(last[r.Name], "gave no answer")
 		if empty[r.Name] && negTTL > 0 {
 			said += fmt.Sprintf(" (probably a cached negative answer: the zone lets resolvers keep one for %s)", human(negTTL))
 		}
@@ -237,10 +204,6 @@ func (w Waiter) notVisible(last map[string]string, empty map[string]bool, negTTL
 	return fmt.Errorf("%w: %s", ErrNotVisible, strings.Join(parts, "; "))
 }
 
-// waitAuthoritative waits until every address of every nameserver of zone
-// answers name with want, and returns the zone's negative TTL. When the
-// nameservers can't be asked, or something else answers for them, it waits
-// Settle instead.
 func (w Waiter) waitAuthoritative(ctx context.Context, zone, name string, want netip.Addr, deadline time.Time, log Log) (time.Duration, error) {
 	settle := func(why string) (time.Duration, error) {
 		log.Warn("%s; asking the public resolvers in %s instead", why, human(w.Settle))
@@ -278,7 +241,7 @@ func (w Waiter) waitAuthoritative(ctx context.Context, zone, name string, want n
 				_, err := settle(fmt.Sprintf("Can't ask %s (%s) about %s: %v", ns.Name, ns.Addr.Addr(), name, err))
 				return z.NegativeTTL, err
 			}
-			if !contains(addrs, want) {
+			if !slices.Contains(addrs, want) {
 				ok = false
 				if said[ns.Name] == "" {
 					said[ns.Name] = fmt.Sprintf("%s (%s) answered %s", ns.Name, ns.Addr.Addr(), describe(addrs))
@@ -291,13 +254,13 @@ func (w Waiter) waitAuthoritative(ctx context.Context, zone, name string, want n
 		}
 		var parts []string
 		for _, n := range names {
-			if said[n] != "" && last[n] != said[n] {
-				log.Info("%s", said[n])
-			}
-			last[n] = said[n]
 			if said[n] != "" {
+				if last[n] != said[n] {
+					log.Info("%s", said[n])
+				}
 				parts = append(parts, said[n])
 			}
+			last[n] = said[n]
 		}
 		now := w.Clock.Now()
 		if !now.Before(deadline) {
@@ -309,7 +272,6 @@ func (w Waiter) waitAuthoritative(ctx context.Context, zone, name string, want n
 	}
 }
 
-// human is a duration as the job log shows it: "30 min", "10 s".
 func human(d time.Duration) string {
 	switch {
 	case d >= time.Minute && d%time.Minute == 0:
@@ -322,22 +284,6 @@ func human(d time.Duration) string {
 	return d.String()
 }
 
-func plural(n int, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
-}
-
-func contains(addrs []netip.Addr, a netip.Addr) bool {
-	for _, x := range addrs {
-		if x == a {
-			return true
-		}
-	}
-	return false
-}
-
 func describe(addrs []netip.Addr) string {
 	if len(addrs) == 0 {
 		return "nothing"
@@ -346,20 +292,19 @@ func describe(addrs []netip.Addr) string {
 	for i, a := range addrs {
 		s[i] = a.String()
 	}
-	sort.Strings(s)
+	slices.Sort(s)
 	return strings.Join(s, ", ")
 }
 
-// lookup asks over DoH, and over plain UDP when the DoH request itself fails.
 func (w Waiter) lookup(ctx context.Context, r Resolver, name string) ([]netip.Addr, string, error) {
-	addrs, err := w.doh(ctx, r, name)
+	ans, err := w.dohQuery(ctx, r, name, dnsmessage.TypeA)
 	if err == nil {
-		return addrs, "doh", nil
+		return aRecords(ans), "doh", nil
 	}
-	if ctx.Err() != nil {
-		return nil, "doh", ctx.Err()
-	}
-	if r.UDP == "" {
+	if ctx.Err() != nil || r.UDP == "" {
+		if ctx.Err() != nil {
+			return nil, "doh", ctx.Err()
+		}
 		return nil, "doh", err
 	}
 	addrs, uerr := udp(ctx, r, name)
@@ -369,16 +314,6 @@ func (w Waiter) lookup(ctx context.Context, r Resolver, name string) ([]netip.Ad
 	return addrs, "udp", nil
 }
 
-// doh is RFC 8484: a GET with the query in the dns parameter.
-func (w Waiter) doh(ctx context.Context, r Resolver, name string) ([]netip.Addr, error) {
-	ans, err := w.dohQuery(ctx, r, name, dnsmessage.TypeA)
-	if err != nil {
-		return nil, err
-	}
-	return aRecords(ans), nil
-}
-
-// dohQuery asks r one question over DoH. An NXDOMAIN is an answer.
 func (w Waiter) dohQuery(ctx context.Context, r Resolver, name string, t dnsmessage.Type) (dnsmessage.Message, error) {
 	var ans dnsmessage.Message
 	msg, err := question(name, t, true)
@@ -394,10 +329,7 @@ func (w Waiter) dohQuery(ctx context.Context, r Resolver, name string, t dnsmess
 		return ans, err
 	}
 	req.Header.Set("Accept", "application/dns-message")
-	client := w.HTTP
-	if client == nil {
-		client = http.DefaultClient
-	}
+	client := cmp.Or(w.HTTP, http.DefaultClient)
 	resp, err := client.Do(req)
 	if err != nil {
 		return ans, err
@@ -413,9 +345,7 @@ func (w Waiter) dohQuery(ctx context.Context, r Resolver, name string, t dnsmess
 	if err := ans.Unpack(body); err != nil {
 		return ans, fmt.Errorf("unreadable DNS answer: %w", err)
 	}
-	switch ans.RCode {
-	case dnsmessage.RCodeSuccess, dnsmessage.RCodeNameError:
-	default:
+	if ans.RCode != dnsmessage.RCodeSuccess && ans.RCode != dnsmessage.RCodeNameError {
 		return ans, fmt.Errorf("DNS %s", ans.RCode)
 	}
 	return ans, nil
@@ -442,7 +372,6 @@ func aRecords(m dnsmessage.Message) []netip.Addr {
 	return out
 }
 
-// udp asks the resolver's port 53 directly.
 func udp(ctx context.Context, r Resolver, name string) ([]netip.Addr, error) {
 	res := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "udp", r.UDP)
@@ -450,7 +379,7 @@ func udp(ctx context.Context, r Resolver, name string) ([]netip.Addr, error) {
 	addrs, err := res.LookupNetIP(ctx, "ip4", name)
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-		return nil, nil // an answer: the name does not exist (yet)
+		return nil, nil
 	}
 	return addrs, err
 }

@@ -9,7 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,30 +18,21 @@ import (
 
 // NameServer is one address of one of a zone's nameservers.
 type NameServer struct {
-	Name string         // "gabe.ns.cloudflare.com"
-	Addr netip.AddrPort // port 53
+	Name string
+	Addr netip.AddrPort
 }
 
 // Zone is what a wait needs to know of the zone a name is in.
 type Zone struct {
-	Servers []NameServer
-	// NegativeTTL is how long a resolver may keep a "no such name" answer:
-	// the SOA's MINIMUM, capped by the SOA record's own TTL (RFC 2308). Zero
-	// lets it keep none.
-	NegativeTTL time.Duration
+	Servers     []NameServer
+	NegativeTTL time.Duration // SOA MINIMUM capped by SOA TTL (RFC 2308)
 }
 
-// ErrNotAuthoritative: a nameserver's answer came without the AA flag, so
-// something on the way answered in its place.
+// ErrNotAuthoritative: a nameserver's answer came without the AA flag.
 var ErrNotAuthoritative = errors.New("the answer is not authoritative: something on the way answered instead")
 
-// askTimeout is for one question over one transport. Cloudflare's
-// nameservers answer from home in about 0.2 s.
 const askTimeout = 3 * time.Second
 
-// findZone asks the public resolvers over DoH for the zone's nameservers and
-// their IPv4 addresses (only the zone's apex and the nameservers' names, never
-// the name waited for), then the nameservers for the zone's SOA.
 func (w Waiter) findZone(ctx context.Context, zone string) (Zone, error) {
 	var z Zone
 	var hosts, errs []string
@@ -66,7 +57,7 @@ func (w Waiter) findZone(ctx context.Context, zone string) (Zone, error) {
 	if len(hosts) == 0 {
 		return z, errors.New(strings.Join(errs, "; "))
 	}
-	sort.Strings(hosts)
+	slices.Sort(hosts)
 	for _, h := range hosts {
 		addrs, _, err := w.lookup(ctx, via, h)
 		if err != nil {
@@ -81,7 +72,6 @@ func (w Waiter) findZone(ctx context.Context, zone string) (Zone, error) {
 	}
 	ttl, err := soaNegativeTTL(ctx, z.Servers[0], zone)
 	if err != nil {
-		// Without the SOA the wait still works; the deadline may be longer.
 		ttl = DefaultNegativeTTL
 	}
 	z.NegativeTTL = ttl
@@ -101,7 +91,6 @@ func soaNegativeTTL(ctx context.Context, ns NameServer, zone string) (time.Durat
 	return 0, fmt.Errorf("%s has no SOA record", zone)
 }
 
-// ask asks a nameserver for name's A records, without recursion.
 func ask(ctx context.Context, ns NameServer, name string) ([]netip.Addr, error) {
 	ans, err := askAuthoritative(ctx, ns, name, dnsmessage.TypeA)
 	if err != nil {
@@ -122,15 +111,12 @@ func askAuthoritative(ctx context.Context, ns NameServer, name string, t dnsmess
 	if !ans.Authoritative {
 		return ans, ErrNotAuthoritative
 	}
-	switch ans.RCode {
-	case dnsmessage.RCodeSuccess, dnsmessage.RCodeNameError:
-		return ans, nil
+	if ans.RCode != dnsmessage.RCodeSuccess && ans.RCode != dnsmessage.RCodeNameError {
+		return ans, fmt.Errorf("DNS %s", ans.RCode)
 	}
-	return ans, fmt.Errorf("DNS %s", ans.RCode)
+	return ans, nil
 }
 
-// exchange asks over UDP, and over TCP when UDP gets no answer or a
-// truncated one.
 func exchange(ctx context.Context, server netip.AddrPort, q dnsmessage.Message) (dnsmessage.Message, error) {
 	q.ID = uint16(rand.Uint32())
 	wire, err := q.Pack()
@@ -165,8 +151,7 @@ func exchangeOver(ctx context.Context, network string, server netip.AddrPort, wi
 	defer stop()
 	_ = c.SetDeadline(time.Now().Add(askTimeout))
 	if network == "tcp" {
-		framed := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(wire)), uint16(len(wire))) //nolint:gosec // a question is far below 64 KiB
-		wire = append(framed, wire...)
+		wire = append(binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(wire)), uint16(len(wire))), wire...) //nolint:gosec // question << 64 KiB
 	}
 	if _, err := c.Write(wire); err != nil {
 		return ans, err
@@ -190,7 +175,6 @@ func exchangeOver(ctx context.Context, network string, server netip.AddrPort, wi
 			}
 			body = buf[:n]
 		}
-		// A stray datagram is skipped; on TCP the stream is the answer.
 		if err := ans.Unpack(body); err == nil && ans.ID == id && ans.Response {
 			return ans, nil
 		}

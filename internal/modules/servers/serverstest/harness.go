@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy/proxytest"
 	"github.com/tikhonp/proxier/internal/modules/servers/remote"
+	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/seed"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform"
@@ -31,70 +34,50 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/module"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
-	"github.com/tikhonp/proxier/internal/platform/testwait"
 )
 
-// CFToken is the token of the fake Cloudflare account.
-const CFToken = "cf-test-token"
+const (
+	CFToken         = "cf-test-token"
+	HostnamePattern = "{country}-{number}.hosts.proxier.test"
+)
 
-// HostnamePattern is the hostname pattern the harness saves: names in the
-// fake account's zone.
-const HostnamePattern = "{country}-{number}.hosts.proxier.test"
-
-// Harness wires the servers module with a full app (sitetest), a fake
-// Cloudflare, a fake resolver, an in-process proxy server the smoke test can
-// reach and a VPS to provision. Nothing touches the network.
 type Harness struct {
-	T     *testing.T
-	Site  *sitetest.Site
-	App   *platform.App
-	Mod   *servers.Module
-	Login *sitetest.Login
-	VPS   *VPS
-	CF    *cloudflaretest.Fake
-	Proxy *proxytest.Server
-	CH    *checkhosttest.Fake
-
-	// Country is the new servers' (NL, so nl-1, nl-2…); TemplateID is the
-	// seed template.
+	T          *testing.T
+	Site       *sitetest.Site
+	App        *platform.App
+	Mod        *servers.Module
+	Login      *sitetest.Login
+	VPS        *VPS
+	CF         *cloudflaretest.Fake
+	Proxy      *proxytest.Server
+	CH         *checkhosttest.Fake
 	Country    string
 	TemplateID int64
 
-	mu         sync.Mutex
-	dnsVisible bool
-	nsDown     bool
-	stopJobs   func()
-	stopDisp   func()
-	stubbed    bool
-	stallSmoke bool
-	accepts    func(endpoint.Endpoint) bool
-	refused    map[string]bool         // IPs whose SSH dial is refused (Unreachable)
-	blocked    map[string]bool         // IPs the stubbed proxy test fails at (BlockIP)
-	routes     map[string]string       // IPs whose SSH dial goes elsewhere (RouteSSH)
-	byHand     map[string][]netip.Addr // records made by hand at another DNS provider (SetRecord)
-	extra      func(m *servers.Module) []module.Module
+	mu                                 sync.Mutex
+	dnsVisible, nsDown, stubbed, stall bool
+	accepts                            func(endpoint.Endpoint) bool
+	refused, blocked                   map[string]bool
+	routes                             map[string]string
+	byHand                             map[string][]netip.Addr
+	extra                              func(m *servers.Module) []module.Module
 }
 
-// Option changes what NewHarness builds.
 type Option func(*Harness)
 
-// StubProxy makes the smoke test a stub that passes (or, after StallSmoke,
-// stalls) instead of pushing real XHTTP traffic through an in-process xray.
-// Tests outside package provision use it: xray's XHTTP client has a data
-// race, and only the packages the Makefile runs without -race may drive it.
 func StubProxy() Option { return func(h *Harness) { h.stubbed = true } }
-
-// WithModules adds modules built from the servers module (other modules get
-// its ports), registered after it, as main.go does.
-func WithModules(extra func(m *servers.Module) []module.Module) Option {
-	return func(h *Harness) { h.extra = extra }
+func WithModules(f func(*servers.Module) []module.Module) Option {
+	return func(h *Harness) { h.extra = f }
 }
 
-// NewHarness builds everything and starts the job workers.
 func NewHarness(t *testing.T, opts ...Option) *Harness {
 	t.Helper()
 	mod := servers.New()
-	h := &Harness{T: t, Mod: mod, dnsVisible: true}
+	h := &Harness{
+		T: t, Mod: mod, dnsVisible: true,
+		refused: map[string]bool{}, blocked: map[string]bool{},
+		routes: map[string]string{}, byHand: map[string][]netip.Addr{},
+	}
 	for _, o := range opts {
 		o(h)
 	}
@@ -106,46 +89,49 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 	h.Site, h.App = site, site.App
 	ctx := context.Background()
 
-	// Cloudflare: a fake account owning proxier.test, its token saved.
 	h.CF = cloudflaretest.New(t, CFToken, "proxier.test")
 	mod.CloudflareClient = h.CF.ClientFor
 	if err := h.App.Settings.Set(ctx, "admin", "cloudflare", map[string]string{"cloudflare.api_token": CFToken, "cloudflare.zones": "proxier.test"}); err != nil {
 		t.Fatal(err)
 	}
-	// Servers are named in that zone. The IP → country lookup is off unless a
-	// test turns it on.
-	if err := h.App.Settings.Set(ctx, "admin", "servers", map[string]string{
-		"servers.hostname_pattern": HostnamePattern, "servers.ip_country_url": "",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// The zone's nameservers serve what the fake Cloudflare holds at once,
-	// and resolvers see it too, unless a test hides it. The zone lets no
-	// negative answer be cached, so a hidden record fails at Timeout.
-	mod.Waiter = dns.Waiter{
-		Resolvers: dns.DefaultResolvers, Every: time.Millisecond, Timeout: 3 * time.Second,
-		AuthEvery: time.Millisecond, Settle: time.Millisecond,
-		Lookup: h.lookup,
-		FindZone: func(context.Context, string) (dns.Zone, error) {
-			return dns.Zone{Servers: []dns.NameServer{{Name: "ns.fake", Addr: netip.MustParseAddrPort("127.0.0.1:53")}}}, nil
-		},
-		Ask: h.ask,
-	}
-
-	h.VPS = NewVPS(t)
-
-	// External checks go to a fake check-host.net, and the reference check
-	// to a local site that is always up, so no check leaves the machine.
-	h.CH = checkhosttest.New(t)
-	mod.Health.CheckHost = h.CH.Client
 	ref := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	t.Cleanup(ref.Close)
 	if err := h.App.Settings.Set(ctx, "admin", "servers", map[string]string{
+		"servers.hostname_pattern": HostnamePattern, "servers.ip_country_url": "",
 		"servers.reference_domestic": ref.URL + "/dom", "servers.reference_foreign": ref.URL + "/for",
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	mod.Waiter = dns.Waiter{
+		Resolvers: dns.DefaultResolvers, Every: time.Millisecond, Timeout: 3 * time.Second,
+		AuthEvery: time.Millisecond, Settle: time.Millisecond,
+		Lookup: func(_ context.Context, _ dns.Resolver, name string) ([]netip.Addr, string, error) {
+			h.mu.Lock()
+			vis := h.dnsVisible
+			h.mu.Unlock()
+			if !vis {
+				return nil, "doh", nil
+			}
+			return h.resolve(name), "doh", nil
+		},
+		FindZone: func(context.Context, string) (dns.Zone, error) {
+			return dns.Zone{Servers: []dns.NameServer{{Name: "ns.fake", Addr: netip.MustParseAddrPort("127.0.0.1:53")}}}, nil
+		},
+		Ask: func(_ context.Context, _ dns.NameServer, name string) ([]netip.Addr, error) {
+			h.mu.Lock()
+			down := h.nsDown
+			h.mu.Unlock()
+			if down {
+				return nil, errors.New("i/o timeout")
+			}
+			return h.resolve(name), nil
+		},
+	}
+
+	h.VPS = NewVPS(t)
+	h.CH = checkhosttest.New(t)
+	mod.Health.CheckHost = h.CH.Client
 
 	p := mod.Provision
 	p.SmokeGap = 5 * time.Millisecond
@@ -154,7 +140,7 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 		p.ProxyTest = func(_ context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			if h.stallSmoke || h.blocked[h.targetIP(e, o)] {
+			if h.stall || h.blocked[h.targetIP(e, o)] {
 				return proxy.Result{Class: proxy.Stalled, Error: "no data for 5s after 16 KB received"}
 			}
 			if h.accepts != nil && !h.accepts(e) {
@@ -163,21 +149,14 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 			return proxy.Result{OK: true, FirstByteMS: 1, ThroughputKbps: 1000}
 		}
 	} else {
-		// The smoke test goes to the in-process proxy with the values the
-		// template generated, and downloads from its test object.
 		h.Proxy = proxytest.New(t)
 		p.ProxyOptions = func(_ context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Options {
 			h.Proxy.Rotate(e.Credential, e.Params["path"])
-			o.URL = h.Proxy.ObjectURL()
-			o.Resolve = map[string]string{
-				net.JoinHostPort(e.Host, strconv.Itoa(e.Port)): net.JoinHostPort("127.0.0.1", strconv.Itoa(h.Proxy.Port)),
-			}
-			o.PinCert = h.Proxy.CertSHA256
+			o.URL, o.PinCert = h.Proxy.ObjectURL(), h.Proxy.CertSHA256
+			o.Resolve = map[string]string{net.JoinHostPort(e.Host, strconv.Itoa(e.Port)): net.JoinHostPort("127.0.0.1", strconv.Itoa(h.Proxy.Port))}
 			o.Stall, o.Timeout = 400*time.Millisecond, 4*time.Second
 			return o
 		}
-		// A server that does not accept an endpoint's credentials fails the
-		// test at once, as the real one would after its handshake.
 		p.ProxyTest = func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result {
 			h.mu.Lock()
 			ok := h.accepts == nil || h.accepts(e)
@@ -189,11 +168,9 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 		}
 	}
 	mod.Deploy.RebootPoll, mod.Deploy.RebootTimeout, mod.Deploy.CheckGap = time.Millisecond, 3*time.Second, time.Millisecond
-	// The checks after an IP change wait for the records' TTL; here at once.
+	mod.Retire.ConnectTimeout, mod.Retire.WaitPoll = time.Second, 5*time.Millisecond
 	mod.Health.ChangeDelay = time.Millisecond
 
-	// Jobs: workers poll fast and stop quickly.
-	// Every address reaches the one fake VPS, so a test can have many servers.
 	h.App.SSH.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, _ := net.SplitHostPort(addr)
 		h.mu.Lock()
@@ -202,21 +179,16 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 		if refused {
 			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
 		}
-		if route != "" {
-			return (&net.Dialer{}).DialContext(ctx, network, route)
+		if route == "" {
+			route = net.JoinHostPort("127.0.0.1", port)
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		return (&net.Dialer{}).DialContext(ctx, network, route)
 	}
-	h.App.Jobs.Poll, h.App.Jobs.SchedulerPoll, h.App.Jobs.Grace = 100*time.Millisecond, 50*time.Millisecond, 300*time.Millisecond
 	h.StartJobs()
-	t.Cleanup(h.StopJobs)
 	h.App.Dispatcher.Poll = func() time.Duration { return 25 * time.Millisecond }
-	h.startDispatcher()
-	t.Cleanup(h.stopDispatcher)
+	h.Site.StartDispatcher()
 
-	h.Login = site.SignIn("")
-
-	h.Country = "NL"
+	h.Login, h.Country = site.SignIn(""), "NL"
 	tpls, err := mod.Templates.List(ctx, false)
 	if err != nil {
 		t.Fatal(err)
@@ -232,79 +204,92 @@ func NewHarness(t *testing.T, opts ...Option) *Harness {
 	return h
 }
 
-// StartJobs runs the job workers (the harness starts them already; call it
-// after StopJobs to simulate the process starting again).
-func (h *Harness) StartJobs() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stopJobs != nil {
-		return
+// NewActive creates a stubbed harness and provisions one active server.
+func NewActive(t *testing.T, opts ...Option) (*Harness, int64) {
+	t.Helper()
+	h := NewHarness(t, append([]Option{StubProxy()}, opts...)...)
+	id := h.Provisioned()
+	if s := h.Server(id); s.State != "active" {
+		t.Fatalf("server %s not active: %s %s: %s", s.Name, s.State, s.FailedStep, s.FailedError)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = h.App.Jobs.Start(ctx) }()
-	h.stopJobs = func() { cancel(); <-done }
+	return h, id
 }
 
-// startDispatcher delivers events to the subscribers (rollouts move on them).
-func (h *Harness) startDispatcher() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = h.App.Dispatcher.Start(ctx) }()
-	h.mu.Lock()
-	h.stopDisp = func() { cancel(); <-done }
-	h.mu.Unlock()
-}
-
-// StopDispatcher stops delivering events, so a test can hand them to a
-// subscriber itself; it stays stopped.
-func (h *Harness) StopDispatcher() { h.stopDispatcher() }
-
-func (h *Harness) stopDispatcher() {
-	h.mu.Lock()
-	stop := h.stopDisp
-	h.stopDisp = nil
-	h.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
-}
-
-// ProxyAccepts decides which endpoints the proxy tests accept: the others fail
-// at once, as a server that does not know their credentials would. nil
-// accepts everything again.
+func (h *Harness) StartJobs()                            { h.Site.StartJobs() }
+func (h *Harness) StopJobs()                             { h.Site.StopJobs() }
+func (h *Harness) StopDispatcher()                       { h.Site.StopDispatcher() }
+func (h *Harness) Drain()                                { h.Site.Drain() }
+func (h *Harness) Log(id int64) string                   { return h.Site.JobLog(id) }
+func (h *Harness) WaitFor(what string, cond func() bool) { h.Site.WaitFor(what, cond) }
+func (h *Harness) Count(query string, args ...any) int   { return h.Site.Count(query, args...) }
 func (h *Harness) ProxyAccepts(f func(endpoint.Endpoint) bool) {
 	h.mu.Lock()
 	h.accepts = f
 	h.mu.Unlock()
 }
-
-// FollowVPS makes the proxy tests accept exactly the endpoints whose
-// credential and path are in some file on the fake server: the stack there
-// decides who gets in.
-func (h *Harness) FollowVPS() {
-	h.ProxyAccepts(func(e endpoint.Endpoint) bool {
-		if !h.VPS.AnyFileContains(e.Credential) {
-			return false
-		}
-		path := e.Params["path"]
-		return path == "" || h.VPS.AnyFileContains(path)
-	})
-}
-
-// StopJobs stops the workers as a shutdown does: what runs is interrupted and
-// resumes at StartJobs.
-func (h *Harness) StopJobs() {
+func (h *Harness) StallSmoke(stalls bool)    { h.mu.Lock(); h.stall = stalls; h.mu.Unlock() }
+func (h *Harness) NameserversDown(down bool) { h.mu.Lock(); h.nsDown = down; h.mu.Unlock() }
+func (h *Harness) HideDNS(hidden bool)       { h.mu.Lock(); h.dnsVisible = !hidden; h.mu.Unlock() }
+func (h *Harness) Unreachable(ip string, refused bool) {
 	h.mu.Lock()
-	stop := h.stopJobs
-	h.stopJobs = nil
+	h.refused[ip] = refused
 	h.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
+}
+func (h *Harness) BlockIP(ip string, blocked bool) {
+	h.mu.Lock()
+	h.blocked[ip] = blocked
+	h.mu.Unlock()
+}
+func (h *Harness) RouteSSH(ip, addr string) { h.mu.Lock(); h.routes[ip] = addr; h.mu.Unlock() }
+
+func (h *Harness) Events(typ string) []events.Event {
+	h.T.Helper()
+	l := h.Site.Events(typ)
+	slices.Reverse(l)
+	return l
 }
 
-// JobSecrets opens the secrets still stored with a job: empty once erased.
+func (h *Harness) SetRecord(name string, ips ...string) {
+	a := make([]netip.Addr, len(ips))
+	for i, ip := range ips {
+		a[i] = netip.MustParseAddr(ip)
+	}
+	h.mu.Lock()
+	h.byHand[name] = a
+	h.mu.Unlock()
+}
+
+func (h *Harness) resolve(name string) []netip.Addr {
+	h.mu.Lock()
+	a, ok := h.byHand[name]
+	h.mu.Unlock()
+	if ok {
+		return a
+	}
+	var out []netip.Addr
+	for _, r := range h.CF.Records("proxier.test") {
+		if r.Name == name {
+			if ip, err := netip.ParseAddr(r.Content); err == nil {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Harness) targetIP(e endpoint.Endpoint, o proxy.Options) string {
+	if to, ok := o.Resolve[net.JoinHostPort(e.Host, strconv.Itoa(e.Port))]; ok {
+		host, _, _ := net.SplitHostPort(to)
+		return host
+	}
+	for _, r := range h.CF.Records("proxier.test") {
+		if r.Name == e.Host {
+			return r.Content
+		}
+	}
+	return e.Host
+}
+
 func (h *Harness) JobSecrets(jobID int64) map[string]string {
 	h.T.Helper()
 	var blob []byte
@@ -325,8 +310,6 @@ func (h *Harness) JobSecrets(jobID int64) map[string]string {
 	return out
 }
 
-// PublishVersion publishes a new version of the seed template made from the
-// latest one by change, makes it the default when asked, and returns its number.
 func (h *Harness) PublishVersion(change func(files map[string][]byte), makeDefault bool) int {
 	h.T.Helper()
 	ctx := context.Background()
@@ -334,10 +317,7 @@ func (h *Harness) PublishVersion(change func(files map[string][]byte), makeDefau
 	if err != nil {
 		h.T.Fatal(err)
 	}
-	files := map[string][]byte{}
-	for k, v := range d.Files {
-		files[k] = v
-	}
+	files := maps.Clone(d.Files)
 	change(files)
 	rev, err := h.Mod.Templates.SaveDraft(ctx, h.TemplateID, d.Revision, files, "member", "admin")
 	if err != nil {
@@ -355,94 +335,16 @@ func (h *Harness) PublishVersion(change func(files map[string][]byte), makeDefau
 	return v
 }
 
-// lookup answers resolvers from the fake Cloudflare's records.
-func (h *Harness) lookup(_ context.Context, _ dns.Resolver, name string) ([]netip.Addr, string, error) {
-	h.mu.Lock()
-	visible := h.dnsVisible
-	h.mu.Unlock()
-	if !visible {
-		return nil, "doh", nil
-	}
-	if a, ok := h.recordByHand(name); ok {
-		return a, "doh", nil
-	}
-	for _, r := range h.CF.Records("proxier.test") {
-		if r.Name == name {
-			if a, err := netip.ParseAddr(r.Content); err == nil {
-				return []netip.Addr{a}, "doh", nil
-			}
+// ReplaceFile returns a PublishVersion mutator replacing the first occurrence of from with to in path.
+func ReplaceFile(path, from, to string) func(map[string][]byte) {
+	return func(files map[string][]byte) {
+		if !strings.Contains(string(files[path]), from) {
+			panic("template has no " + from + " in " + path)
 		}
+		files[path] = []byte(strings.Replace(string(files[path]), from, to, 1))
 	}
-	return nil, "doh", nil
 }
 
-// StallSmoke makes the stubbed smoke test stall, as a blocked network does
-// (StubProxy only).
-func (h *Harness) StallSmoke(stalls bool) {
-	h.mu.Lock()
-	h.stallSmoke = stalls
-	h.mu.Unlock()
-}
-
-func (h *Harness) ask(_ context.Context, _ dns.NameServer, name string) ([]netip.Addr, error) {
-	h.mu.Lock()
-	down := h.nsDown
-	h.mu.Unlock()
-	if down {
-		return nil, errors.New("i/o timeout")
-	}
-	if a, ok := h.recordByHand(name); ok {
-		return a, nil
-	}
-	var out []netip.Addr
-	for _, r := range h.CF.Records("proxier.test") {
-		if a, err := netip.ParseAddr(r.Content); err == nil && r.Name == name {
-			out = append(out, a)
-		}
-	}
-	return out, nil
-}
-
-// SetRecord makes an A record by hand at another DNS provider, outside the
-// Cloudflare zones: name points to ips, and to nothing when there are none.
-// The zone's nameservers serve it at once, and the resolvers too unless
-// HideDNS hides them.
-func (h *Harness) SetRecord(name string, ips ...string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.byHand == nil {
-		h.byHand = map[string][]netip.Addr{}
-	}
-	var a []netip.Addr
-	for _, ip := range ips {
-		a = append(a, netip.MustParseAddr(ip))
-	}
-	h.byHand[name] = a
-}
-
-func (h *Harness) recordByHand(name string) ([]netip.Addr, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	a, ok := h.byHand[name]
-	return a, ok
-}
-
-// NameserversDown makes the zone's nameservers unreachable, as a home router
-// that drops port 53 would.
-func (h *Harness) NameserversDown(down bool) {
-	h.mu.Lock()
-	h.nsDown = down
-	h.mu.Unlock()
-}
-
-// HideDNS makes the resolvers see nothing, as before a record propagates.
-func (h *Harness) HideDNS(hidden bool) {
-	h.mu.Lock()
-	h.dnsVisible = !hidden
-	h.mu.Unlock()
-}
-
-// Form is a valid new-server form for the VPS.
 func (h *Harness) Form() provision.Form {
 	_, port, _ := net.SplitHostPort(h.VPS.Addr)
 	n, _ := strconv.Atoi(port)
@@ -452,7 +354,6 @@ func (h *Harness) Form() provision.Form {
 	}
 }
 
-// Create provisions a server from f and returns its id.
 func (h *Harness) Create(f provision.Form) int64 {
 	h.T.Helper()
 	id, err := h.Mod.Provision.Create(context.Background(), f, "admin")
@@ -462,42 +363,6 @@ func (h *Harness) Create(f provision.Form) int64 {
 	return id
 }
 
-// Drain waits until no job is running or due.
-func (h *Harness) Drain() {
-	h.T.Helper()
-	deadline := testwait.Deadline(60 * time.Second)
-	calm := 0
-	for time.Now().Before(deadline) {
-		var n int
-		if err := h.App.DB.R.Get(&n, `SELECT count(*) FROM jobs WHERE state IN ('running', 'interrupted', 'queued')`); err != nil {
-			h.T.Fatal(err)
-		}
-		if n == 0 {
-			if calm++; calm >= 3 {
-				return
-			}
-		} else {
-			calm = 0
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.T.Fatal("jobs did not become idle")
-}
-
-// WaitFor polls cond for up to 30 seconds.
-func (h *Harness) WaitFor(what string, cond func() bool) {
-	h.T.Helper()
-	deadline := testwait.Deadline(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	h.T.Fatalf("timed out waiting for %s", what)
-}
-
-// Server returns a server row.
 func (h *Harness) Server(id int64) store.Server {
 	h.T.Helper()
 	s, err := store.GetServer(context.Background(), h.App.DB.R, id)
@@ -507,43 +372,57 @@ func (h *Harness) Server(id int64) store.Server {
 	return s
 }
 
-// Job returns the server's current provisioning job.
 func (h *Harness) Job(serverID int64) jobs.Job {
 	h.T.Helper()
-	s := h.Server(serverID)
-	j, err := h.App.Jobs.Job(context.Background(), s.ProvisionJobID.Int64)
+	j, err := h.App.Jobs.Job(context.Background(), h.Server(serverID).ProvisionJobID.Int64)
 	if err != nil {
 		h.T.Fatal(err)
 	}
 	return j
 }
 
-// Log is the whole log of a job as text.
-func (h *Harness) Log(jobID int64) string {
+func (h *Harness) MustJobState(id int64, want jobs.State) jobs.Job {
 	h.T.Helper()
-	lines, err := h.App.Jobs.LogTail(context.Background(), jobID, 10000)
+	j, err := h.App.Jobs.Job(context.Background(), id)
 	if err != nil {
 		h.T.Fatal(err)
 	}
-	var b strings.Builder
-	for _, l := range lines {
-		b.WriteString(l.Text)
-		b.WriteByte('\n')
+	if j.State != want {
+		h.T.Fatalf("job #%d (%s): state %s (step %s: %s), want %s\n%s", id, j.Type, j.State, j.ErrorStep, j.Error, want, h.Log(id))
 	}
-	return b.String()
+	return j
 }
 
-// Events lists the recorded events of a type, newest first.
-func (h *Harness) Events(typ string) []events.Event {
+func (h *Harness) Generated(serverID int64) (values, pending map[string]string) {
 	h.T.Helper()
-	l, err := events.List(context.Background(), h.App.DB.R, events.Filter{Type: typ, Limit: 100})
+	rows, err := store.GeneratedValues(context.Background(), h.App.DB.R, serverID)
 	if err != nil {
 		h.T.Fatal(err)
 	}
-	return l
+	if values, err = sealed.OpenGenerated(h.App.Vault, serverID, rows); err != nil {
+		h.T.Fatal(err)
+	}
+	if pending, err = sealed.OpenPending(h.App.Vault, serverID, rows); err != nil {
+		h.T.Fatal(err)
+	}
+	return values, pending
 }
 
-// Provisioned creates a server and waits for the job to end.
+func (h *Harness) PinnedCount(serverID int64) int {
+	h.T.Helper()
+	hosts, err := h.App.SSH.KnownHosts(context.Background())
+	if err != nil {
+		h.T.Fatal(err)
+	}
+	sub, n := store.ServerSubject(serverID).String(), 0
+	for _, k := range hosts {
+		if k.Subject == sub {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *Harness) Provisioned() int64 {
 	h.T.Helper()
 	id := h.Create(h.Form())
@@ -551,7 +430,6 @@ func (h *Harness) Provisioned() int64 {
 	return id
 }
 
-// LastJob is the id of the newest job of a type.
 func (h *Harness) LastJob(typ string) int64 {
 	h.T.Helper()
 	var id int64
@@ -561,58 +439,6 @@ func (h *Harness) LastJob(typ string) int64 {
 	return id
 }
 
-// Unreachable makes SSH connections to the IP fail as refused (or work again).
-func (h *Harness) Unreachable(ip string, refused bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.refused == nil {
-		h.refused = map[string]bool{}
-	}
-	h.refused[ip] = refused
-}
-
-// BlockIP makes the stubbed proxy test fail (stall) through an IP, as from
-// home when Russia blocks it: a test aimed at the IP (a previous IP, the IP
-// a change moves to) or whose hostname the fake Cloudflare points there.
-func (h *Harness) BlockIP(ip string, blocked bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.blocked == nil {
-		h.blocked = map[string]bool{}
-	}
-	h.blocked[ip] = blocked
-}
-
-// RouteSSH sends SSH to ip to addr instead of the fake VPS ("" undoes it):
-// another machine answering at the IP.
-func (h *Harness) RouteSSH(ip, addr string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.routes == nil {
-		h.routes = map[string]string{}
-	}
-	h.routes[ip] = addr
-}
-
-// targetIP is where a proxy test goes: the address its options map the
-// endpoint to, else what the fake Cloudflare holds for its host. Called
-// with h.mu held.
-func (h *Harness) targetIP(e endpoint.Endpoint, o proxy.Options) string {
-	if to, ok := o.Resolve[net.JoinHostPort(e.Host, strconv.Itoa(e.Port))]; ok {
-		host, _, _ := net.SplitHostPort(to)
-		return host
-	}
-	for _, r := range h.CF.Records("proxier.test") {
-		if r.Name == e.Host {
-			return r.Content
-		}
-	}
-	return e.Host
-}
-
-// AddServer provisions another server on the same fake VPS under another
-// address (10.77.0.x reaches it too) and returns its id. The machine is
-// "reinstalled" first so root's password works again.
 func (h *Harness) AddServer(ip string) int64 {
 	h.T.Helper()
 	h.VPS.Unharden()

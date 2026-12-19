@@ -4,6 +4,7 @@
 package provision
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,47 +38,21 @@ import (
 // FormAddress is one additional address row of the new-server form.
 type FormAddress struct {
 	IP, Hostname string
-	// row is the row's place in the form, for the error of the check that
-	// runs again in the writing transaction.
-	row int
+	row          int
 }
 
 // Form is what the new-server form posts.
 type Form struct {
-	IP, RootPassword string
-	// SSHIP overrides the connection address only (e.g. a Tailscale IP).
-	// IP and Addresses remain the service addresses exposed to clients.
-	SSHIP   string
-	SSHPort int // 0 = 22
-	// AccessMode is how Proxier logs in: store.AccessPassword (root's password
-	// creates the proxier user) or store.AccessKey (Proxier's key is already
-	// in SSHUser's authorized_keys). "" takes the Settings → Servers default.
-	AccessMode string
-	// SSHUser is the account whose authorized_keys holds Proxier's key in key
-	// access; "" takes root.
-	SSHUser string
-	// Setup is store.SetupFull (hardening included) or store.SetupMinimal
-	// (prerequisites and Docker only); "" takes the Settings → Servers default.
-	Setup string
-	// Country is the ISO code the picker gave, or the text typed in it when
-	// that names no country (refused as such).
-	Country    string
-	TemplateID int64
-	Version    int // 0 = the template's default version
-	Params     map[string]string
-	Notes      string
-	// Hostname is the server's management and proxy hostname; "" takes the
-	// name the hostname pattern gives.
-	Hostname string
-	// CheckDNS asks the live summary to check a record the member manages.
-	// Create checks it too. SkipDNS disables both checks.
-	CheckDNS bool
-	// SkipDNS skips the form check and provisioning wait for a record the
-	// member manages. Certificate issuance and connection tests still run.
-	SkipDNS bool
-	// Addresses are the server's additional addresses: more IPs on the same
-	// machine, each with its own hostname. Proxier does not manage their DNS.
-	Addresses []FormAddress
+	IP, RootPassword, SSHIP string
+	SSHPort                 int
+	AccessMode, SSHUser     string
+	Setup, Country          string
+	TemplateID              int64
+	Version                 int
+	Params                  map[string]string
+	Notes, Hostname         string
+	CheckDNS, SkipDNS       bool
+	Addresses               []FormAddress
 }
 
 // Msg is a refusal: an i18n key and its arguments.
@@ -86,8 +61,7 @@ type Msg struct {
 	Args i18n.Args
 }
 
-// FieldErrors maps a form field ("ip", "param.letsencrypt_email") to why it
-// was refused. An operation that returns FieldErrors changed nothing.
+// FieldErrors maps a form field to why it was refused.
 type FieldErrors map[string]Msg
 
 func (fe FieldErrors) Error() string {
@@ -100,28 +74,15 @@ func (fe FieldErrors) Error() string {
 
 // Summary is what the live summary shows while the admin types.
 type Summary struct {
-	Name, ManagementHostname, ProxyHostname string
-	SSHIP                                   string
-	// DNSRecord is the record that will be written: "A <name> → <ip>, DNS only, TTL 60",
-	// or with ManualDNS the one the member creates: "A <name> → <ip>".
-	DNSRecord string
-	// ManualDNS: the hostname is in none of the Cloudflare zones, so the
-	// member creates its record by hand at their DNS provider.
-	ManualDNS bool
-	// DNSFound is what the check of a record made by hand found when it is
-	// in place ("ns1.example.net answered 203.0.113.10"); a record that is
-	// not is in Errors["dns"].
-	DNSFound string
-	// Addresses are the additional addresses as they will be stored:
-	// "203.0.113.25 → alt.example.com".
-	Addresses []string
-	Endpoints []string // display names
-	// Suggested is the IP's country, "" when unknown or not asked for.
-	Suggested string
-	Errors    FieldErrors
+	Name, ManagementHostname, ProxyHostname, SSHIP string
+	DNSRecord                                      string
+	ManualDNS                                      bool
+	DNSFound                                       string
+	Addresses, Endpoints                           []string
+	Suggested                                      string
+	Errors                                         FieldErrors
 }
 
-// geoTTL is how long a country lookup is kept per IP.
 const geoTTL = 10 * time.Minute
 
 type geoEntry struct {
@@ -134,22 +95,17 @@ type geoCache struct {
 	m  map[string]geoEntry
 }
 
-// checked is a validated form with what was looked up on the way.
 type checked struct {
-	form     Form
-	prefix   string // the first half of the name; "" until the country is valid
-	tpl      store.Template
-	version  int
-	files    map[string][]byte
-	man      *manifest.Manifest
-	number   int
-	hostname string
-	// manualDNS: a typed hostname in none of the Cloudflare zones; found is
-	// what its check found, when it ran and passed.
-	manualDNS bool
-	found     string
-	public    map[string]string // non-secret parameters, as stored
-	secret    map[string]string
+	form           Form
+	prefix         string
+	tpl            store.Template
+	version        int
+	man            *manifest.Manifest
+	number         int
+	hostname       string
+	manualDNS      bool
+	found          string
+	public, secret map[string]string
 }
 
 func fe(errs FieldErrors, field, key string, args ...any) {
@@ -163,54 +119,56 @@ func fe(errs FieldErrors, field, key string, args ...any) {
 	errs[field] = m
 }
 
-// sshUserRE is a portable account name: lower-case, no shell metacharacters,
-// because the account ends up in sshd's and install's command lines.
 var sshUserRE = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
 // ValidSSHUser reports whether user can be the account Proxier logs in as.
 func ValidSSHUser(user string) bool { return sshUserRE.MatchString(user) }
 
+// NormalizeHostname trims, lowercases, and drops any trailing dot.
+func NormalizeHostname(h string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func parseIPv4(raw string) (string, string) {
+	if raw == "" {
+		return "", "servers.err.ip_required"
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || !addr.Is4() || addr.Is4In6() {
+		return "", "servers.err.ip_v4"
+	}
+	return addr.String(), ""
+}
+
 // Defaults is what Settings → Servers starts a new server's form with.
 func (s *Service) Defaults(ctx context.Context) (access, setup string) {
-	access, err := s.Settings.Get(ctx, conf.DefaultAccessKey)
-	if err != nil || access != store.AccessKey {
-		access = store.AccessPassword
+	access, setup = store.AccessPassword, store.SetupFull
+	if v, err := s.Settings.Get(ctx, conf.DefaultAccessKey); err == nil && v == store.AccessKey {
+		access = store.AccessKey
 	}
-	setup, err = s.Settings.Get(ctx, conf.DefaultSetupKey)
-	if err != nil || setup != store.SetupMinimal {
-		setup = store.SetupFull
+	if v, err := s.Settings.Get(ctx, conf.DefaultSetupKey); err == nil && v == store.SetupMinimal {
+		setup = store.SetupMinimal
 	}
 	return access, setup
 }
 
-// check validates the form as far as the database and settings go, all at once.
-// withPassword is false for the live summary, which never sees the password.
 func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checked, FieldErrors) {
 	errs := FieldErrors{}
 	c := &checked{form: f}
-	if c.form.SSHPort == 0 {
-		c.form.SSHPort = 22
-	}
-	c.form.IP = strings.TrimSpace(f.IP)
-	c.form.SSHIP = strings.TrimSpace(f.SSHIP)
+	c.form.SSHPort = cmp.Or(f.SSHPort, 22)
+	c.form.IP, c.form.SSHIP = strings.TrimSpace(f.IP), strings.TrimSpace(f.SSHIP)
 	if c.form.SSHIP != "" {
-		ip, err := netip.ParseAddr(c.form.SSHIP)
-		if err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
+		if ip, err := netip.ParseAddr(c.form.SSHIP); err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
 			fe(errs, "ssh_ip", "servers.err.ssh_ip")
 		} else {
 			c.form.SSHIP = ip.Unmap().String()
 		}
 	}
-
-	// the address
-	addr, err := netip.ParseAddr(c.form.IP)
-	switch {
-	case c.form.IP == "":
-		fe(errs, "ip", "servers.err.ip_required")
-	case err != nil || !addr.Is4() || addr.Is4In6():
-		fe(errs, "ip", "servers.err.ip_v4")
-	default:
-		c.form.IP = addr.String()
+	ipOK := false
+	if norm, key := parseIPv4(c.form.IP); key != "" {
+		fe(errs, "ip", key)
+	} else {
+		c.form.IP, ipOK = norm, true
 		switch other, ok, qerr := store.HolderOfIP(ctx, s.DB.R, c.form.IP); {
 		case qerr != nil || !ok:
 		case other.Previous:
@@ -219,8 +177,6 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 			fe(errs, "ip", "servers.err.ip_used", "name", other.Name)
 		}
 	}
-	// The same IP is no separate SSH address: left empty, SSH follows the
-	// primary IP through an IP change instead of staying on the old one.
 	if c.form.SSHIP == c.form.IP {
 		c.form.SSHIP = ""
 	}
@@ -228,41 +184,24 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		fe(errs, "ssh_port", "servers.err.ssh_port")
 	}
 
-	// how Proxier gets in, and what provisioning does besides the stack
 	defAccess, defSetup := s.Defaults(ctx)
-	c.form.AccessMode = strings.TrimSpace(f.AccessMode)
-	if c.form.AccessMode == "" {
-		c.form.AccessMode = defAccess
-	}
-	switch c.form.AccessMode {
-	case store.AccessPassword, store.AccessKey:
-	default:
+	c.form.AccessMode = cmp.Or(strings.TrimSpace(f.AccessMode), defAccess)
+	if c.form.AccessMode != store.AccessPassword && c.form.AccessMode != store.AccessKey {
 		fe(errs, "access", "servers.err.access_unknown")
 	}
-	c.form.Setup = strings.TrimSpace(f.Setup)
-	if c.form.Setup == "" {
-		c.form.Setup = defSetup
-	}
-	switch c.form.Setup {
-	case store.SetupFull, store.SetupMinimal:
-	default:
+	c.form.Setup = cmp.Or(strings.TrimSpace(f.Setup), defSetup)
+	if c.form.Setup != store.SetupFull && c.form.Setup != store.SetupMinimal {
 		fe(errs, "setup", "servers.err.setup_unknown")
 	}
-	c.form.SSHUser = strings.TrimSpace(f.SSHUser)
 	if c.form.AccessMode == store.AccessKey {
-		if c.form.SSHUser == "" {
-			c.form.SSHUser = "root"
-		}
+		c.form.SSHUser = cmp.Or(strings.TrimSpace(f.SSHUser), "root")
 		if !ValidSSHUser(c.form.SSHUser) {
 			fe(errs, "ssh_user", "servers.err.ssh_user_invalid")
 		}
-		// Full setup turns root login off, and Proxier has no other account to
-		// log in as on a key-access server.
 		if c.form.SSHUser == "root" && c.form.Setup == store.SetupFull {
 			fe(errs, "setup", "servers.err.root_key_full_setup")
 		}
 	} else {
-		// The proxier user provisioning creates; the form's field is ignored.
 		c.form.SSHUser = remote.DeployUser
 	}
 	if c.form.AccessMode == store.AccessPassword && withPassword && f.RootPassword == "" {
@@ -272,7 +211,6 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		fe(errs, "notes", "servers.err.notes_long")
 	}
 
-	// the country
 	switch c.form.Country = strings.TrimSpace(f.Country); {
 	case c.form.Country == "":
 		fe(errs, "country", "servers.err.country_required")
@@ -282,62 +220,47 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		c.prefix = country.Prefix(c.form.Country)
 	}
 
-	// the template and its version
-	tpl, err := store.GetTemplate(ctx, s.DB.R, f.TemplateID)
-	switch {
+	switch tpl, err := store.GetTemplate(ctx, s.DB.R, f.TemplateID); {
 	case err != nil:
 		fe(errs, "template", "servers.err.template_missing")
 	case !tpl.ArchivedAt.IsZero():
 		fe(errs, "template", "servers.err.template_archived")
 	default:
-		c.tpl = tpl
-		c.version = f.Version
-		if c.version == 0 {
-			c.version = tpl.DefaultVersion
-		}
+		c.tpl, c.version = tpl, cmp.Or(f.Version, tpl.DefaultVersion)
 		if c.version == 0 {
 			fe(errs, "template", "servers.err.no_version")
 		} else if v, err := s.Templates.Version(ctx, tpl.ID, c.version); err != nil {
 			fe(errs, "version", "servers.err.version_missing", "version", c.version)
+		} else if m, fs := manifest.Parse(v.Files[manifest.Name]); m == nil || !(finding.Report{Findings: fs}).OK() {
+			fe(errs, "template", "servers.err.manifest_broken")
 		} else {
-			c.files = v.Files
-			m, fs := manifest.Parse(v.Files[manifest.Name])
-			if m == nil || !(finding.Report{Findings: fs}).OK() {
-				fe(errs, "template", "servers.err.manifest_broken")
-			} else {
-				c.man = m
-			}
+			c.man = m
+			c.public, c.secret = checkParams(m, f.Params, errs)
 		}
 	}
 
-	// parameters
-	if c.man != nil {
-		c.public, c.secret = checkParams(c.man, f.Params, errs)
-	}
+	s.checkHostnameAndDNS(ctx, c, f, ipOK, withPassword, errs)
+	return c, errs
+}
 
-	// the name, the hostname and Cloudflare
+func (s *Service) checkHostnameAndDNS(ctx context.Context, c *checked, f Form, ipOK, withPassword bool, errs FieldErrors) {
 	c.form.Hostname = NormalizeHostname(f.Hostname)
-	if c.form.Hostname != "" {
+	typed := c.form.Hostname != ""
+	if typed {
 		if render.ValidHostname(c.form.Hostname) != nil {
 			fe(errs, "hostname", "servers.err.hostname_invalid")
 		} else {
 			c.hostname = c.form.Hostname
 		}
 		if c.prefix != "" {
-			if n, err := store.NextNumber(ctx, s.DB.R, c.prefix); err == nil {
-				c.number = n
-			}
+			c.number, _ = store.NextNumber(ctx, s.DB.R, c.prefix)
 		}
 	} else {
 		pattern, perr := s.Settings.Get(ctx, conf.HostnamePatternKey)
 		if perr == nil && pattern == "" {
-			// Without a pattern no country gives a name, so this shows before
-			// one is picked.
 			fe(errs, "hostname", "servers.err.no_hostname_pattern")
-		}
-		if c.prefix != "" && perr == nil && pattern != "" {
-			n, err := store.NextNumber(ctx, s.DB.R, c.prefix)
-			if err == nil {
+		} else if c.prefix != "" && perr == nil {
+			if n, err := store.NextNumber(ctx, s.DB.R, c.prefix); err == nil {
 				c.number = n
 				if h, herr := render.Hostname(pattern, c.prefix, n); herr != nil {
 					fe(errs, "hostname", "servers.err.hostname_pattern")
@@ -348,18 +271,21 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		}
 	}
 	if c.hostname != "" {
-		// A pattern name held by the server of that very name is a create that
-		// committed meanwhile: Create takes the next number in its
-		// transaction, and checks again there.
-		name, ok, err := store.HolderOfHostname(ctx, s.DB.R, c.hostname)
-		if err == nil && ok && (c.form.Hostname != "" || name != fmt.Sprintf("%s-%d", c.prefix, c.number)) {
+		if name, ok, err := store.HolderOfHostname(ctx, s.DB.R, c.hostname); err == nil && ok && (typed || name != fmt.Sprintf("%s-%d", c.prefix, c.number)) {
 			fe(errs, "hostname", "servers.err.hostname_used", "host", c.hostname, "name", name)
 		}
-		s.checkRouting(ctx, c.hostname, errs)
+		if s.Routing != nil {
+			if g := s.Routing(); g != nil {
+				switch hits, err := g.Covering(ctx, []string{c.hostname}); {
+				case err != nil:
+					fe(errs, "routing", "servers.err.routing_check", "error", err.Error())
+				case len(hits) > 0:
+					r := hits[0]
+					fe(errs, "routing", "servers.err.routed", "host", r.Hostname, "domain", r.Domain, "service", r.Service, "list", r.List)
+				}
+			}
+		}
 	}
-	// A typed hostname outside the Cloudflare zones is the member's to point
-	// by hand; a pattern's name must be in one.
-	typed := c.form.Hostname != ""
 	token, terr := s.Settings.Get(ctx, cloudflare.TokenKey)
 	switch noCF := terr == nil && token == ""; {
 	case noCF && typed:
@@ -368,7 +294,7 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		fe(errs, "dns", "servers.err.no_cloudflare")
 	case c.hostname != "":
 		switch _, ok, err := s.DNS().Covers(ctx, c.hostname); {
-		case errors.Is(err, dns.ErrNotConfigured) && typed, err == nil && !ok && typed:
+		case (errors.Is(err, dns.ErrNotConfigured) || (err == nil && !ok)) && typed:
 			c.manualDNS = true
 		case errors.Is(err, dns.ErrNotConfigured):
 			fe(errs, "dns", "servers.err.no_cloudflare")
@@ -379,29 +305,18 @@ func (s *Service) check(ctx context.Context, f Form, withPassword bool) (*checke
 		}
 	}
 	c.form.Addresses = s.checkAddresses(ctx, f.Addresses, c.form.IP, c.hostname, errs)
-	if c.manualDNS && !f.SkipDNS && (withPassword || f.CheckDNS) && addr.Is4() && !addr.Is4In6() {
-		s.checkManualDNS(ctx, c, errs)
-	}
-	return c, errs
-}
-
-// checkManualDNS checks that the record made by hand points the hostname at
-// the IP, and only there.
-func (s *Service) checkManualDNS(ctx context.Context, c *checked, errs FieldErrors) {
-	found, err := s.Waiter().Check(ctx, c.hostname, c.form.IP)
-	switch {
-	case err != nil:
-		fe(errs, "dns", "servers.err.dns_manual_check", "host", c.hostname, "error", err.Error())
-	case !found.OK:
-		fe(errs, "dns", "servers.err.dns_manual_missing", "host", c.hostname, "ip", c.form.IP, "said", found.Said)
-	default:
-		c.found = found.Said
+	if c.manualDNS && !f.SkipDNS && (withPassword || f.CheckDNS) && ipOK {
+		switch found, err := s.Waiter().Check(ctx, c.hostname, c.form.IP); {
+		case err != nil:
+			fe(errs, "dns", "servers.err.dns_manual_check", "host", c.hostname, "error", err.Error())
+		case !found.OK:
+			fe(errs, "dns", "servers.err.dns_manual_missing", "host", c.hostname, "ip", c.form.IP, "said", found.Said)
+		default:
+			c.found = found.Said
+		}
 	}
 }
 
-// checkAddresses validates the additional address rows and returns the ones
-// to store. A row with both fields empty is left out; a half-filled one is a
-// refusal. Proxier does not manage their DNS, so no record is looked up.
 func (s *Service) checkAddresses(ctx context.Context, rows []FormAddress, primaryIP, primaryHost string, errs FieldErrors) []FormAddress {
 	out := make([]FormAddress, 0, len(rows))
 	used := NewAddressSet(primaryIP, primaryHost)
@@ -419,7 +334,6 @@ func (s *Service) checkAddresses(ctx context.Context, rows []FormAddress, primar
 	return out
 }
 
-// rowFieldErrors copies a row's refusals under the form's per-row field names.
 func rowFieldErrors(errs FieldErrors, row int, rowErrs FieldErrors) {
 	if m, bad := rowErrs["ip"]; bad {
 		errs[fmt.Sprintf("addr_ip_%d", row)] = m
@@ -429,35 +343,6 @@ func rowFieldErrors(errs FieldErrors, row int, rowErrs FieldErrors) {
 	}
 }
 
-// NormalizeHostname is the hostname as typed in the form, trimmed and in
-// lower case, without the root's trailing dot.
-func NormalizeHostname(h string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
-}
-
-// checkRouting refuses a hostname a routing list covers: the router would send
-// Proxier's checks of the server, and its own connection to it, into the
-// tunnel (docs/processes/routing/routing-lists.md#rules).
-func (s *Service) checkRouting(ctx context.Context, hostname string, errs FieldErrors) {
-	if s.Routing == nil {
-		return
-	}
-	g := s.Routing()
-	if g == nil {
-		return
-	}
-	hits, err := g.Covering(ctx, []string{hostname})
-	switch {
-	case err != nil:
-		fe(errs, "routing", "servers.err.routing_check", "error", err.Error())
-	case len(hits) > 0:
-		r := hits[0]
-		fe(errs, "routing", "servers.err.routed", "host", r.Hostname, "domain", r.Domain, "service", r.Service, "list", r.List)
-	}
-}
-
-// checkParams validates each declared parameter and splits the values into the
-// stored public ones and the sealed secret ones. Undeclared values are dropped.
 func checkParams(m *manifest.Manifest, given map[string]string, errs FieldErrors) (public, secret map[string]string) {
 	public, secret = map[string]string{}, map[string]string{}
 	for _, p := range m.Parameters {
@@ -472,7 +357,7 @@ func checkParams(m *manifest.Manifest, given map[string]string, errs FieldErrors
 			}
 			continue
 		}
-		if key := paramProblem(p, raw); key != "" {
+		if key := render.ParamProblem(p, raw); key != "" {
 			fe(errs, field, key, "label", p.Label)
 			continue
 		}
@@ -485,19 +370,10 @@ func checkParams(m *manifest.Manifest, given map[string]string, errs FieldErrors
 	return public, secret
 }
 
-// paramProblem returns the i18n key of why raw is not a valid value of p.
-func paramProblem(p manifest.Parameter, raw string) string { return render.ParamProblem(p, raw) }
-
-// Summarize is the live summary: what Create would make, with the form errors
-// that need no network. It never needs the root password. When suggest is
-// true it also looks up the IP's country (Suggested), for a picker the admin
-// hasn't chosen in.
+// Summarize is the live summary shown while the admin types.
 func (s *Service) Summarize(ctx context.Context, f Form, suggest bool) Summary {
 	c, errs := s.check(ctx, f, false)
-	sum := Summary{Errors: errs}
-	// Blank when SSH goes to the server's IP: the summary shows the row only
-	// for a different address.
-	sum.SSHIP = c.form.SSHIP
+	sum := Summary{SSHIP: c.form.SSHIP, Errors: errs}
 	if suggest {
 		if cc := s.country(ctx, c.form.IP); country.Valid(cc) {
 			sum.Suggested = cc
@@ -517,33 +393,26 @@ func (s *Service) Summarize(ctx context.Context, f Form, suggest bool) Summary {
 		sum.Addresses = append(sum.Addresses, a.IP+" → "+a.Hostname)
 	}
 	if c.man != nil {
-		// Endpoints bound to addresses the server will not have are left out.
-		n := 0
+		var keys []string
 		for _, e := range c.man.Endpoints {
 			if e.Address == 0 || e.Address <= 1+len(c.form.Addresses) {
-				n++
+				keys = append(keys, e.Key)
 			}
 		}
-		many := n > 1
-		for _, e := range c.man.Endpoints {
-			if e.Address > 0 && e.Address > 1+len(c.form.Addresses) {
-				continue
-			}
-			sum.Endpoints = append(sum.Endpoints, endpoint.DisplayName(flagOf(c.form.Country), shownName(c.form.Country), c.number, e.Key, many))
+		for _, k := range keys {
+			sum.Endpoints = append(sum.Endpoints, endpoint.DisplayName(country.Flag(c.form.Country), country.Name(c.form.Country, "en"), c.number, k, len(keys) > 1))
 		}
 	}
 	return sum
 }
 
-// country looks the IP's country up, remembering the answer for ten minutes.
-// The lookup is only a suggestion, so a failure is an empty answer.
 func (s *Service) country(ctx context.Context, ip string) string {
 	if _, err := netip.ParseAddr(ip); err != nil {
 		return ""
 	}
 	g := &s.geo
 	g.mu.Lock()
-	if e, ok := g.m[ip]; ok && s.now().Sub(e.at) < geoTTL {
+	if e, ok := g.m[ip]; ok && s.Now().Sub(e.at) < geoTTL {
 		g.mu.Unlock()
 		return e.country
 	}
@@ -557,20 +426,16 @@ func (s *Service) country(ctx context.Context, ip string) string {
 	if g.m == nil {
 		g.m = map[string]geoEntry{}
 	}
-	g.m[ip] = geoEntry{country: cc, at: s.now()}
+	g.m[ip] = geoEntry{country: cc, at: s.Now()}
 	g.mu.Unlock()
 	return cc
 }
 
-// jobPayload is the payload of servers.provision. Never secrets.
 type jobPayload struct {
-	ServerID     int64 `json:"server_id"`
-	OverwriteDNS bool  `json:"overwrite_dns,omitempty"`
-	// SkipDNS skips the DNS step of a record made by hand: the member checks
-	// the record themselves.
-	SkipDNS bool `json:"skip_dns,omitempty"`
-	// ProxyTest holds the smoke test's timings per endpoint, for the activation.
-	ProxyTest map[string]proxyTiming `json:"proxy_test,omitempty"`
+	ServerID     int64                  `json:"server_id"`
+	OverwriteDNS bool                   `json:"overwrite_dns,omitempty"`
+	SkipDNS      bool                   `json:"skip_dns,omitempty"`
+	ProxyTest    map[string]proxyTiming `json:"proxy_test,omitempty"`
 }
 
 type proxyTiming struct {
@@ -578,10 +443,7 @@ type proxyTiming struct {
 	Kbps        int `json:"kbps"`
 }
 
-// Create checks the form, reserves the server's name, stores the server and
-// its parameters, queues the provisioning job with the root password as a job
-// secret, and records server.created, all in one transaction. FieldErrors
-// means nothing was created.
+// Create validates the form, stores the server, queues provisioning, and records server.created.
 func (s *Service) Create(ctx context.Context, f Form, actor string) (int64, error) {
 	c, errs := s.check(ctx, f, true)
 	if len(errs) > 0 {
@@ -589,8 +451,6 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (int64, erro
 	}
 	var id int64
 	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		// The number is taken here, in the writing transaction: two creates at
-		// once get nl-2 and nl-3, never the same.
 		number, err := store.NextNumber(ctx, tx, c.prefix)
 		if err != nil {
 			return err
@@ -605,27 +465,24 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (int64, erro
 				return err
 			}
 		}
-		// Checked again here: two creates at once must not share a hostname.
-		switch name, ok, err := store.HolderOfHostname(ctx, tx, host); {
-		case err != nil:
+		if name, ok, err := store.HolderOfHostname(ctx, tx, host); err != nil {
 			return err
-		case ok:
+		} else if ok {
 			return FieldErrors{"hostname": {Key: "servers.err.hostname_used", Args: i18n.Args{"host": host, "name": name}}}
 		}
+		now := db.At(s.Now())
 		id, err = store.InsertServer(ctx, tx, store.NewServer{
 			Country: c.form.Country, Number: number, Name: fmt.Sprintf("%s-%d", c.prefix, number), IP: c.form.IP, SSHPort: c.form.SSHPort,
 			AccessMode: c.form.AccessMode, SSHUser: c.form.SSHUser, Setup: c.form.Setup, SSHIP: c.form.SSHIP,
 			ManagementHostname: host, ProxyHostname: host, TemplateID: c.tpl.ID, TemplateVersion: c.version,
 			Params: marshalStrings(c.public), Notes: f.Notes, ManualDNS: c.manualDNS,
-		}, db.At(s.Now()), func(id int64) []byte { return sealed.SealParams(s.Vault, id, c.secret) })
+		}, now, func(id int64) []byte { return sealed.SealParams(s.Vault, id, c.secret) })
 		if errors.Is(err, store.ErrIPInUse) {
 			return FieldErrors{"ip": {Key: "servers.err.ip_used", Args: i18n.Args{"name": "?"}}}
 		}
 		if err != nil {
 			return err
 		}
-		// Checked again here, where no other create can slip in between the
-		// check and the insert; the form's check only gives early field errors.
 		used := NewAddressSet(c.form.IP, host)
 		for _, a := range c.form.Addresses {
 			if _, _, rowErrs := CheckAddress(ctx, tx, id, used, a.IP, a.Hostname); len(rowErrs) > 0 {
@@ -633,7 +490,7 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (int64, erro
 				rowFieldErrors(out, a.row, rowErrs)
 				return out
 			}
-			if _, err := store.InsertAddress(ctx, tx, id, a.IP, a.Hostname, db.At(s.Now())); err != nil {
+			if _, err := store.InsertAddress(ctx, tx, id, a.IP, a.Hostname, now); err != nil {
 				return err
 			}
 		}
@@ -660,4 +517,88 @@ func (s *Service) Create(ctx context.Context, f Form, actor string) (int64, erro
 	}
 	s.Jobs.Kick()
 	return id, nil
+}
+
+// --- addresses
+
+// RenderAddresses is the primary address followed by the additional ones.
+func RenderAddresses(srv store.Server, extra []store.Address) []render.Address {
+	out := make([]render.Address, 0, 1+len(extra))
+	out = append(out, render.Address{IP: srv.IP, Hostname: srv.ProxyHostname, Number: 1, Primary: true})
+	for _, a := range extra {
+		out = append(out, render.Address{IP: a.IP, Hostname: a.Hostname, Number: a.Position})
+	}
+	return out
+}
+
+// AddressSet tracks IPs and hostnames already claimed within one server.
+type AddressSet struct{ IPs, Hosts map[string]bool }
+
+// NewAddressSet starts a set with a server's primary IP and hostnames.
+func NewAddressSet(primaryIP string, hosts ...string) *AddressSet {
+	a := &AddressSet{IPs: map[string]bool{}, Hosts: map[string]bool{}}
+	if _, err := netip.ParseAddr(primaryIP); err == nil {
+		a.IPs[primaryIP] = true
+	}
+	for _, h := range hosts {
+		if h != "" {
+			a.Hosts[h] = true
+		}
+	}
+	return a
+}
+
+// CheckAddress validates one additional address and returns it normalised.
+func CheckAddress(ctx context.Context, q sqlx.QueryerContext, selfID int64, used *AddressSet, ip, host string) (nip, nhost string, errs FieldErrors) {
+	errs = FieldErrors{}
+	nip, nhost = ip, NormalizeHostname(host)
+	if norm, key := parseIPv4(ip); key != "" {
+		fe(errs, "ip", key)
+	} else {
+		nip = norm
+		if used.IPs[nip] {
+			fe(errs, "ip", "servers.err.addr_ip_dup", "ip", nip)
+		} else {
+			holder, taken, err := store.HolderOfIP(ctx, q, nip)
+			if err == nil && !taken {
+				if name, ok, aerr := store.AddressHolder(ctx, q, nip); aerr != nil {
+					err = aerr
+				} else if ok {
+					holder, taken = store.IPHolder{Name: name}, true
+				}
+			}
+			switch {
+			case err != nil:
+				fe(errs, "ip", "servers.err.addr_check", "error", err.Error())
+			case taken && selfID != 0 && holder.ServerID == selfID:
+				fe(errs, "ip", "servers.err.addr_ip_dup", "ip", nip)
+			case taken:
+				fe(errs, "ip", "servers.err.addr_ip_used", "name", holder.Name)
+			default:
+				used.IPs[nip] = true
+			}
+		}
+	}
+	switch {
+	case nhost == "":
+		fe(errs, "hostname", "servers.err.hostname_required")
+	case render.ValidHostname(nhost) != nil:
+		fe(errs, "hostname", "servers.err.hostname_invalid")
+	case used.Hosts[nhost]:
+		fe(errs, "hostname", "servers.err.addr_host_dup", "host", nhost)
+	default:
+		name, taken, err := store.HolderOfHostname(ctx, q, nhost)
+		if err == nil && !taken {
+			name, taken, err = store.AddressHostnameHolder(ctx, q, nhost)
+		}
+		switch {
+		case err != nil:
+			fe(errs, "hostname", "servers.err.addr_check", "error", err.Error())
+		case taken:
+			fe(errs, "hostname", "servers.err.addr_host_used", "name", name)
+		default:
+			used.Hosts[nhost] = true
+		}
+	}
+	return nip, nhost, errs
 }

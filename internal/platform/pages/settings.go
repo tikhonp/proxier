@@ -5,44 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
-	"strconv"
 
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/platform/auth"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/settings"
-	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-func (h *handler) sortedPages() []ui.SettingsPage {
-	out := append([]ui.SettingsPage(nil), h.SettingsPages...)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
-	return out
-}
-
-// sectionValues reads the current values of a section; submitted overrides
-// them (a refused save shows what was typed).
 func (h *handler) sectionValues(ctx context.Context, name string, submitted map[string]string) ([]settings.Value, settings.Section, error) {
-	var sec settings.Section
-	for _, s := range h.Settings.Sections() {
-		if s.Name == name {
-			sec = s
-		}
-	}
-	vals := make([]settings.Value, 0, len(sec.Fields))
-	for _, f := range sec.Fields {
-		v, err := h.Settings.Lookup(ctx, f.Key)
-		if err != nil {
-			return nil, sec, err
-		}
-		if raw, ok := submitted[f.Key]; ok && f.Kind != settings.Secret {
-			v.Value = raw
-		}
-		vals = append(vals, v)
-	}
-	return vals, sec, nil
+	sec, _ := web.FindSection(h.Settings, name)
+	vals, err := web.LoadSectionValues(ctx, h.Settings, sec, submitted)
+	return vals, sec, err
 }
 
 func (h *handler) submitted(c *echo.Context, sec settings.Section) map[string]string {
@@ -56,18 +30,32 @@ func (h *handler) submitted(c *echo.Context, sec settings.Section) map[string]st
 	return out
 }
 
+func (h *handler) saveSection(c *echo.Context, name, redirect string, onErr func(map[string]string, settings.FieldErrors) error) error {
+	ctx := c.Request().Context()
+	sec, _ := web.FindSection(h.Settings, name)
+	values := h.submitted(c, sec)
+	if err := h.Settings.Set(ctx, web.ActorOf(c), name, values); err != nil {
+		var fe settings.FieldErrors
+		if errors.As(err, &fe) {
+			return onErr(values, fe)
+		}
+		return err
+	}
+	return web.Redirect(c, redirect)
+}
+
 func (h *handler) generalPage(c *echo.Context) error {
 	return h.renderGeneral(c, http.StatusOK, nil, nil, c.QueryParam("saved") == "1")
 }
 
-// setLanguage changes the member's own language. Settings → General is the
-// only place that changes it: the header and the : pop-up have no switch.
+// setLanguage changes the member's own language.
 func (h *handler) setLanguage(c *echo.Context) error {
 	l := i18n.Lang(c.FormValue("lang"))
 	if !l.Valid() {
-		return echo.NewHTTPError(400, "unknown language")
+		return echo.NewHTTPError(http.StatusBadRequest, "unknown language")
 	}
-	if err := h.Auth.SetLanguage(c.Request().Context(), web.FromContext(c.Request().Context()).Member.ID, l); err != nil {
+	ctx := c.Request().Context()
+	if err := h.Auth.SetLanguage(ctx, web.FromContext(ctx).Member.ID, l); err != nil {
 		return err
 	}
 	return web.Redirect(c, "/settings/general?language=saved")
@@ -81,39 +69,21 @@ func (h *handler) renderGeneral(c *echo.Context, status int, submitted map[strin
 	}
 	s := h.shell(c, i18n.T(ctx, "settings.general"), "/settings")
 	lang := generalLang{Current: s.Lang, Saved: c.QueryParam("language") == "saved"}
-	return web.Render(c, status, generalPage(s, h.sortedPages(), sec, vals, errs, saved, h.Cfg.BaseURL.String(), lang))
+	return web.Render(c, status, generalPage(s, h.SettingsPages, sec, vals, errs, saved, h.Cfg.BaseURL.String(), lang))
 }
 
 func (h *handler) generalSave(c *echo.Context) error {
-	ctx := c.Request().Context()
-	var sec settings.Section
-	for _, s := range h.Settings.Sections() {
-		if s.Name == "general" {
-			sec = s
-		}
-	}
-	values := h.submitted(c, sec)
-	if err := h.Settings.Set(ctx, web.Actor(ctx), "general", values); err != nil {
-		if fe, ok := err.(settings.FieldErrors); ok {
-			return h.renderGeneral(c, http.StatusUnprocessableEntity, values, fe, false)
-		}
-		return err
-	}
-	return web.Redirect(c, "/settings/general?saved=1")
+	return h.saveSection(c, "general", "/settings/general?saved=1", func(v map[string]string, fe settings.FieldErrors) error {
+		return h.renderGeneral(c, http.StatusUnprocessableEntity, v, fe, false)
+	})
 }
 
-// securityView is everything the Security page can show at once.
 type securityView struct {
-	PasswordErr  string // i18n key, "" none
-	PasswordDone bool
-	LockoutErrs  settings.FieldErrors
-	LockoutVals  map[string]string
-	LockoutSaved bool
-	TOTPSetup    *auth.TOTPSetup
-	TOTPErr      string // i18n key
-	TOTPDone     string
-	PasskeyErr   string // i18n key
-	PasskeyDone  string
+	PasswordErr, TOTPErr, TOTPDone, PasskeyErr, PasskeyDone string
+	PasswordDone, LockoutSaved                              bool
+	LockoutErrs                                             settings.FieldErrors
+	LockoutVals                                             map[string]string
+	TOTPSetup                                               *auth.TOTPSetup
 }
 
 func (h *handler) securityPage(c *echo.Context) error {
@@ -161,75 +131,73 @@ func (h *handler) renderSecurity(c *echo.Context, status int, v securityView) er
 		TOTPOn: totpOn, TOTPSetup: v.TOTPSetup, TOTPErr: v.TOTPErr, TOTPDone: v.TOTPDone,
 		PasskeysOn: h.Auth.PasskeysOn(), Passkeys: passkeys, PasskeyErr: v.PasskeyErr, PasskeyDone: v.PasskeyDone,
 	}
-	return web.Render(c, status, securityPage(s, h.sortedPages(), view))
+	return web.Render(c, status, securityPage(s, h.SettingsPages, view))
+}
+
+func passwordErrKey(err error) string {
+	switch {
+	case errors.Is(err, auth.ErrWrongCredentials):
+		return "settings.password.wrong"
+	case errors.Is(err, auth.ErrPasswordTooShort):
+		return "settings.password.short"
+	case errors.Is(err, auth.ErrPasswordTooLong):
+		return "settings.password.long"
+	}
+	return ""
+}
+
+func (h *handler) failSecurity(c *echo.Context, v securityView) error {
+	return h.renderSecurity(c, http.StatusUnprocessableEntity, v)
 }
 
 func (h *handler) changePassword(c *echo.Context) error {
 	ctx := c.Request().Context()
 	old, pw, again := c.FormValue("old"), c.FormValue("new"), c.FormValue("again")
-	fail := func(key string) error {
-		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{PasswordErr: key})
-	}
 	if pw != again {
-		return fail("settings.password.mismatch")
+		return h.failSecurity(c, securityView{PasswordErr: "settings.password.mismatch"})
 	}
 	err := h.Auth.ChangePassword(ctx, *web.FromContext(ctx).Session, old, pw)
-	switch err {
-	case nil:
+	if err == nil {
 		return web.Redirect(c, "/settings/security?password=changed")
-	case auth.ErrWrongCredentials:
-		return fail("settings.password.wrong")
-	case auth.ErrPasswordTooShort:
-		return fail("settings.password.short")
-	case auth.ErrPasswordTooLong:
-		return fail("settings.password.long")
+	}
+	if key := passwordErrKey(err); key != "" {
+		return h.failSecurity(c, securityView{PasswordErr: key})
 	}
 	return err
 }
 
 func (h *handler) saveLockout(c *echo.Context) error {
-	ctx := c.Request().Context()
-	var sec settings.Section
-	for _, s := range h.Settings.Sections() {
-		if s.Name == "security" {
-			sec = s
-		}
-	}
-	values := h.submitted(c, sec)
-	if err := h.Settings.Set(ctx, web.Actor(ctx), "security", values); err != nil {
-		if fe, ok := err.(settings.FieldErrors); ok {
-			return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{LockoutErrs: fe, LockoutVals: values})
-		}
-		return err
-	}
-	return web.Redirect(c, "/settings/security?saved=1")
+	return h.saveSection(c, "security", "/settings/security?saved=1", func(v map[string]string, fe settings.FieldErrors) error {
+		return h.failSecurity(c, securityView{LockoutErrs: fe, LockoutVals: v})
+	})
 }
 
 func (h *handler) signOutSession(c *echo.Context) error {
-	ctx := c.Request().Context()
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	id, err := web.ParamID(c, "id")
 	if err != nil {
-		return echo.ErrNotFound
-	}
-	q := web.FromContext(ctx)
-	if q.Session.ID == id {
-		if err := h.Auth.SignOut(ctx, q.Member.ID, id, "self"); err != nil {
-			return err
-		}
-		web.ClearSessionCookie(c, h.cookieSecure())
-		return web.Redirect(c, "/login")
-	}
-	if err := h.Auth.SignOut(ctx, q.Member.ID, id, "settings"); err != nil {
 		return err
 	}
-	return web.Redirect(c, "/settings/security")
+	ctx := c.Request().Context()
+	q := web.FromContext(ctx)
+	reason, next := "settings", "/settings/security"
+	if q.Session.ID == id {
+		reason, next = "self", "/login"
+	}
+	if err := h.Auth.SignOut(ctx, q.Member.ID, id, reason); err != nil {
+		return err
+	}
+	if q.Session.ID == id {
+		web.ClearSessionCookie(c, h.secure)
+	}
+	return web.Redirect(c, next)
 }
 
 func (h *handler) signOutEverywhere(c *echo.Context) error {
-	if _, err := h.Auth.SignOutEverywhere(c.Request().Context(), web.FromContext(c.Request().Context()).Member.ID); err != nil {
+	ctx := c.Request().Context()
+	if _, err := h.Auth.SignOutEverywhere(ctx, web.FromContext(ctx).Member.ID); err != nil {
 		return err
 	}
-	web.ClearSessionCookie(c, h.cookieSecure())
+	web.ClearSessionCookie(c, h.secure)
 	return web.Redirect(c, "/login")
 }
 
@@ -238,7 +206,7 @@ func (h *handler) totpSetup(c *echo.Context) error {
 	setup, err := h.Auth.BeginTOTP(ctx, *web.FromContext(ctx).Session, c.FormValue("password"))
 	switch {
 	case errors.Is(err, auth.ErrWrongCredentials):
-		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{TOTPErr: "settings.password.wrong"})
+		return h.failSecurity(c, securityView{TOTPErr: "settings.password.wrong"})
 	case errors.Is(err, auth.ErrTOTPOn):
 		return web.Redirect(c, "/settings/security")
 	case err != nil:
@@ -255,13 +223,12 @@ func (h *handler) totpEnable(c *echo.Context) error {
 	case err == nil:
 		return web.Redirect(c, "/settings/security?totp=on")
 	case errors.Is(err, auth.ErrWrongCode):
-		setup, rerr := h.Auth.ResumeTOTP(ctx, session, token)
-		if rerr != nil {
-			return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{TOTPErr: "settings.totp.expired"})
+		if setup, rerr := h.Auth.ResumeTOTP(ctx, session, token); rerr == nil {
+			return h.failSecurity(c, securityView{TOTPSetup: &setup, TOTPErr: "settings.totp.wrong"})
 		}
-		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{TOTPSetup: &setup, TOTPErr: "settings.totp.wrong"})
+		return h.failSecurity(c, securityView{TOTPErr: "settings.totp.expired"})
 	case errors.Is(err, auth.ErrSetupExpired), errors.Is(err, auth.ErrSetupInvalid):
-		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{TOTPErr: "settings.totp.expired"})
+		return h.failSecurity(c, securityView{TOTPErr: "settings.totp.expired"})
 	case errors.Is(err, auth.ErrTOTPOn):
 		return web.Redirect(c, "/settings/security")
 	}
@@ -269,20 +236,19 @@ func (h *handler) totpEnable(c *echo.Context) error {
 }
 
 func (h *handler) totpDisable(c *echo.Context) error {
-	err := h.Auth.DisableTOTP(c.Request().Context(), web.FromContext(c.Request().Context()).Member.ID, c.FormValue("password"))
-	switch {
+	ctx := c.Request().Context()
+	switch err := h.Auth.DisableTOTP(ctx, web.FromContext(ctx).Member.ID, c.FormValue("password")); {
 	case err == nil:
 		return web.Redirect(c, "/settings/security?totp=off")
 	case errors.Is(err, auth.ErrWrongCredentials):
-		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{TOTPErr: "settings.password.wrong"})
+		return h.failSecurity(c, securityView{TOTPErr: "settings.password.wrong"})
 	case errors.Is(err, auth.ErrTOTPOff):
 		return web.Redirect(c, "/settings/security")
+	default:
+		return err
 	}
-	return err
 }
 
-// passkeyOptions starts adding a passkey: the script posts the form here and
-// hands the options to navigator.credentials.create.
 func (h *handler) passkeyOptions(c *echo.Context) error {
 	ctx := c.Request().Context()
 	opts, token, err := h.Auth.BeginPasskey(ctx, *web.FromContext(ctx).Session, c.FormValue("name"), c.FormValue("password"))
@@ -291,10 +257,8 @@ func (h *handler) passkeyOptions(c *echo.Context) error {
 		return passkeyError(c, http.StatusUnprocessableEntity, "settings.password.wrong")
 	case errors.Is(err, auth.ErrPasskeyName):
 		return passkeyError(c, http.StatusUnprocessableEntity, "settings.passkeys.bad_name")
-	case errors.Is(err, auth.ErrPasskeysOff):
-		return echo.ErrNotFound
 	case err != nil:
-		return err
+		return web.NotFound(err, auth.ErrPasskeysOff)
 	}
 	return c.JSON(http.StatusOK, map[string]any{"token": token, "options": json.RawMessage(opts)})
 }
@@ -305,33 +269,31 @@ func (h *handler) passkeyAdd(c *echo.Context) error {
 	if err != nil {
 		return passkeyError(c, http.StatusBadRequest, "auth.passkey.rejected")
 	}
-	err = h.Auth.FinishPasskey(ctx, *web.FromContext(ctx).Session, a.Token, a.Credential)
-	switch {
+	switch err = h.Auth.FinishPasskey(ctx, *web.FromContext(ctx).Session, a.Token, a.Credential); {
 	case errors.Is(err, auth.ErrCeremonyExpired):
 		return passkeyError(c, http.StatusConflict, "auth.passkey.expired")
 	case errors.Is(err, auth.ErrPasskeyRejected):
 		return passkeyError(c, http.StatusUnprocessableEntity, "auth.passkey.rejected")
-	case errors.Is(err, auth.ErrPasskeysOff):
-		return echo.ErrNotFound
 	case err != nil:
-		return err
+		return web.NotFound(err, auth.ErrPasskeysOff)
 	}
 	return c.JSON(http.StatusOK, map[string]string{"redirect": "/settings/security?passkey=added"})
 }
 
 func (h *handler) passkeyRemove(c *echo.Context) error {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	id, err := web.ParamID(c, "id")
 	if err != nil {
-		return echo.ErrNotFound
+		return err
 	}
-	err = h.Auth.RemovePasskey(c.Request().Context(), web.FromContext(c.Request().Context()).Member.ID, id, c.FormValue("password"))
-	switch {
+	ctx := c.Request().Context()
+	switch err = h.Auth.RemovePasskey(ctx, web.FromContext(ctx).Member.ID, id, c.FormValue("password")); {
 	case err == nil:
 		return web.Redirect(c, "/settings/security?passkey=removed")
 	case errors.Is(err, auth.ErrWrongCredentials):
 		return h.renderSecurity(c, http.StatusUnprocessableEntity, securityView{PasskeyErr: "settings.password.wrong"})
 	case errors.Is(err, auth.ErrNoPasskey):
 		return h.renderSecurity(c, http.StatusNotFound, securityView{PasskeyErr: "settings.passkeys.gone"})
+	default:
+		return err
 	}
-	return err
 }

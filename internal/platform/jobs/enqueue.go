@@ -3,7 +3,6 @@ package jobs
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,11 +10,54 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/platform/db"
+	"github.com/tikhonp/proxier/internal/platform/events"
 )
 
-// Enqueue inserts a job inside tx, the caller's write transaction, so a change
-// and the job it causes commit together. A request whose coalescing key
-// matches a queued job that has never started merges into it instead.
+type jobSpec struct {
+	queue         Queue
+	typ           string
+	resourceKey   string
+	coalescingKey string
+	subject       events.Subject
+	payload       json.RawMessage
+	quiet         bool
+	maxAttempts   int
+	runAfter      db.Time
+	createdBy     string
+	retryOf       int64
+}
+
+func (s *System) insertJob(ctx context.Context, tx *sqlx.Tx, sp jobSpec, secrets map[string]string, steps []Step, carried map[string]bool) (int64, error) {
+	id, err := db.Insert(ctx, tx, `
+		INSERT INTO jobs (queue, type, resource_key, coalescing_key, subject_type, subject_id, state, payload,
+			quiet, max_attempts, run_after, created_by, retry_of, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`,
+		sp.queue, sp.typ, sp.resourceKey, sp.coalescingKey, sp.subject.Type, sp.subject.ID, string(sp.payload),
+		sp.quiet, sp.maxAttempts, sp.runAfter, sp.createdBy, db.Nullable(sp.retryOf), s.now())
+	if err != nil {
+		return 0, err
+	}
+	if blob, err := s.sealSecrets(id, secrets); err != nil {
+		return 0, err
+	} else if blob != nil {
+		if err := db.Exec(ctx, tx, `UPDATE jobs SET secrets = ? WHERE id = ?`, blob, id); err != nil {
+			return 0, err
+		}
+	}
+	for i, st := range steps {
+		state, from := "pending", any(nil)
+		if carried[st.Name] {
+			state, from = "succeeded", sp.retryOf
+		}
+		if err := db.Exec(ctx, tx, `INSERT INTO job_steps (job_id, idx, name, state, carried_from) VALUES (?, ?, ?, ?, ?)`,
+			id, i, st.Name, state, from); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
+// Enqueue inserts a job inside tx, merging into an unstarted queued job with the same CoalescingKey.
 func (s *System) Enqueue(ctx context.Context, tx *sqlx.Tx, r Request) (Enqueued, error) {
 	t, ok := s.typeOf(r.Type)
 	if !ok {
@@ -31,82 +73,49 @@ func (s *System) Enqueue(ctx context.Context, tx *sqlx.Tx, r Request) (Enqueued,
 	if len(payload) > MaxPayload {
 		return Enqueued{}, ErrPayloadTooLarge
 	}
-
 	if r.SkipIfBusy && r.ResourceKey != "" {
-		var n int
-		if err := tx.GetContext(ctx, &n, `
-			SELECT count(*) FROM jobs WHERE resource_key = ? AND state IN ('running', 'queued', 'interrupted')`,
-			r.ResourceKey); err != nil {
+		if busy, err := db.Exists(ctx, tx, `SELECT count(*) FROM jobs WHERE resource_key = ? AND state IN ('running', 'queued', 'interrupted')`, r.ResourceKey); err != nil {
 			return Enqueued{}, err
-		}
-		if n > 0 {
+		} else if busy {
 			return Enqueued{}, ErrSkipped
 		}
 	}
-
 	runAfter := db.At(s.Now().Add(r.Delay))
 	if r.CoalescingKey != "" {
-		var q struct {
+		q, found, err := db.GetOpt[struct {
 			ID       int64   `db:"id"`
 			Payload  string  `db:"payload"`
 			Secrets  []byte  `db:"secrets"`
 			RunAfter db.Time `db:"run_after"`
-		}
-		err := tx.GetContext(ctx, &q, `
-			SELECT id, payload, secrets, run_after FROM jobs
-			WHERE type = ? AND coalescing_key = ? AND state = 'queued' AND attempt = 0`, r.Type, r.CoalescingKey)
-		if err == nil {
-			return s.merge(ctx, tx, t, r, payload, runAfter, q.ID, q.Payload, q.Secrets, q.RunAfter)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		}](ctx, tx, `SELECT id, payload, secrets, run_after FROM jobs WHERE type = ? AND coalescing_key = ? AND state = 'queued' AND attempt = 0`, r.Type, r.CoalescingKey)
+		if err != nil {
 			return Enqueued{}, err
 		}
+		if found {
+			return s.merge(ctx, tx, t, r, payload, runAfter, q.ID, q.Payload, q.Secrets, q.RunAfter)
+		}
 	}
-
 	subject := r.Subject
 	if subject.Type == "" {
 		subject = parseResourceKey(r.ResourceKey)
 	}
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO jobs (queue, type, resource_key, coalescing_key, subject_type, subject_id, state, payload,
-			quiet, max_attempts, run_after, created_by, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
-		t.Queue, t.Name, r.ResourceKey, r.CoalescingKey, subject.Type, subject.ID, string(payload),
-		t.Quiet, t.MaxAttempts, runAfter, r.CreatedBy, s.now())
+	id, err := s.insertJob(ctx, tx, jobSpec{
+		queue: t.Queue, typ: t.Name, resourceKey: r.ResourceKey, coalescingKey: r.CoalescingKey,
+		subject: subject, payload: payload, quiet: t.Quiet, maxAttempts: t.MaxAttempts, runAfter: runAfter, createdBy: r.CreatedBy,
+	}, r.Secrets, t.Steps, nil)
 	if err != nil {
 		return Enqueued{}, fmt.Errorf("jobs: enqueue %s: %w", r.Type, err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Enqueued{}, err
-	}
-	if len(r.Secrets) > 0 {
-		blob, err := s.sealSecrets(id, r.Secrets)
-		if err != nil {
-			return Enqueued{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET secrets = ? WHERE id = ?`, blob, id); err != nil {
-			return Enqueued{}, err
-		}
-	}
-	for i, st := range t.Steps {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO job_steps (job_id, idx, name, state) VALUES (?, ?, ?, 'pending')`, id, i, st.Name); err != nil {
-			return Enqueued{}, err
-		}
 	}
 	return Enqueued{ID: id}, nil
 }
 
 func (s *System) merge(ctx context.Context, tx *sqlx.Tx, t Type, r Request, incoming json.RawMessage,
 	runAfter db.Time, id int64, queued string, secrets []byte, queuedRunAfter db.Time) (Enqueued, error) {
-	var merged json.RawMessage
-	var err error
-	if t.Merge != nil {
-		merged, err = t.Merge(json.RawMessage(queued), incoming)
-	} else {
-		merged, err = mergeObjects(json.RawMessage(queued), incoming)
+	mergeFn := t.Merge
+	if mergeFn == nil {
+		mergeFn = mergeObjects
 	}
+	merged, err := mergeFn(json.RawMessage(queued), incoming)
 	if err != nil {
 		return Enqueued{}, fmt.Errorf("jobs: merge into job %d: %w", id, err)
 	}
@@ -127,21 +136,13 @@ func (s *System) merge(ctx context.Context, tx *sqlx.Tx, t Type, r Request, inco
 			return Enqueued{}, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE jobs SET payload = ?, secrets = ?, run_after = ?, merged = merged + 1 WHERE id = ?`,
-		string(merged), blob, runAfter, id); err != nil {
-		return Enqueued{}, err
-	}
-	return Enqueued{ID: id, Merged: true}, nil
+	return Enqueued{ID: id, Merged: true}, db.Exec(ctx, tx, `UPDATE jobs SET payload = ?, secrets = ?, run_after = ?, merged = merged + 1 WHERE id = ?`,
+		string(merged), blob, runAfter, id)
 }
 
-// EnqueueNow enqueues in its own transaction.
+// EnqueueNow enqueues in its own transaction and kicks the pools.
 func (s *System) EnqueueNow(ctx context.Context, r Request) (e Enqueued, err error) {
-	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		e, err = s.Enqueue(ctx, tx, r)
-		return err
-	})
-	if err == nil {
+	if err = s.d.Write(ctx, func(tx *sqlx.Tx) error { e, err = s.Enqueue(ctx, tx, r); return err }); err == nil {
 		s.Kick()
 	}
 	return e, err
@@ -179,17 +180,13 @@ func mergeObjects(a, b json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(ma)
 }
 
-// RunNow moves a queued job's run-after to now ("Retry now" on a job waiting
-// for its backoff).
+// RunNow moves a queued job's run_after to now.
 func (s *System) RunNow(ctx context.Context, id int64) error {
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE jobs SET run_after = ? WHERE id = ? AND state = 'queued'`, s.now(), id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		ok, err := db.ExecChanged(ctx, tx, `UPDATE jobs SET run_after = ? WHERE id = ? AND state = 'queued'`, s.now(), id)
+		if err == nil && !ok {
 			return ErrNotActive
 		}
-		return nil
+		return err
 	})
 }

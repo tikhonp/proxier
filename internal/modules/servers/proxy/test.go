@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -21,24 +22,18 @@ import (
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// smallObject is under what throttling that lets the first ~20 KB through
-// would not show.
 const smallObject = 64 << 10
 
 // Result is the outcome of one proxy test.
 type Result struct {
-	OK    bool
-	Class Class
-	Error string
-	URL   string
-	// ConnectMS and TLSMS are the direct probes; FirstByteMS is from the
-	// request to the first byte of the answer through the endpoint.
+	OK                            bool
+	Class                         Class
+	Error                         string
+	URL                           string
 	ConnectMS, TLSMS, FirstByteMS int
 	Bytes                         int64
 	ThroughputKbps                int
-	// SmallObject: the object was under 64 KiB, so throttling after ~20 KB
-	// could not be seen.
-	SmallObject bool
+	SmallObject                   bool
 }
 
 var (
@@ -46,16 +41,8 @@ var (
 	errDeadline = errors.New("deadline")
 )
 
-// Test connects through e as a real client does and downloads o.URL.
-//
-//  1. a plain TCP connection to host:port            → tcp-timeout, tcp-refused
-//  2. a TLS handshake with the endpoint's SNI, ALPN
-//     and fingerprint                                → tls-failed
-//  3. the object through an embedded xray client      → stalled, http-error, timeout
-//
-// xray's own errors are opaque, so the direct probes make the class of a
-// network failure deterministic. A failing probe ends the test: step 3 would
-// only repeat it less clearly.
+// Test runs: (1) direct TCP probe, (2) direct utls handshake probe, (3) HTTP
+// download of o.URL through an embedded xray client.
 func Test(ctx context.Context, e endpoint.Endpoint, o Options) Result {
 	o = o.withDefaults()
 	res := Result{URL: o.URL}
@@ -102,7 +89,7 @@ func Test(ctx context.Context, e endpoint.Endpoint, o Options) Result {
 	}
 	res.TLSMS = ms(time.Since(start))
 
-	// 3: the object through xray
+	// 3: object through xray
 	inst, err := instance(e, o)
 	if err != nil {
 		return fail(HTTPError, "%v", err)
@@ -140,7 +127,6 @@ func Test(ctx context.Context, e endpoint.Endpoint, o Options) Result {
 		GotFirstResponseByte: func() { firstByte = time.Now() },
 	}))
 
-	// finish classifies a failure of the request or of the body read.
 	finish := func(err error, got int64) Result {
 		res.Bytes = got
 		switch cause := context.Cause(rctx); {
@@ -172,17 +158,13 @@ func Test(ctx context.Context, e endpoint.Endpoint, o Options) Result {
 		return finish(err, n)
 	}
 	res.Bytes = n
-	took := time.Since(firstByte)
-	if took < time.Millisecond {
-		took = time.Millisecond
-	}
+	took := max(time.Since(firstByte), time.Millisecond)
 	res.ThroughputKbps = int(float64(n) * 8 / 1000 / took.Seconds())
 	res.SmallObject = n < smallObject
 	res.OK = true
 	return res
 }
 
-// stallConn restarts the stall timer whenever data arrives.
 type stallConn struct {
 	net.Conn
 	timer *time.Timer
@@ -197,16 +179,10 @@ func (c *stallConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// handshake performs the TLS handshake of the real client: the endpoint's SNI,
-// ALPN and fingerprint, so a network that treats a Go handshake differently
-// from a Chrome one does not mislead the probe.
 func handshake(ctx context.Context, conn net.Conn, e endpoint.Endpoint, o Options) error {
 	ctx, cancel := context.WithTimeout(ctx, o.Probe)
 	defer cancel()
-	sni := e.Params["sni"]
-	if sni == "" {
-		sni = e.Host
-	}
+	sni := cmp.Or(e.Params["sni"], e.Host)
 	var alpn []string
 	for _, a := range strings.Split(e.Params["alpn"], ",") {
 		if a = strings.TrimSpace(a); a != "" {
@@ -217,8 +193,6 @@ func handshake(ctx context.Context, conn net.Conn, e endpoint.Endpoint, o Option
 	if fp := xtls.GetFingerprint(e.Params["fp"]); fp != nil {
 		id = *fp
 	}
-	// Verification is ours: utls with InsecureSkipVerify hands the chain to
-	// VerifyPeerCertificate.
 	u := utls.UClient(conn, &utls.Config{
 		ServerName: sni, NextProtos: alpn, InsecureSkipVerify: true,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error { return verifyPeer(raw, sni, o.PinCert) },
@@ -255,10 +229,7 @@ func ms(d time.Duration) int {
 	if d <= 0 {
 		return 0
 	}
-	if m := int(d.Milliseconds()); m > 0 {
-		return m
-	}
-	return 1
+	return max(int(d.Milliseconds()), 1)
 }
 
 func formatBytes(n int64) string {
@@ -268,8 +239,6 @@ func formatBytes(n int64) string {
 	return strconv.FormatInt(n/1024, 10) + " KB"
 }
 
-// shortNetErr drops the "dial tcp 1.2.3.4:443:" prefixes of Go's net errors
-// so a sentence of ours can carry the reason.
 func shortNetErr(err error) string {
 	var op *net.OpError
 	if errors.As(err, &op) && op.Err != nil {

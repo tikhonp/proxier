@@ -1,22 +1,29 @@
 package pages
 
 import (
-	"strconv"
+	"strings"
 
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
+	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-func sevClass(sev string) string {
-	if sev == "error" {
-		return "st-broken"
+templ problemRows(list []panelProblem, live bool) {
+	for _, p := range list {
+		<li if live { data-code-finding data-line={ itoa(p.Line) } data-sev={ p.Sev } data-msg={ p.Text } }>
+			<span class={ "st", templ.KV("st-broken", p.Sev == "error"), templ.KV("st-look", p.Sev != "error") } aria-hidden="true"></span>
+			if p.Line > 0 {
+				<span class="bold">{ i18n.T(ctx, "scripts.panel.line", i18n.Args{"line": itoa(p.Line)}) }</span>
+			}
+			if live {
+				<span class={ templ.KV("love", p.Sev == "error"), templ.KV("gold", p.Sev != "error") }>{ p.Text }</span>
+			} else {
+				<span class="subtle">{ p.Text }</span>
+			}
+		</li>
 	}
-	return "st-look"
 }
 
-// paramsPanel is RP-Script's aside. The draft's (Live) is #params-panel: the
-// text area swaps it as the text changes, and the editor bundle turns its
-// problem rows into lint markers.
 templ paramsPanel(v panelView) {
 	<aside
 		class="rs-panel"
@@ -30,68 +37,77 @@ templ paramsPanel(v panelView) {
 	>
 		<div class="stick">
 			<div class="pc-title">
-				<h2>{ i18n.T(ctx, "scripts.panel.count", i18n.Args{"n": v.Params}) }</h2>
+				<h2>{ i18n.T(ctx, "scripts.panel.count", i18n.Args{"n": len(v.P.Params)}) }</h2>
 				if v.Live {
 					<span class="note">{ i18n.T(ctx, "scripts.panel.live") }</span>
 				}
 				<span class="flex1"></span>
 			</div>
-			if !v.Block {
+			if !v.P.Block {
 				<p class="subtle area-body">{ i18n.T(ctx, "scripts.panel.no_block") }</p>
 			}
-			for _, g := range v.Groups {
+			for _, g := range v.P.Groups {
 				<div class="rs-group">
 					if g.Heading != "" {
 						<p class="rs-heading">{ g.Heading }</p>
 					}
-					for _, it := range g.Items {
-						<div class={ "rs-item", templ.KV("computed", it.Computed) }>
+					for i, it := range g.Items {
+						{{ desc := it.Description() }}
+						if i == 0 && g.Heading != "" {
+							{{ desc = "" }}
+						}
+						<div class={ "rs-item", templ.KV("computed", it.Computed != nil) }>
 							<div class="rs-line">
-								<span class="bold">{ it.Name }</span>
-								if it.Computed {
-									<span class="subtle">= { it.Expr }</span>
-									if it.Value != "" {
-										<span class="gold">→ { it.Value }</span>
+								<span class="bold">{ it.Name() }</span>
+								if c := it.Computed; c != nil {
+									<span class="subtle">= { c.Expr }</span>
+									if val := v.Vals[c.Name]; val != "" {
+										<span class="gold">→ { val }</span>
 									}
 								} else {
-									<span class="gold">{ it.Default }</span>
-									if it.Ann != "" {
-										<span class="iris">{ it.Ann }</span>
+									{{ def := it.Param.Literal }}
+									if it.Param.Annotations.Secret {
+										{{ def = "•••" }}
+									}
+									<span class="gold">{ def }</span>
+									if ann := strings.Join(it.Param.Annotations.Strings(), " "); ann != "" {
+										<span class="iris">{ ann }</span>
 									}
 								}
 							</div>
-							if it.Desc != "" {
-								<p class="sm subtle">{ it.Desc }</p>
+							if desc != "" {
+								<p class="sm subtle">{ desc }</p>
 							}
 						</div>
 					}
 				</div>
 			}
-			if v.Computed > 0 {
-				<p class="sm muted area-body">{ i18n.N(ctx, "scripts.panel.computed", int64(v.Computed)) }</p>
+			if len(v.P.Computed) > 0 {
+				<p class="sm muted area-body">{ i18n.N(ctx, "scripts.panel.computed", int64(len(v.P.Computed))) }</p>
 			}
 			if len(v.Problems) > 0 {
 				<ul class="rs-problems">
-					for _, p := range v.Problems {
-						<li data-code-finding data-line={ strconv.Itoa(p.Line) } data-sev={ p.Sev } data-msg={ p.Text }>
-							<span class={ "st", sevClass(p.Sev) } aria-hidden="true"></span>
-							if p.Line > 0 {
-								<span class="bold">{ i18n.T(ctx, "scripts.panel.line", i18n.Args{"line": strconv.Itoa(p.Line)}) }</span>
-							}
-							<span class={ templ.KV("love", p.Sev == "error"), templ.KV("gold", p.Sev != "error") }>{ p.Text }</span>
-						</li>
-					}
+					@problemRows(v.Problems, true)
 				</ul>
 			}
 		</div>
 	</aside>
 }
 
+templ staleTabBand(id int64, action string) {
+	@ui.Band("gold") {
+		<span class="gold bold">{ i18n.T(ctx, "scripts.stale.title") }</span>
+		<span class="subtle">{ i18n.T(ctx, "scripts.stale.body") }</span>
+		<span class="flex1"></span>
+		<a href={ templ.SafeURL(ScriptHref(id) + "#draft") } class="pc-btn pc-sm" data-action={ action }>{ i18n.T(ctx, "scripts.stale.reload") }</a>
+	}
+}
+
 templ scriptPage(s ui.Shell, v scriptView) {
 	@ui.Layout(s) {
 		<div class="titleblock">
 			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, "")
+				@ui.Crumbs(rsCrumbs(ctx, v.S.ID, v.S.Name, "")...)
 				<div class="jobtitle">
 					<h1>{ v.S.Name }</h1>
 					if v.S.Archived {
@@ -103,7 +119,7 @@ templ scriptPage(s ui.Shell, v scriptView) {
 			<div class="actions">
 				if v.Draft {
 					<button type="submit" form="draft-form" class="pc-btn" data-action="rs.save" data-code-save disabled?={ v.Stale }>{ i18n.T(ctx, "scripts.save") }</button>
-					<button type="submit" form="draft-form" name="next" value="publish" class="pc-btn pc-pri" data-action="rs.publish" disabled?={ v.Stale }>{ i18n.T(ctx, "scripts.publish", i18n.Args{"version": strconv.Itoa(v.Next)}) }</button>
+					<button type="submit" form="draft-form" name="next" value="publish" class="pc-btn pc-pri" data-action="rs.publish" disabled?={ v.Stale }>{ i18n.T(ctx, "scripts.publish", i18n.Args{"version": itoa(v.Next)}) }</button>
 				} else if v.S.Current > 0 {
 					@ui.ActionButton(ui.Action{ID: "rs.edit", Label: "scripts.edit", Method: "POST", Href: ScriptHref(v.S.ID) + "/edit", Key: "e"})
 				}
@@ -115,21 +131,16 @@ templ scriptPage(s ui.Shell, v scriptView) {
 			</div>
 		</div>
 		if v.Stale {
-			@ui.Band("gold") {
-				<span class="gold bold">{ i18n.T(ctx, "scripts.stale.title") }</span>
-				<span class="subtle">{ i18n.T(ctx, "scripts.stale.body") }</span>
-				<span class="flex1"></span>
-				<a href={ templ.SafeURL(ScriptHref(v.S.ID) + "#draft") } class="pc-btn pc-sm" data-action="rs.reload">{ i18n.T(ctx, "scripts.stale.reload") }</a>
-			}
+			@staleTabBand(v.S.ID, "rs.reload")
 		} else if v.Band != "" {
 			@ui.Band(v.BandKind) {
 				{ v.Band }
 			}
 		}
 		if v.Agent != nil {
-			@agentBand(v.Agent)
+			@ui.AgentBand(*v.Agent)
 			if !v.Stale {
-				@draftPoller(v.S.ID)
+				@ui.DraftPoller(ScriptHref(v.S.ID) + "/draft/revision")
 			}
 		}
 		<section class="area rs-area" id="draft" aria-label={ i18n.T(ctx, "scripts.area.draft") }>
@@ -148,8 +159,8 @@ templ scriptPage(s ui.Shell, v scriptView) {
 			if v.Draft {
 				<div class="rs-editor">
 					<form id="draft-form" method="post" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/draft") } enctype="multipart/form-data" class="rs-draft">
-						<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-						<input type="hidden" id="ed-revision" name="revision" value={ strconv.Itoa(v.Revision) }/>
+						@ui.CSRFInput()
+						<input type="hidden" id="ed-revision" name="revision" value={ itoa(v.Revision) }/>
 						if v.BodyErr != "" {
 							<p class="code-err" role="alert">{ v.BodyErr }</p>
 						}
@@ -162,7 +173,7 @@ templ scriptPage(s ui.Shell, v scriptView) {
 					@paramsPanel(v.Panel)
 				</div>
 			} else if v.S.Current > 0 {
-				<p class="subtle area-body">{ i18n.T(ctx, "scripts.draft.no_draft", i18n.Args{"version": strconv.Itoa(v.S.Current)}) }</p>
+				<p class="subtle area-body">{ i18n.T(ctx, "scripts.draft.no_draft", i18n.Args{"version": itoa(v.S.Current)}) }</p>
 			}
 		</section>
 		<div class="subcols">
@@ -174,29 +185,25 @@ templ scriptPage(s ui.Shell, v scriptView) {
 					for _, ver := range v.Versions {
 						<div class="row rsver">
 							<span class="bold">
-								v{ strconv.Itoa(ver.Number) }
+								v{ itoa(ver.Number) }
 								if ver.Current {
 									<span class="pine normal">· { i18n.T(ctx, "scripts.version.current") }</span>
 								}
 							</span>
 							<span class="col">
-								<span class="sm subtle">{ ver.Published } · { ver.Gens }</span>
+								<span class="sm subtle">{ i18n.T(ctx, "scripts.version.published", i18n.Args{"day": i18n.From(ctx).Date(ver.PublishedAt.Time), "by": web.ActorName(ctx, ver.PublishedBy)}) } · { i18n.From(ctx).N("scripts.version.gens", int64(ver.Generations)) }</span>
 								if ver.Notes != "" {
 									<span class="sm notes">{ ver.Notes }</span>
 								}
 							</span>
 							<span class="actions">
-								<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + strconv.Itoa(ver.Number)) } data-action={ "rs.view." + strconv.Itoa(ver.Number) }>{ i18n.T(ctx, "scripts.version.view") }</a>
-								if ver.HasPrev {
-									<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/diff?from=" + strconv.Itoa(ver.Number-1) + "&to=" + strconv.Itoa(ver.Number)) }>{ i18n.T(ctx, "scripts.version.diff") }</a>
+								<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(ver.Number)) } data-action={ "rs.view." + itoa(ver.Number) }>{ i18n.T(ctx, "scripts.version.view") }</a>
+								if ver.Number > 1 {
+									<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/diff?from=" + itoa(ver.Number-1) + "&to=" + itoa(ver.Number)) }>{ i18n.T(ctx, "scripts.version.diff") }</a>
 								}
-								<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + strconv.Itoa(ver.Number) + "/download") } download>{ i18n.T(ctx, "scripts.version.download") }</a>
+								<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(ver.Number) + "/download") } download>{ i18n.T(ctx, "scripts.version.download") }</a>
 								if !ver.Current {
-									@ui.ActionButton(ui.Action{
-										ID: "rs.current." + strconv.Itoa(ver.Number), Label: "scripts.version.make_current", Method: "POST", Small: true,
-										Href:    ScriptHref(v.S.ID) + "/versions/" + strconv.Itoa(ver.Number) + "/current",
-										Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "scripts.current.title", i18n.Args{"version": strconv.Itoa(ver.Number)}), Body: i18n.T(ctx, "scripts.current.body", i18n.Args{"version": strconv.Itoa(ver.Number), "current": strconv.Itoa(v.S.Current)})},
-									})
+									@ui.ActionButton(makeCurrentAction(ctx, v.S.ID, ver.Number, v.S.Current, "rs.current."+itoa(ver.Number), true))
 								}
 							</span>
 						</div>
@@ -211,8 +218,8 @@ templ scriptPage(s ui.Shell, v scriptView) {
 					for _, g := range v.GenRows {
 						<a class="row rsgen" href={ templ.SafeURL(GenerationHref(g.ID)) } data-row>
 							<span class="bold">{ g.RouterName }</span>
-							<span class="subtle">{ g.Version } · { g.Created }</span>
-							@ui.Status(g.StateSt, g.State)
+							<span class="subtle">v{ itoa(g.Version) } · { i18n.From(ctx).Date(g.CreatedAt) }</span>
+							@ui.Status(routerStateKind(g.RouterState), stateWord(ctx, g.RouterState))
 						</a>
 					}
 				}
@@ -220,61 +227,33 @@ templ scriptPage(s ui.Shell, v scriptView) {
 		</div>
 		@ui.Area(i18n.T(ctx, "scripts.area.actions"), "") {
 			<div class="act-rows">
-				@actionRow(ui.Action{ID: "rs.details", Label: "scripts.details", Method: "GET", Href: ScriptHref(v.S.ID) + "/details", Small: true}, i18n.T(ctx, "scripts.details.what"))
+				@ui.ActionRow(ui.Action{ID: "rs.details", Label: "scripts.details", Method: "GET", Href: ScriptHref(v.S.ID) + "/details", Small: true}, i18n.T(ctx, "scripts.details.what"))
 				if v.Draft && v.S.Current > 0 {
-					@actionRow(ui.Action{
+					@ui.ActionRow(ui.Action{
 						ID: "rs.discard", Label: "scripts.discard", Method: "POST", Href: ScriptHref(v.S.ID) + "/draft/discard", Small: true,
-						Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "scripts.discard.title"), Body: i18n.T(ctx, "scripts.discard.body", i18n.Args{"version": strconv.Itoa(v.S.Current)})},
+						Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "scripts.discard.title"), Body: i18n.T(ctx, "scripts.discard.body", i18n.Args{"version": itoa(v.S.Current)})},
 					}, i18n.T(ctx, "scripts.discard.what"))
 				}
 				if v.S.Archived {
-					@actionRow(ui.Action{ID: "rs.unarchive", Label: "scripts.unarchive", Method: "POST", Href: ScriptHref(v.S.ID) + "/unarchive", Small: true}, i18n.T(ctx, "scripts.unarchive.what"))
+					@ui.ActionRow(ui.Action{ID: "rs.unarchive", Label: "scripts.unarchive", Method: "POST", Href: ScriptHref(v.S.ID) + "/unarchive", Small: true}, i18n.T(ctx, "scripts.unarchive.what"))
 				} else {
-					@actionRow(ui.Action{ID: "rs.archive", Label: "scripts.archive", Method: "POST", Href: ScriptHref(v.S.ID) + "/archive", Small: true}, i18n.T(ctx, "scripts.archive.what"))
+					@ui.ActionRow(ui.Action{ID: "rs.archive", Label: "scripts.archive", Method: "POST", Href: ScriptHref(v.S.ID) + "/archive", Small: true}, i18n.T(ctx, "scripts.archive.what"))
 				}
-				@actionRow(ui.Action{ID: "rs.delete", Label: "scripts.delete", Method: "GET", Href: ScriptHref(v.S.ID) + "/delete", Small: true, Kind: ui.Danger, Key: "x"}, i18n.T(ctx, "scripts.delete.what"))
+				@ui.ActionRow(ui.Action{ID: "rs.delete", Label: "scripts.delete", Method: "GET", Href: ScriptHref(v.S.ID) + "/delete", Small: true, Kind: ui.Danger, Key: "x"}, i18n.T(ctx, "scripts.delete.what"))
 			</div>
 		}
-		@ui.Area(i18n.T(ctx, "scripts.area.activity"), "") {
-			if len(v.Activity) == 0 {
-				<p class="subtle area-body">{ i18n.T(ctx, "scripts.activity.none") }</p>
-			}
-			for _, e := range v.Activity {
-				<div class="row evt"><span class="subtle">{ e.Time }</span><span>{ e.Text }</span></div>
-			}
-			<p class="area-body"><a href={ templ.SafeURL("/activity?subject=router_script:" + i64(v.S.ID)) }>{ i18n.T(ctx, "scripts.activity.all") }</a></p>
-		}
+		@ui.ActivityArea(i18n.T(ctx, "scripts.area.activity"), i18n.T(ctx, "scripts.activity.none"), "/activity?subject=router_script:"+i64(v.S.ID), i18n.T(ctx, "scripts.activity.all"), v.Activity)
 	}
 }
 
-templ actionRow(a ui.Action, what string) {
-	<div class="row act">
-		@ui.ActionButton(a)
-		<span class="sm subtle">{ what }</span>
-	</div>
-}
-
-// publishPage is a page styled as a dialog: the report, notes, the tick for
-// warnings and what happens.
 templ publishPage(s ui.Shell, v publishView, title string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				@crumbs(v.S.ID, v.S.Name, i18n.T(ctx, "scripts.publish.crumb"))
-				<h1>{ title }</h1>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.publish.crumb")), Title: title})
 		if v.Stale {
-			@ui.Band("gold") {
-				<span class="gold bold">{ i18n.T(ctx, "scripts.stale.title") }</span>
-				<span class="subtle">{ i18n.T(ctx, "scripts.stale.body") }</span>
-				<span class="flex1"></span>
-				<a href={ templ.SafeURL(ScriptHref(v.S.ID) + "#draft") } class="pc-btn pc-sm">{ i18n.T(ctx, "scripts.stale.reload") }</a>
-			}
+			@staleTabBand(v.S.ID, "")
 		} else {
-			<form method="post" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/publish") } class="pub">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-				<input type="hidden" id="ed-revision" name="revision" value={ strconv.Itoa(v.Revision) }/>
+			@ui.PostForm(ScriptHref(v.S.ID)+"/publish", "pub") {
+				<input type="hidden" id="ed-revision" name="revision" value={ itoa(v.Revision) }/>
 				if len(v.Errors) > 0 {
 					@ui.Alert("love", "alert") {
 						<span class="bold">{ i18n.N(ctx, "scripts.publish.errors", int64(len(v.Errors))) }</span>
@@ -292,34 +271,27 @@ templ publishPage(s ui.Shell, v publishView, title string) {
 				}
 				if len(v.Errors)+len(v.Warnings) > 0 {
 					<ul class="warnlist pub-list">
-						for _, p := range append(append([]panelProblem{}, v.Errors...), v.Warnings...) {
-							<li>
-								<span class={ "st", sevClass(p.Sev) } aria-hidden="true"></span>
-								if p.Line > 0 {
-									<span class="bold">{ i18n.T(ctx, "scripts.panel.line", i18n.Args{"line": strconv.Itoa(p.Line)}) }</span>
-								}
-								<span class="subtle">{ p.Text }</span>
-							</li>
-						}
+						@problemRows(v.Errors, false)
+						@problemRows(v.Warnings, false)
 					</ul>
 				}
 				<div class="field">
 					<label for="pub-notes">{ i18n.T(ctx, "scripts.publish.notes") }</label>
 					<textarea id="pub-notes" name="notes" class="pc-inp pc-ta" rows="3" maxlength="500" placeholder={ i18n.T(ctx, "scripts.publish.notes_ph") }>{ v.Notes }</textarea>
-					@fieldErr(v.NotesErr)
+					@ui.FieldErr(v.NotesErr)
 				</div>
 				if len(v.Errors) == 0 && len(v.Warnings) > 0 {
 					<div class="field">
 						<label class="check"><input type="checkbox" name="confirm" value="1" checked?={ v.Confirm }/> { i18n.T(ctx, "scripts.publish.tick") }</label>
 						if v.Unticked {
-							<p class="err" role="alert">{ i18n.T(ctx, "scripts.publish.need_tick") }</p>
+							@ui.FieldErr(i18n.T(ctx, "scripts.publish.need_tick"))
 						}
 					</div>
 				}
 				<div>
 					<div class="lbl">{ i18n.T(ctx, "scripts.publish.happens") }</div>
 					<ul class="dlg-list pub-happens">
-						<li>{ i18n.T(ctx, "scripts.publish.h1", i18n.Args{"version": strconv.Itoa(v.Next)}) }</li>
+						<li>{ i18n.T(ctx, "scripts.publish.h1", i18n.Args{"version": itoa(v.Next)}) }</li>
 						if v.Next == 1 {
 							<li>{ i18n.T(ctx, "scripts.publish.h_slug", i18n.Args{"slug": v.S.Slug}) }</li>
 						}
@@ -327,10 +299,10 @@ templ publishPage(s ui.Shell, v publishView, title string) {
 					</ul>
 				</div>
 				<div class="form-actions">
-					<button type="submit" class="pc-btn pc-pri" data-action="rs.publish_go" disabled?={ len(v.Errors) > 0 }>{ i18n.T(ctx, "scripts.publish.go", i18n.Args{"version": strconv.Itoa(v.Next)}) }</button>
-					<a href={ templ.SafeURL(ScriptHref(v.S.ID) + "#draft") } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+					<button type="submit" class="pc-btn pc-pri" data-action="rs.publish_go" disabled?={ len(v.Errors) > 0 }>{ i18n.T(ctx, "scripts.publish.go", i18n.Args{"version": itoa(v.Next)}) }</button>
+					@ui.CancelLink(ScriptHref(v.S.ID) + "#draft")
 				</div>
-			</form>
+			}
 		}
 	}
 }

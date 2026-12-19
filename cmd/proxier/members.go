@@ -16,15 +16,16 @@ import (
 // Prompter reads from the terminal; tests use a scripted one.
 type Prompter interface {
 	Line(prompt string) (string, error)
-	Password(prompt string) (string, error) // no echo
+	Password(prompt string) (string, error)
 }
 
-// maxRounds is how many times a bad password is asked for again.
 const maxRounds = 3
 
-var errMembersExist = errors.New("a member already exists")
+var (
+	errMembersExist = errors.New("a member already exists")
+	errNoTerminal   = errors.New("no terminal: run it with docker exec -it proxier /bin/proxier manage <command>")
+)
 
-// createAdmin makes the first member; after that, members are added in the UI.
 func createAdmin(ctx context.Context, a *auth.Service, p Prompter, out io.Writer) error {
 	if ok, err := a.HasMembers(ctx); err != nil {
 		return err
@@ -36,8 +37,7 @@ func createAdmin(ctx context.Context, a *auth.Service, p Prompter, out io.Writer
 	if err != nil {
 		return err
 	}
-	username = strings.TrimSpace(username)
-	if username == "" || len(username) > 64 {
+	if username = strings.TrimSpace(username); username == "" || len(username) > 64 {
 		return errors.New("the username must be 1 to 64 characters")
 	}
 	pw, err := askPassword(p, out)
@@ -51,7 +51,6 @@ func createAdmin(ctx context.Context, a *auth.Service, p Prompter, out io.Writer
 	return nil
 }
 
-// member finds the member a command names, saying so when there is none.
 func member(ctx context.Context, a *auth.Service, username string, out io.Writer) (auth.Member, error) {
 	m, err := a.MemberByUsername(ctx, username)
 	if errors.Is(err, auth.ErrNoMember) {
@@ -81,7 +80,6 @@ func resetPassword(ctx context.Context, a *auth.Service, username string, p Prom
 	return nil
 }
 
-// resetSecondFactor needs no terminal: it asks nothing.
 func resetSecondFactor(ctx context.Context, a *auth.Service, username string, out io.Writer) error {
 	m, err := member(ctx, a, username, out)
 	if err != nil {
@@ -99,7 +97,6 @@ func resetSecondFactor(ctx context.Context, a *auth.Service, username string, ou
 	return nil
 }
 
-// askPassword asks twice and again after a refusal, up to maxRounds.
 func askPassword(p Prompter, out io.Writer) (string, error) {
 	for range maxRounds {
 		pw, err := p.Password("Password (at least 12 characters): ")
@@ -124,14 +121,11 @@ func askPassword(p Prompter, out io.Writer) (string, error) {
 	return "", errors.New("too many bad passwords")
 }
 
-// ttyPrompter reads from the process's terminal.
 type ttyPrompter struct {
 	in  *os.File
 	out io.Writer
 	r   *bufio.Reader
 }
-
-var errNoTerminal = errors.New("no terminal: run it with docker exec -it proxier /bin/proxier manage <command>")
 
 func newTTYPrompter(in *os.File, out io.Writer) (*ttyPrompter, error) {
 	if !term.IsTerminal(int(in.Fd())) {

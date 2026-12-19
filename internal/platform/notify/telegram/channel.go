@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"html"
@@ -31,10 +32,7 @@ func ValidChatID(s string) error {
 	if len(s) > 64 {
 		return errors.New("at most 64 characters")
 	}
-	if s == "" {
-		return nil
-	}
-	if strings.HasPrefix(s, "@") && len(s) > 1 && !strings.ContainsAny(s, " \t") {
+	if s == "" || (strings.HasPrefix(s, "@") && len(s) > 1 && !strings.ContainsAny(s, " \t")) {
 		return nil
 	}
 	if _, err := strconv.ParseInt(s, 10, 64); err != nil {
@@ -43,15 +41,13 @@ func ValidChatID(s string) error {
 	return nil
 }
 
-// minGap is the pause between two messages: Telegram's per-chat limit.
 const minGap = time.Second
 
 // Channel sends notifications through the bot in settings to each member's
 // own chat. It reads the token on every send, so a change applies at once.
 type Channel struct {
-	Now   func() time.Time
-	Sleep func(ctx context.Context, d time.Duration) error
-	// BaseURL and HTTP are where and how it calls; tests point them at a Fake.
+	Now     func() time.Time
+	Sleep   func(ctx context.Context, d time.Duration) error
 	BaseURL string
 	HTTP    *http.Client
 
@@ -62,10 +58,7 @@ type Channel struct {
 
 // NewChannel returns the channel; baseURL "" is the real Bot API.
 func NewChannel(st *settings.Store, httpc *http.Client, baseURL string) *Channel {
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
-	return &Channel{Now: time.Now, Sleep: sleep, BaseURL: baseURL, HTTP: httpc, st: st}
+	return &Channel{Now: time.Now, Sleep: sleep, BaseURL: cmp.Or(baseURL, DefaultBaseURL), HTTP: httpc, st: st}
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -79,21 +72,16 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (c *Channel) Name() string { return "telegram" }
-
-// Client returns a client for token on this channel's address.
+func (c *Channel) Name() string                 { return "telegram" }
+func (c *Channel) Address(m auth.Member) string { return m.TelegramChatID }
 func (c *Channel) Client(token string) *Client {
 	return &Client{BaseURL: c.BaseURL, Token: token, HTTP: c.HTTP}
 }
 
-// Configured is true with a bot token.
 func (c *Channel) Configured(ctx context.Context) (bool, error) {
 	token, err := c.st.Get(ctx, "telegram.bot_token")
 	return token != "", err
 }
-
-// Address is the member's own chat.
-func (c *Channel) Address(m auth.Member) string { return m.TelegramChatID }
 
 // Send delivers m to chat, at most one message a second whatever the chat.
 func (c *Channel) Send(ctx context.Context, chat string, m notify.Message) error {

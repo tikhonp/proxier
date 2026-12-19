@@ -54,8 +54,10 @@ func LoadSectionValues(ctx context.Context, st *settings.Store, sec settings.Sec
 }
 
 // ReadSectionForm reads form values for sec, keeping empty secret fields
-// unless "clear.<key>" is checked.
+// unless "clear.<key>" is checked, and keeping omitted non-secret fields
+// unchanged so partial form posts work cleanly.
 func ReadSectionForm(c *echo.Context, sec settings.Section) map[string]string {
+	form, _ := c.FormValues()
 	vals := make(map[string]string, len(sec.Fields))
 	for _, f := range sec.Fields {
 		if f.Kind == settings.Secret {
@@ -66,7 +68,9 @@ func ReadSectionForm(c *echo.Context, sec settings.Section) map[string]string {
 			}
 			continue
 		}
-		vals[f.Key] = c.FormValue(f.Key)
+		if vs, ok := form[f.Key]; ok && len(vs) > 0 {
+			vals[f.Key] = vs[0]
+		}
 	}
 	return vals
 }

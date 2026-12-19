@@ -9,16 +9,12 @@ import (
 
 templ jobsPage(s ui.Shell, v jobsView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "nav.jobs") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "jobs.note") }</p>
-			</div>
+		@ui.PageHead(ui.PageHeadView{Title: i18n.T(ctx, "nav.jobs"), Note: i18n.T(ctx, "jobs.note")}) {
 			<div class="actions">
 				@ui.ActionButton(ui.Action{ID: "jobs.demo", Label: "jobs.demo", Method: "POST", Href: "/jobs/demo", Small: true})
 				@ui.ActionButton(ui.Action{ID: "jobs.demo_fail", Label: "jobs.demo_fail", Method: "POST", Href: "/jobs/demo", Fields: map[string]string{"fail": "1"}, Small: true})
 			</div>
-		</div>
+		}
 		@ui.FilterBar(v.Chips, v.Form, v.Clear)
 		if len(v.Rows) == 0 {
 			@ui.EmptyState(i18n.T(ctx, "jobs.empty"), "")
@@ -52,7 +48,7 @@ templ jobsPage(s ui.Shell, v jobsView) {
 templ jobHead(v jobView) {
 	<div id="job-head" class="titleblock">
 		<div class="head">
-			<nav class="crumbs" aria-label="Breadcrumb"><a href="/jobs">{ i18n.T(ctx, "nav.jobs") }</a><span aria-hidden="true">/</span><span>#{ strconv.FormatInt(v.ID, 10) }</span></nav>
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "nav.jobs"), Href: "/jobs"}, ui.Crumb{Label: "#" + strconv.FormatInt(v.ID, 10)})
 			<div class="jobtitle">
 				<h1>{ v.Title }</h1>
 				@ui.Status(v.Kind, v.State)
@@ -63,7 +59,7 @@ templ jobHead(v jobView) {
 			<p class="subtle">
 				{ v.Meta }
 				if v.RetryOf != 0 {
-					· <a href={ templ.SafeURL("/jobs/" + strconv.FormatInt(v.RetryOf, 10)) }>{ i18n.T(ctx, "job.retry_of", i18n.Args{"id": v.RetryOf}) }</a>
+					· <a href={ templ.SafeURL(jobHref(v.RetryOf)) }>{ i18n.T(ctx, "job.retry_of", i18n.Args{"id": v.RetryOf}) }</a>
 				}
 			</p>
 			if v.Error != "" && !v.Live {
@@ -72,14 +68,14 @@ templ jobHead(v jobView) {
 		</div>
 		<div class="actions">
 			if v.CanRetry {
-				@ui.ActionButton(ui.Action{ID: "job.retry", Label: "job.retry", Method: "POST", Href: "/jobs/" + strconv.FormatInt(v.ID, 10) + "/retry", Key: "r", Kind: ui.Primary})
+				@ui.ActionButton(ui.Action{ID: "job.retry", Label: "job.retry", Method: "POST", Href: jobHref(v.ID) + "/retry", Key: "r", Kind: ui.Primary})
 			}
 			if v.Retried {
-				@ui.ActionButton(ui.Action{ID: "job.retry_now", Label: "job.retry_now", Method: "POST", Href: "/jobs/" + strconv.FormatInt(v.ID, 10) + "/retry", Key: "r", Kind: ui.Primary})
+				@ui.ActionButton(ui.Action{ID: "job.retry_now", Label: "job.retry_now", Method: "POST", Href: jobHref(v.ID) + "/retry", Key: "r", Kind: ui.Primary})
 			}
 			if v.CanStop {
 				@ui.ActionButton(ui.Action{
-					ID: "job.cancel", Label: cancelLabel(v), Method: "POST", Href: "/jobs/" + strconv.FormatInt(v.ID, 10) + "/cancel",
+					ID: "job.cancel", Label: cancelLabel(v), Method: "POST", Href: jobHref(v.ID) + "/cancel",
 					Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, cancelLabel(v)), Body: i18n.T(ctx, "job.cancel_body")},
 				})
 			}
@@ -97,14 +93,6 @@ func cancelLabel(v jobView) string {
 	return "job.cancel"
 }
 
-templ stepList(v jobView) {
-	@ui.JobSteps(v.stepsUI())
-}
-
-templ logLine(l logLineView) {
-	@ui.JobLogLine(ui.LogLine(l))
-}
-
 templ jobPage(s ui.Shell, v jobView) {
 	@ui.Layout(s) {
 		@jobHead(v)
@@ -112,7 +100,7 @@ templ jobPage(s ui.Shell, v jobView) {
 			<aside class="jobside">
 				<section>
 					<div class="pc-title"><h2>{ v.StepsHdr }</h2></div>
-					@stepList(v)
+					@ui.JobSteps(v.Steps)
 				</section>
 				if len(v.Attempt) > 0 {
 					<section>
@@ -141,12 +129,12 @@ templ jobPage(s ui.Shell, v jobView) {
 					<span class="flex1"></span>
 					@ui.LogTools(v.Live)
 					<button type="button" class="pc-btn pc-sm" data-copy-from="#log" data-key="y">{ i18n.T(ctx, "job.copy") }</button>
-					<a class="pc-btn pc-sm" href={ templ.SafeURL("/jobs/" + strconv.FormatInt(v.ID, 10) + "/log.txt") }>{ i18n.T(ctx, "job.download") }</a>
+					<a class="pc-btn pc-sm" href={ templ.SafeURL(jobHref(v.ID) + "/log.txt") }>{ i18n.T(ctx, "job.download") }</a>
 				</div>
 				if v.Earlier != "" {
 					<a class="pager" href={ templ.SafeURL(v.Earlier) }>{ i18n.T(ctx, "job.earlier") }</a>
 				}
-				@ui.JobLog(v.stream(), false, v.logLinesUI())
+				@ui.JobLog(v.stream(), false, v.Lines)
 			</section>
 		</div>
 	}

@@ -20,12 +20,11 @@ var ScheduleEnabledChanged = events.Type{
 
 // Schedule runs a job on a rhythm.
 type Schedule struct {
-	Name    string        // "<module>.<what>", e.g. "platform.backup"
-	Every   time.Duration // or
-	At      string        // "03:30" in the display time zone
-	Jitter  time.Duration // random extra delay in [0, Jitter)
-	Setting string        // optional settings key that overrides Every (a duration) or At ("HH:MM")
-	// Request builds the job to enqueue; CreatedBy is set to schedule:<name>.
+	Name    string
+	Every   time.Duration
+	At      string // "03:30" in display time zone
+	Jitter  time.Duration
+	Setting string // optional settings key overriding Every or At
 	Request func(ctx context.Context) (Request, error)
 }
 
@@ -59,19 +58,6 @@ func validClock(v string) bool {
 	return err == nil && len(v) == 5
 }
 
-func (s *System) location(ctx context.Context) *time.Location {
-	if s.st != nil {
-		if tz, err := s.st.Get(ctx, "general.time_zone"); err == nil {
-			if loc, err := time.LoadLocation(tz); err == nil {
-				return loc
-			}
-		}
-	}
-	return time.UTC
-}
-
-// next is the next run of c after now, with jitter. A settings override
-// replaces the code's rhythm when it parses.
 func (s *System) next(ctx context.Context, c Schedule, now time.Time) time.Time {
 	every, at := c.Every, c.At
 	if c.Setting != "" && s.st != nil {
@@ -89,31 +75,15 @@ func (s *System) next(ctx context.Context, c Schedule, now time.Time) time.Time 
 	if every > 0 {
 		t = now.Add(every)
 	} else {
-		loc := s.location(ctx)
+		loc := s.st.Location(ctx, time.UTC)
 		tt, _ := time.Parse("15:04", at)
-		local := now.In(loc)
-		t = time.Date(local.Year(), local.Month(), local.Day(), tt.Hour(), tt.Minute(), 0, 0, loc)
+		l := now.In(loc)
+		t = time.Date(l.Year(), l.Month(), l.Day(), tt.Hour(), tt.Minute(), 0, 0, loc)
 		if !t.After(now) {
-			t = time.Date(local.Year(), local.Month(), local.Day()+1, tt.Hour(), tt.Minute(), 0, 0, loc)
+			t = time.Date(l.Year(), l.Month(), l.Day()+1, tt.Hour(), tt.Minute(), 0, 0, loc)
 		}
 	}
 	return t.Add(s.jitter(c.Jitter))
-}
-
-func (s *System) schedulerLoop(ctx context.Context) {
-	t := time.NewTicker(s.SchedulerPoll)
-	defer t.Stop()
-	for {
-		s.tick("scheduler")
-		if err := s.RunSchedules(ctx); err != nil && ctx.Err() == nil {
-			s.log.Error("jobs: scheduler", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
 }
 
 type scheduleRow struct {
@@ -124,8 +94,7 @@ type scheduleRow struct {
 	LastJobLive bool          `db:"live"`
 }
 
-// RunSchedules enqueues the schedules that are due. A schedule whose last job
-// is still queued, running or interrupted skips its turn and records it.
+// RunSchedules enqueues due schedules, skipping any whose last job is still active.
 func (s *System) RunSchedules(ctx context.Context) error {
 	s.mu.Lock()
 	names := append([]string(nil), s.schedList...)
@@ -137,41 +106,37 @@ func (s *System) RunSchedules(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (s *System) markSkipped(ctx context.Context, tx *sqlx.Tx, next db.Time, name string) error {
+	return db.Exec(ctx, tx, `UPDATE schedules SET skipped = skipped + 1, last_skipped_at = ?, next_run_at = ? WHERE name = ?`,
+		s.now(), next, name)
+}
+
 func (s *System) runSchedule(ctx context.Context, name string) error {
 	s.mu.Lock()
 	c := s.schedules[name]
 	s.mu.Unlock()
 	now := s.Now()
 
-	var row scheduleRow
-	err := s.d.R.GetContext(ctx, &row, `
+	row, ok, err := db.GetOpt[scheduleRow](ctx, s.d.R, `
 		SELECT name, enabled, next_run_at, last_job_id,
 			EXISTS (SELECT 1 FROM jobs j WHERE j.id = schedules.last_job_id AND j.state IN ('queued', 'running', 'interrupted')) AS live
 		FROM schedules WHERE name = ?`, name)
-	if errors.Is(err, sql.ErrNoRows) {
-		// First sight: the rhythm starts now, no catch-up.
-		next := db.At(s.next(ctx, c, now))
-		return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-			_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schedules (name, next_run_at) VALUES (?, ?)`, name, next)
-			return err
-		})
-	}
 	if err != nil {
 		return err
+	}
+	if !ok {
+		next := db.At(s.next(ctx, c, now))
+		return s.d.Write(ctx, func(tx *sqlx.Tx) error {
+			return db.Exec(ctx, tx, `INSERT OR IGNORE INTO schedules (name, next_run_at) VALUES (?, ?)`, name, next)
+		})
 	}
 	if !row.Enabled || row.NextRunAt.After(now) {
 		return nil
 	}
 	next := db.At(s.next(ctx, c, now))
-
 	if row.LastJobLive {
 		s.log.Info("jobs: schedule skipped, its last job is still active", "schedule", name, "job", row.LastJobID.Int64)
-		return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-			_, err := tx.ExecContext(ctx, `
-				UPDATE schedules SET skipped = skipped + 1, last_skipped_at = ?, next_run_at = ? WHERE name = ?`,
-				s.now(), next, name)
-			return err
-		})
+		return s.d.Write(ctx, func(tx *sqlx.Tx) error { return s.markSkipped(ctx, tx, next, name) })
 	}
 	req, err := c.Request(ctx)
 	if err != nil {
@@ -180,21 +145,14 @@ func (s *System) runSchedule(ctx context.Context, name string) error {
 	req.CreatedBy = scheduleActor(name)
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
 		e, err := s.Enqueue(ctx, tx, req)
-		switch {
-		case errors.Is(err, ErrSkipped):
-			_, err = tx.ExecContext(ctx, `
-				UPDATE schedules SET skipped = skipped + 1, last_skipped_at = ?, next_run_at = ? WHERE name = ?`,
-				s.now(), next, name)
-			return err
-		case err != nil:
+		if errors.Is(err, ErrSkipped) {
+			return s.markSkipped(ctx, tx, next, name)
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE schedules SET last_run_at = ?, last_job_id = ?, next_run_at = ? WHERE name = ?`,
-			s.now(), e.ID, next, name); err != nil {
-			return err
-		}
-		return nil
+		return db.Exec(ctx, tx, `UPDATE schedules SET last_run_at = ?, last_job_id = ?, next_run_at = ? WHERE name = ?`,
+			s.now(), e.ID, next, name)
 	})
 	if err == nil {
 		s.Kick()
@@ -202,9 +160,8 @@ func (s *System) runSchedule(ctx context.Context, name string) error {
 	return err
 }
 
-// SetScheduleEnabled switches a schedule. Enabling computes the next run from
-// now, so nothing is caught up. It records schedule.enabled_changed only when
-// the value changes.
+// SetScheduleEnabled switches a schedule on or off without catch-up, recording
+// schedule.enabled_changed only when the state changes.
 func (s *System) SetScheduleEnabled(ctx context.Context, name string, enabled bool, actor string) error {
 	s.mu.Lock()
 	c, ok := s.schedules[name]
@@ -214,20 +171,17 @@ func (s *System) SetScheduleEnabled(ctx context.Context, name string, enabled bo
 	}
 	next := db.At(s.next(ctx, c, s.Now()))
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schedules (name, next_run_at) VALUES (?, ?)`, name, next); err != nil {
+		if err := db.Exec(ctx, tx, `INSERT OR IGNORE INTO schedules (name, next_run_at) VALUES (?, ?)`, name, next); err != nil {
 			return err
 		}
-		var cur bool
-		if err := tx.GetContext(ctx, &cur, `SELECT enabled FROM schedules WHERE name = ?`, name); err != nil {
+		cur, err := db.Get[bool](ctx, tx, `SELECT enabled FROM schedules WHERE name = ?`, name)
+		if err != nil || cur == enabled {
 			return err
 		}
-		if cur == enabled {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE schedules SET enabled = ?, next_run_at = ? WHERE name = ?`, enabled, next, name); err != nil {
+		if err := db.Exec(ctx, tx, `UPDATE schedules SET enabled = ?, next_run_at = ? WHERE name = ?`, enabled, next, name); err != nil {
 			return err
 		}
-		_, err := s.ev.Record(ctx, tx, events.Event{
+		_, err = s.ev.Record(ctx, tx, events.Event{
 			Type: ScheduleEnabledChanged.Name, Actor: actor, Subject: events.Subject{Type: "schedule", ID: name},
 			Payload: map[string]any{"name": name, "enabled": enabled},
 		})

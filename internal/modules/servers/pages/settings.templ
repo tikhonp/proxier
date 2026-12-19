@@ -1,37 +1,77 @@
 package pages
 
 import (
+	"slices"
+
 	"github.com/tikhonp/proxier/internal/platform/i18n"
-	"github.com/tikhonp/proxier/internal/platform/settings"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-templ serversSettingsPage(s ui.Shell, pages []ui.SettingsPage, sec settings.Section, v serversSettingsView) {
-	@ui.SettingsLayout(s, pages, "servers") {
+templ patternWarningAlert(warning string, zoneLink bool) {
+	<div class="form">
+		@ui.Alert("gold", "alert") {
+			<span>
+				{ warning }
+				if zoneLink {
+					{ " " }
+					<a href="/settings/integrations/cloudflare">{ i18n.T(ctx, "servers.settings.zone_warning_link") }</a>
+				}
+			</span>
+		}
+	</div>
+}
+
+templ cloudflarePage(s ui.Shell, pages []ui.SettingsPage, v cfView) {
+	@ui.SettingsLayout(s, pages, "integrations") {
 		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.servers") }</h2>
-			<p>{ i18n.T(ctx, "servers.settings.note") }</p>
+			<h2>Cloudflare</h2>
+			<p>{ i18n.T(ctx, "servers.cloudflare.note") }</p>
 		</div>
-		if v.Saved {
-			<div class="form">
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "ui.saved") }
-				}
-			</div>
+		if v.Saved == "token" || v.Saved == "zones" {
+			<div class="form">@alertMsg("pine", "status", i18n.T(ctx, "servers.cloudflare.saved."+v.Saved))</div>
 		}
-		if v.Warning != "" {
-			<div class="form">
-				@ui.Alert("gold", "alert") {
-					<span>
-						{ v.Warning }
-						if v.ZoneLink {
-							{ " " }
-							<a href="/settings/integrations/cloudflare">{ i18n.T(ctx, "servers.settings.zone_warning_link") }</a>
-						}
-					</span>
+		@ui.PostForm("/settings/integrations/cloudflare/token", "form") {
+			<div class="field">
+				<label for="cf-token" class="lbl">{ i18n.T(ctx, "servers.cloudflare.token") }</label>
+				<input id="cf-token" name="token" type="password" class="pc-inp" autocomplete="off" aria-invalid?={ v.TokenErr != "" }/>
+				if v.TokenErr != "" {
+					<div class="err" role="alert">{ v.TokenErr }</div>
+				} else {
+					<div class="help">{ i18n.T(ctx, pick(v.TokenSet, "servers.cloudflare.token_set", "servers.cloudflare.token_help")) }</div>
 				}
+				<div class="help"><a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer">{ i18n.T(ctx, "servers.cloudflare.token_link") }</a></div>
 			</div>
+			<div class="form-actions"><button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "servers.cloudflare.token_save") }</button></div>
 		}
-		@ui.SettingsForm(sec, v.Values, v.Errs, "/settings/servers")
+		if v.TokenSet {
+			@ui.PostForm("/settings/integrations/cloudflare/zones", "form") {
+				<div class="field">
+					<span class="lbl">{ i18n.T(ctx, "servers.cloudflare.zones") }</span>
+					if v.ListErr != "" {
+						<div class="err" role="alert">{ v.ListErr }</div>
+					}
+					if len(v.Listed) == 0 && v.ListErr == "" {
+						<div class="help">{ i18n.T(ctx, "servers.cloudflare.zones_none") }</div>
+					}
+					for _, z := range v.Listed {
+						<label class="check"><input type="checkbox" name="zone" value={ z.Name } checked?={ slices.Contains(v.Allowed, z.Name) }/><span>{ z.Name }</span></label>
+					}
+					if len(v.Listed) > 0 {
+						<div class="help">{ i18n.T(ctx, "servers.cloudflare.zones_help") }</div>
+					}
+				</div>
+				<div class="form-actions"><button type="submit" class="pc-btn" disabled?={ len(v.Listed) == 0 }>{ i18n.T(ctx, "servers.cloudflare.zones_save") }</button></div>
+			}
+		}
+		<div class="form">
+			<div class="form-actions">
+				<button type="button" class="pc-btn" data-action="cloudflare.test" hx-post="/settings/integrations/cloudflare/test" hx-target="#cf-test" hx-swap="innerHTML" disabled?={ !v.TokenSet }>{ i18n.T(ctx, "servers.cloudflare.test") }</button>
+			</div>
+			<div id="cf-test" aria-live="polite"></div>
+		</div>
 	}
+}
+
+templ cloudflareTestFragment(count int, errMsg string) {
+	@alertMsg(pick(errMsg != "", "gold", "pine"), pick(errMsg != "", "alert", "status"), pick(errMsg != "", errMsg, i18n.T(ctx, "servers.cloudflare.test_ok", i18n.Args{"n": itoa(count)})))
 }

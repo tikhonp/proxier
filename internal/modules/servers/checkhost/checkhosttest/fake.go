@@ -19,10 +19,9 @@ import (
 
 // Answer is what a node says about a host.
 type Answer struct {
-	MS    int    // connect time when Error is empty
-	Error string // "Connection timed out", "Connection refused"
-	// Pending: the node never answers (still null when the wait ends).
-	Pending bool
+	MS      int    // connect time when Error is empty
+	Error   string // "Connection timed out", "Connection refused"
+	Pending bool   // never answers (stays null)
 }
 
 // Check is a recorded request.
@@ -38,8 +37,7 @@ type Fake struct {
 	mu      sync.Mutex
 	nodes   []checkhost.Node
 	answers map[string]Answer // "host|node"
-	def     func(hostPort, node string) Answer
-	polls   int // result polls that answer null before the nodes answer
+	polls   int               // result polls answering null before answering
 	status  int
 	checks  []Check
 	reqs    map[string]*request
@@ -54,26 +52,27 @@ type request struct {
 
 // New starts the fake with a few Russian nodes and a few abroad.
 func New(t testing.TB) *Fake {
-	f := &Fake{answers: map[string]Answer{}, reqs: map[string]*request{}}
-	f.nodes = []checkhost.Node{
-		{Name: "ru1.node.check-host.net", Country: "ru", City: "Moscow"},
-		{Name: "ru2.node.check-host.net", Country: "ru", City: "Moscow"},
-		{Name: "ru3.node.check-host.net", Country: "ru", City: "Saint Petersburg"},
-		{Name: "de1.node.check-host.net", Country: "de", City: "Nuremberg"},
-		{Name: "de2.node.check-host.net", Country: "de", City: "Langen"},
-		{Name: "nl1.node.check-host.net", Country: "nl", City: "Amsterdam"},
-		{Name: "se1.node.check-host.net", Country: "se", City: "Stockholm"},
-		{Name: "us1.node.check-host.net", Country: "us", City: "Los Angeles"},
+	f := &Fake{
+		answers: map[string]Answer{},
+		reqs:    map[string]*request{},
+		nodes: []checkhost.Node{
+			{Name: "ru1.node.check-host.net", Country: "ru", City: "Moscow"},
+			{Name: "ru2.node.check-host.net", Country: "ru", City: "Moscow"},
+			{Name: "ru3.node.check-host.net", Country: "ru", City: "Saint Petersburg"},
+			{Name: "de1.node.check-host.net", Country: "de", City: "Nuremberg"},
+			{Name: "de2.node.check-host.net", Country: "de", City: "Langen"},
+			{Name: "nl1.node.check-host.net", Country: "nl", City: "Amsterdam"},
+			{Name: "se1.node.check-host.net", Country: "se", City: "Stockholm"},
+			{Name: "us1.node.check-host.net", Country: "us", City: "Los Angeles"},
+		},
 	}
-	f.def = func(string, string) Answer { return Answer{MS: 20} }
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	f.URL = srv.URL
 	return f
 }
 
-// Client is a client for the fake with fast polling. Its direct way gets no
-// answer while the fake is Blocked.
+// Client is a client for the fake with fast polling; direct dials fail while Blocked.
 func (f *Fake) Client() *checkhost.Client {
 	dialer := &net.Dialer{}
 	direct := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -88,57 +87,24 @@ func (f *Fake) Client() *checkhost.Client {
 	return &checkhost.Client{BaseURL: f.URL, HTTP: &http.Client{Transport: direct}, Poll: time.Millisecond, Wait: 60 * time.Millisecond}
 }
 
-// Block makes the direct way of Client get no answer, as the service's
-// addresses do from home; false lifts it. Other ways still reach the fake.
-func (f *Fake) Block(on bool) {
-	f.mu.Lock()
-	f.blocked = on
-	f.mu.Unlock()
-}
-
 // Addr is the fake's listening address, where a route around the block dials.
 func (f *Fake) Addr() string { return strings.TrimPrefix(f.URL, "http://") }
 
-// SetNodes replaces the node list.
-func (f *Fake) SetNodes(n ...checkhost.Node) {
-	f.mu.Lock()
-	f.nodes = n
-	f.mu.Unlock()
-}
+// Block makes direct dials fail (true) or succeed (false).
+func (f *Fake) Block(on bool) { f.mu.Lock(); f.blocked = on; f.mu.Unlock() }
 
-// Set makes node answer a for host.
+// Set makes node answer a for hostPort.
 func (f *Fake) Set(hostPort, node string, a Answer) {
 	f.mu.Lock()
 	f.answers[hostPort+"|"+node] = a
 	f.mu.Unlock()
 }
 
-// SetAll makes every node's answer for host depend on its name: Russian nodes
-// (ru*) get ru, the others abroad.
-func (f *Fake) SetAll(ru, abroad Answer) {
-	f.mu.Lock()
-	f.def = func(_, node string) Answer {
-		if strings.HasPrefix(node, "ru") {
-			return ru
-		}
-		return abroad
-	}
-	f.mu.Unlock()
-}
+// PollsBeforeAnswer makes the first n result polls answer null.
+func (f *Fake) PollsBeforeAnswer(n int) { f.mu.Lock(); f.polls = n; f.mu.Unlock() }
 
-// PollsBeforeAnswer makes the first n result polls of a check answer null.
-func (f *Fake) PollsBeforeAnswer(n int) {
-	f.mu.Lock()
-	f.polls = n
-	f.mu.Unlock()
-}
-
-// Fail makes every request answer with this HTTP status; 0 lifts it.
-func (f *Fake) Fail(status int) {
-	f.mu.Lock()
-	f.status = status
-	f.mu.Unlock()
-}
+// Fail makes every request answer with status; 0 lifts it.
+func (f *Fake) Fail(status int) { f.mu.Lock(); f.status = status; f.mu.Unlock() }
 
 // Checks lists the TCP checks asked for, in order.
 func (f *Fake) Checks() []Check {
@@ -157,7 +123,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.URL.Path == "/nodes/hosts":
-		nodes := map[string]any{}
+		nodes := make(map[string]any, len(f.nodes))
 		for _, n := range f.nodes {
 			nodes[n.Name] = map[string]any{"asn": "AS1", "ip": "192.0.2.1", "location": []string{n.Country, strings.ToUpper(n.Country), n.City}}
 		}
@@ -177,11 +143,11 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.polls++
-		out := map[string]any{}
+		out := make(map[string]any, len(req.check.Nodes))
 		for _, n := range req.check.Nodes {
 			a, ok := f.answers[req.check.HostPort+"|"+n]
 			if !ok {
-				a = f.def(req.check.HostPort, n)
+				a = Answer{MS: 20}
 			}
 			switch {
 			case a.Pending || req.polls <= f.polls:

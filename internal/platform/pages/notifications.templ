@@ -1,18 +1,13 @@
 package pages
 
 import (
-	"fmt"
-
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
 templ notificationsPage(s ui.Shell, pages []ui.SettingsPage, v notificationsView) {
 	@ui.SettingsLayout(s, pages, "notifications") {
-		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.notifications") }</h2>
-			<p>{ i18n.T(ctx, "settings.notifications.note") }</p>
-		</div>
+		@setHead(i18n.T(ctx, "settings.notifications"), i18n.T(ctx, "settings.notifications.note"))
 		@chatForms(v.Chat)
 		for _, g := range v.Groups {
 			<details class="rules" open aria-label={ moduleLabel(ctx, g.Module) }>
@@ -27,20 +22,19 @@ templ notificationsPage(s ui.Shell, pages []ui.SettingsPage, v notificationsView
 				</summary>
 				for _, r := range g.Rules {
 					<form method="post" action={ "/settings/notifications/" + r.Type.Name } class="row rule" id={ "rule-" + r.Type.Name } data-row={ r.Type.Name }>
-						<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+						@ui.CSRFInput()
 						<input type="hidden" name="enabled" value={ onValue(!r.Enabled) }/>
 						if v.OnlyChange {
 							<input type="hidden" name="show" value="changed"/>
 						}
 						<span class="caret" aria-hidden="true">›</span>
-						<button type="submit" role="switch" class="pc-sw" aria-checked={ fmt.Sprint(r.Enabled) } aria-label={ r.Type.Name } data-key=" " data-row-only="1"></button>
+						<button type="submit" role="switch" class="pc-sw" aria-checked={ ui.BoolStr(r.Enabled) } aria-label={ r.Type.Name } data-key=" " data-row-only="1"></button>
 						<span class="bold cut" title={ r.Type.Name }>{ r.Type.Name }</span>
 						<span class="subtle">{ r.Type.Description }</span>
 						<span class={ "sm", templ.KV("changed", r.Enabled != r.Default), templ.KV("muted", r.Enabled == r.Default) }>
-							if r.Enabled == r.Default {
-								{ i18n.T(ctx, defaultKey(r.Default)) }
-							} else {
-								{ i18n.T(ctx, defaultKey(r.Default)) } · { i18n.T(ctx, "notifications.changed") }
+							{ i18n.T(ctx, defaultKey(r.Default)) }
+							if r.Enabled != r.Default {
+								· { i18n.T(ctx, "notifications.changed") }
 							}
 						</span>
 					</form>

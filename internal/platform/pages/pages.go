@@ -5,6 +5,8 @@ package pages
 import (
 	"context"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 
 	"github.com/jmoiron/sqlx"
@@ -57,26 +59,20 @@ type Deps struct {
 	Nav           []ui.NavItem
 	SettingsPages []ui.SettingsPage
 	Searchers     []Searcher
-	// Integrators add rows to Settings → Integrations after the platform's own.
-	Integrators []Integrator
-	// Dashboards add areas to the dashboard after the platform's own.
-	Dashboards []Dashboarder
-	Jobs       *jobs.System
-	Query      sqlx.QueryerContext // the read pool, for Activity
-	Events     *events.Catalog
-	Notify     *notify.Service
-	Telegram   *telegram.Channel
-	Bot        *bot.Service
-	SSH        *sshx.SSH
-	Tailnet    *tailnet.Node
-	Backup     *backup.Service
-	Namers     []Namer
-	// Owners list what each member owns, for Activity and Jobs at
-	// activity: own.
-	Owners []SubjectOwner
-	// Closing is closed when the server starts shutting down; live streams
-	// end then.
-	Closing <-chan struct{}
+	Integrators   []Integrator
+	Dashboards    []Dashboarder
+	Jobs          *jobs.System
+	Query         sqlx.QueryerContext // the read pool, for Activity
+	Events        *events.Catalog
+	Notify        *notify.Service
+	Telegram      *telegram.Channel
+	Bot           *bot.Service
+	SSH           *sshx.SSH
+	Tailnet       *tailnet.Node
+	Backup        *backup.Service
+	Namers        []Namer
+	Owners        []SubjectOwner
+	Closing       <-chan struct{}
 }
 
 type handler struct {
@@ -89,7 +85,7 @@ type handler struct {
 // layout's data, which modules' pages use through web.Routes.Shell.
 func Register(r web.Routes, d Deps) func(c *echo.Context, title, path string) ui.Shell {
 	h := &handler{Deps: d, secure: d.Cfg.BaseURL != nil && d.Cfg.BaseURL.Scheme == "https",
-		names: newSubjectNames(d.Log, d.Settings, d.Namers)}
+		names: newSubjectNames(d.Log, d.Namers)}
 
 	r.Open.GET("/login", h.loginPage)
 	// a HEAD that matches no route meets the session check, which sends it to
@@ -102,8 +98,6 @@ func Register(r web.Routes, d Deps) func(c *echo.Context, title, path string) ui
 	r.Open.GET("/setup/:token", h.setupPage)
 	r.Open.POST("/setup/:token", h.setupPost)
 
-	// Every member's, whatever their grant: their own sign-in and language,
-	// and pages that show only what the grant reaches.
 	me := r.Member
 	me.POST("/logout", h.logout)
 	me.GET("/", h.dashboard)
@@ -128,7 +122,6 @@ func Register(r web.Routes, d Deps) func(c *echo.Context, title, path string) ui
 	me.POST("/settings/notifications/telegram/test", h.notificationsTest)
 	me.POST("/notifications/:id/retry", h.notificationRetry)
 
-	// Cancel and Retry also need the job's own area (jobManage).
 	activity := r.Area(access.Activity).View
 	activity.GET("/jobs", h.jobsPage)
 	activity.GET("/jobs/cell", h.jobsCell)
@@ -139,39 +132,39 @@ func Register(r web.Routes, d Deps) func(c *echo.Context, title, path string) ui
 	activity.POST("/jobs/:id/retry", h.jobRetry)
 	activity.GET("/activity", h.activityPage)
 
-	settings := r.Area(access.Settings).Manage
-	settings.POST("/jobs/demo", h.runDemo)
-	settings.POST("/settings/general", h.generalSave)
-	settings.POST("/settings/security/lockout", h.saveLockout)
-	settings.GET("/settings/members", h.membersPage)
-	settings.GET("/settings/members/new", h.memberNewPage)
-	settings.POST("/settings/members", h.memberAdd)
-	settings.GET("/settings/members/:id", h.memberPage)
-	settings.POST("/settings/members/:id/access", h.memberAccess)
-	settings.POST("/settings/members/:id/setup-link", h.memberSetupLink)
-	settings.POST("/settings/members/:id/remove", h.memberRemove)
-	settings.GET("/settings/integrations", h.integrationsPage)
-	settings.GET("/settings/integrations/tailnet", h.tailnetPage)
-	settings.POST("/settings/integrations/tailnet/reauth", h.tailnetReauth)
-	settings.GET("/settings/integrations/telegram", h.telegramPage)
-	settings.POST("/settings/integrations/telegram/token", h.telegramToken)
-	settings.GET("/settings/ssh", h.sshPage)
-	settings.POST("/settings/ssh/regenerate", h.sshRegenerate)
-	settings.POST("/settings/ssh/personal-keys", h.sshPersonalKeys)
-	settings.POST("/settings/ssh/hosts/:id/accept", h.sshAccept)
-	settings.POST("/settings/ssh/hosts/:id/forget", h.sshForget)
-	settings.GET("/settings/backups", h.backupsPage)
-	settings.POST("/settings/backups", h.backupsSave)
-	settings.POST("/settings/backups/run", h.backupsRun)
-	settings.GET("/settings/backups/latest", h.backupsLatest)
+	cfg := r.Area(access.Settings).Manage
+	cfg.POST("/jobs/demo", h.runDemo)
+	cfg.POST("/settings/general", h.generalSave)
+	cfg.POST("/settings/security/lockout", h.saveLockout)
+	cfg.GET("/settings/members", h.membersPage)
+	cfg.GET("/settings/members/new", h.memberNewPage)
+	cfg.POST("/settings/members", h.memberAdd)
+	cfg.GET("/settings/members/:id", h.memberPage)
+	cfg.POST("/settings/members/:id/access", h.memberAccess)
+	cfg.POST("/settings/members/:id/setup-link", h.memberSetupLink)
+	cfg.POST("/settings/members/:id/remove", h.memberRemove)
+	cfg.GET("/settings/integrations", h.integrationsPage)
+	cfg.GET("/settings/integrations/tailnet", h.tailnetPage)
+	cfg.POST("/settings/integrations/tailnet/reauth", h.tailnetReauth)
+	cfg.GET("/settings/integrations/telegram", h.telegramPage)
+	cfg.POST("/settings/integrations/telegram/token", h.telegramToken)
+	cfg.GET("/settings/ssh", h.sshPage)
+	cfg.POST("/settings/ssh/regenerate", h.sshRegenerate)
+	cfg.POST("/settings/ssh/personal-keys", h.sshPersonalKeys)
+	cfg.POST("/settings/ssh/hosts/:id/accept", h.sshAccept)
+	cfg.POST("/settings/ssh/hosts/:id/forget", h.sshForget)
+	cfg.GET("/settings/backups", h.backupsPage)
+	cfg.POST("/settings/backups", h.backupsSave)
+	cfg.POST("/settings/backups/run", h.backupsRun)
+	cfg.GET("/settings/backups/latest", h.backupsLatest)
 	return h.shell
 }
 
 var groupOrder = []string{"overview", "servers", "subscriptions", "routing", "routerscripts", "system"}
 
-// shell builds the layout's data for the current request.
 func (h *handler) shell(c *echo.Context, title, path string) ui.Shell {
-	q := web.FromContext(c.Request().Context())
+	ctx := c.Request().Context()
+	q := web.FromContext(ctx)
 	s := ui.Shell{
 		Title: title, Path: path, Lang: q.Loc.Lang, Grant: q.Grant,
 		Nav: h.navGroups(q.Grant), Keys: h.keymap(q.Grant), PageKeys: "ui.hints.default",
@@ -182,21 +175,17 @@ func (h *handler) shell(c *echo.Context, title, path string) ui.Shell {
 	if q.Session != nil {
 		s.CSRF = q.Session.CSRF
 	}
-	// Each member is warned of their own notifications failing.
-	if q.Member != nil {
-		if bad, err := h.Notify.LatestFailed(c.Request().Context(), q.Member.ID); err != nil {
-			h.Log.Error("pages: notification health", "error", err)
-		} else if bad {
-			s.Warning = &ui.HeaderWarning{Text: i18n.T(c.Request().Context(), "ui.warn.telegram_failing"), Href: "/#failed-notifications"}
-		}
-	}
 	if q.Member != nil {
 		s.Member = q.Member.Username
+		if bad, err := h.Notify.LatestFailed(ctx, q.Member.ID); err != nil {
+			h.Log.Error("pages: notification health", "error", err)
+		} else if bad {
+			s.Warning = &ui.HeaderWarning{Text: i18n.T(ctx, "ui.warn.telegram_failing"), Href: "/#failed-notifications"}
+		}
 	}
 	return s
 }
 
-// navGroups is the sidebar of a member with grant g: only what they see.
 func (h *handler) navGroups(g access.Grant) []ui.NavGroup {
 	by := map[string][]ui.NavItem{}
 	for _, it := range h.Nav {
@@ -217,24 +206,13 @@ func (h *handler) navGroups(g access.Grant) []ui.NavGroup {
 	for _, g := range groupOrder {
 		add(g)
 	}
-	rest := make([]string, 0, len(by))
-	for g := range by {
-		rest = append(rest, g)
-	}
-	sort.Strings(rest)
-	for _, g := range rest {
+	for _, g := range slices.Sorted(maps.Keys(by)) {
 		add(g)
 	}
 	return out
 }
 
-// keymap is the ? sheet. The g letters come from the nav, so only pages that
-// exist and the member sees are listed.
 func (h *handler) keymap(g access.Grant) ui.Keymap {
-	anywhere := ui.KeyGroup{Where: "keys.anywhere", Keys: []ui.Key{
-		{Keys: "/", What: "keys.search"}, {Keys: ":", What: "keys.actions"}, {Keys: "?", What: "keys.keys"}, {Keys: "esc", What: "keys.esc"},
-		{Keys: "g g  G", What: "keys.top_bottom"}, {Keys: "⌃D ⌃U", What: "keys.half"}, {Keys: "i", What: "keys.field"},
-	}}
 	goTo := ui.KeyGroup{Where: "keys.goto"}
 	for _, ng := range h.navGroups(g) {
 		for _, it := range ng.Items {
@@ -243,12 +221,15 @@ func (h *handler) keymap(g access.Grant) ui.Keymap {
 			}
 		}
 	}
-	return ui.Keymap{anywhere, goTo,
+	return ui.Keymap{
+		{Where: "keys.anywhere", Keys: []ui.Key{
+			{Keys: "/", What: "keys.search"}, {Keys: ":", What: "keys.actions"}, {Keys: "?", What: "keys.keys"}, {Keys: "esc", What: "keys.esc"},
+			{Keys: "g g  G", What: "keys.top_bottom"}, {Keys: "⌃D ⌃U", What: "keys.half"}, {Keys: "i", What: "keys.field"},
+		}},
+		goTo,
 		{Where: "keys.lists", Keys: []ui.Key{{Keys: "j k", What: "keys.move"}, {Keys: "⌃N ⌃P", What: "keys.move_ctrl"}, {Keys: "↵", What: "keys.open"},
 			{Keys: "e", What: "keys.edit"}, {Keys: "x", What: "keys.delete"}}},
 		{Where: "keys.settings", Keys: []ui.Key{{Keys: "[ ]", What: "keys.sections"}, {Keys: "⌘↵", What: "keys.save"}}},
 		{Where: "keys.log", Keys: []ui.Key{{Keys: "f", What: "keys.follow"}, {Keys: "G", What: "keys.log_end"}}},
 	}
 }
-
-func (h *handler) cookieSecure() bool { return h.secure }

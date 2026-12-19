@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"strings"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/params"
@@ -17,7 +16,6 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/events"
 )
 
-// The ports' field names, as the form's.
 var (
 	linkFields   = map[string]string{"name": "link.name", "subscription": "link.subscription"}
 	routerFields = map[string]string{
@@ -26,23 +24,20 @@ var (
 	}
 )
 
-// merge adds a port's field errors to fe under the form's names; a field the
-// form doesn't have lands on fallback. Anything else is returned.
 func merge(fe store.FieldErrors, err error, names map[string]string, fallback string) error {
 	var pe map[string]string
 	var le subscriptions.FieldErrors
 	var re routing.FieldErrors
-	switch {
-	case errors.As(err, &le):
+	if errors.As(err, &le) {
 		pe = le
-	case errors.As(err, &re):
+	} else if errors.As(err, &re) {
 		pe = re
-	default:
+	} else {
 		return err
 	}
 	for k, v := range pe {
-		name, ok := names[k]
-		if !ok {
+		name := names[k]
+		if name == "" {
 			name = fallback
 		}
 		if fe[name] == "" {
@@ -52,89 +47,65 @@ func merge(fe store.FieldErrors, err error, names map[string]string, fallback st
 	return nil
 }
 
-// Generate checks the form, then creates the link, registers the router and
-// saves the generation in one transaction, or nothing at all. Field errors
-// (store.FieldErrors, the form's keys) gather the check's and both ports'
-// refusals.
 func (s *Service) Generate(ctx context.Context, w access.Who, scriptID int64, f Form, actor string) (int64, error) {
 	v, err := s.Check(ctx, w, scriptID, f)
 	if err != nil {
 		return 0, err
 	}
-	fe := store.FieldErrors{}
+	fe, values := store.FieldErrors{}, maps.Clone(v.values)
 	maps.Copy(fe, v.Plan.Errors)
-	values := maps.Clone(v.values)
 	var gid int64
 	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		now := db.At(s.d.Now())
-		var err error
-		gid, err = store.InsertGeneration(ctx, tx, store.Generation{
-			OwnerID: w.Member, ScriptID: scriptID, Version: v.Form.Version, RouterName: v.Form.RouterName, FileName: v.Plan.FileName, CreatedAt: now, CreatedBy: actor,
-		})
-		if err != nil {
+		if gid, err = store.InsertGeneration(ctx, tx, store.Generation{
+			OwnerID: w.Member, ScriptID: scriptID, Version: v.Form.Version, RouterName: v.Form.RouterName,
+			FileName: v.Plan.FileName, CreatedAt: now, CreatedBy: actor,
+		}); err != nil {
 			return err
 		}
-		row := store.Generation{ID: gid}
-
-		// both ports are asked even when the first refuses (each writes
-		// nothing then), so every refusal shows at once
-		var link *subscriptions.IssuedLink
-		switch v.Form.Link.Mode {
-		case LinkCreate:
-			if v.linkSub != nil {
-				l, err := s.d.Links.Issue(ctx, tx, w, v.linkNm, v.linkSub.ID, actor)
-				if err := merge(fe, err, linkFields, "link.name"); err != nil {
-					return err
-				}
-				if err == nil {
-					link, row.LinkCreated = &l, true
-				}
+		row, link, router := store.Generation{ID: gid}, v.link, v.router
+		if v.Form.Link.Mode == LinkCreate && v.linkSub != nil {
+			l, err := s.d.Links.Issue(ctx, tx, w, v.linkNm, v.linkSub.ID, actor)
+			if err := merge(fe, err, linkFields, "link.name"); err != nil {
+				return err
 			}
-		case LinkExisting:
-			link = v.link
+			if err == nil {
+				link, row.LinkCreated = &l, true
+			}
 		}
-		var router *routing.RegisteredRouter
-		switch v.Form.Router.Mode {
-		case RouterNew:
-			if v.reg.Host != "" {
-				r, err := s.d.Routers.Register(ctx, tx, w, v.reg, actor)
-				if err := merge(fe, err, routerFields, "router.host"); err != nil {
-					return err
-				}
-				if err == nil {
-					router, row.RouterRegistered = &r, true
-				}
+		if v.Form.Router.Mode == RouterNew && v.reg.Host != "" {
+			r, err := s.d.Routers.Register(ctx, tx, w, v.reg, actor)
+			if err := merge(fe, err, routerFields, "router.host"); err != nil {
+				return err
 			}
-		case RouterExisting:
-			router = v.router
+			if err == nil {
+				router, row.RouterRegistered = &r, true
+			}
 		}
 		if len(fe) > 0 {
 			return fe
 		}
-
-		// the final values: what the link, the router and the key are now
+		plain, secrets := map[string]string{}, map[string]string{}
 		for _, p := range v.Parsed.Params {
 			switch lock(p, v.Form) {
 			case "link":
 				values[p.Name] = link.URL
 			case "router":
-				values[p.Name] = router.AddressList
 				if p.Annotations.Fill == params.FillForwarder {
 					values[p.Name] = router.Forwarder
+				} else {
+					values[p.Name] = router.AddressList
 				}
 			case "key":
 				row.KeyFingerprint = v.keyFP
 			}
-		}
-		plain, secrets := map[string]string{}, map[string]string{}
-		for _, p := range v.Parsed.Params {
 			val := values[p.Name]
 			if val != p.Default {
 				if _, err := params.Literal(p, val); err != nil {
 					fe["param."+p.Name] = err.Error()
 				}
 			}
-			if secret(p) {
+			if p.IsSecret() {
 				secrets[p.Name] = val
 			} else {
 				plain[p.Name] = val
@@ -143,19 +114,11 @@ func (s *Service) Generate(ctx context.Context, w access.Who, scriptID int64, f 
 		if len(fe) > 0 {
 			return fe
 		}
-		b, err := json.Marshal(plain)
-		if err != nil {
-			return err
-		}
-		row.Vals = string(b)
+		row.Vals, row.Changed = db.JSON[map[string]string]{V: plain}, params.Changed(v.Parsed, values)
 		if len(secrets) > 0 {
-			sb, err := json.Marshal(secrets)
-			if err != nil {
-				return err
-			}
+			sb, _ := json.Marshal(secrets)
 			row.Secrets = s.d.Vault.Seal(sb, secretsAAD(gid))
 		}
-		row.Changed = strings.Join(params.Changed(v.Parsed, values), ",")
 		if link != nil {
 			row.LinkID, row.LinkName = link.ID, link.Name
 		}
@@ -165,7 +128,7 @@ func (s *Service) Generate(ctx context.Context, w access.Who, scriptID int64, f 
 		if err := store.UpdateGeneration(ctx, tx, row); err != nil {
 			return err
 		}
-		_, err = s.d.Events.Record(ctx, tx, events.Event{Time: now, Type: "routerscript.generated", Subject: Subject(gid), Actor: actor, Payload: map[string]any{
+		_, err := s.d.Events.Record(ctx, tx, events.Event{Time: now, Type: "routerscript.generated", Subject: Subject(gid), Actor: actor, Payload: map[string]any{
 			"script": v.Script.Name, "version": v.Form.Version, "router": v.Form.RouterName, "link": row.LinkName,
 			"registered": row.RouterRegistered, "link_created": row.LinkCreated,
 		}})

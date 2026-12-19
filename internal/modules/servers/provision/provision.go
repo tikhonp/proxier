@@ -2,10 +2,14 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/conf"
+	"github.com/tikhonp/proxier/internal/modules/servers/country"
 	"github.com/tikhonp/proxier/internal/modules/servers/dns"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/gen"
@@ -31,18 +36,13 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-// JobType is the provisioning job.
-const JobType = "servers.provision"
-
-// rootPasswordSecret is the job secret that holds root's password until the
-// deploy user's key login works.
-const rootPasswordSecret = "root_password"
-
-// maxFailedError is how much of an error the server row and the event keep.
-const maxFailedError = 2000
-
-// Step names, in order. They are the job's steps, stored and matched on resume.
 const (
+	// JobType is the provisioning job.
+	JobType            = "servers.provision"
+	rootPasswordSecret = "root_password"
+	maxFailedError     = 2000
+	secretMask         = "•••"
+
 	StepPreflight     = "preflight"
 	StepInstallAccess = "install-access"
 	StepBootstrap     = "base-bootstrap"
@@ -56,6 +56,9 @@ const (
 	StepActivate      = "activate"
 )
 
+// ErrNotAllowed is returned for an action the server's state does not allow.
+var ErrNotAllowed = errors.New("provision: not allowed in this state")
+
 // Deps is what provisioning needs of the platform and the module.
 type Deps struct {
 	DB        *db.DB
@@ -66,20 +69,16 @@ type Deps struct {
 	Settings  *settings.Store
 	Store     *store.Store
 	Templates *templates.Service
-	// DNS and Waiter are read at use, because tests replace the module's.
-	DNS    func() dns.Driver
-	Waiter func() dns.Waiter
-	// Routing is routing's guard, read at use (set after Init); nil or a nil
-	// result checks nothing.
-	Routing func() RoutingGuard
-	Log     *slog.Logger
+	DNS       func() dns.Driver
+	Waiter    func() dns.Waiter
+	Routing   func() RoutingGuard
+	Log       *slog.Logger
 }
 
 // RoutedName is a hostname a routing list covers.
 type RoutedName struct{ Hostname, Domain, Service, List string }
 
-// RoutingGuard tells which hostnames a routing list covers: Proxier's own
-// checks of such a server would go into the router's tunnel.
+// RoutingGuard tells which hostnames a routing list covers.
 type RoutingGuard interface {
 	Covering(ctx context.Context, hostnames []string) ([]RoutedName, error)
 }
@@ -87,14 +86,9 @@ type RoutingGuard interface {
 // Service provisions servers.
 type Service struct {
 	Deps
-	Now func() time.Time
-
-	// ProxyTest runs one proxy test; the default is proxy.Test. ProxyOptions
-	// may adjust the options (tests point the endpoint at an in-process server).
-	ProxyTest    func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result
-	ProxyOptions func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Options
-	// RemoteEnv makes the environment of remote steps (waits are paced there);
-	// SmokeAttempts and SmokeGap pace the smoke test (3 tries, 20 s apart).
+	Now           func() time.Time
+	ProxyTest     func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result
+	ProxyOptions  func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Options
 	RemoteEnv     func(log *jobs.Logger) remote.Env
 	SmokeAttempts int
 	SmokeGap      time.Duration
@@ -107,14 +101,10 @@ func New(d Deps) *Service {
 	return &Service{Deps: d, Now: time.Now, ProxyTest: proxy.Test, SmokeAttempts: 3, SmokeGap: 20 * time.Second}
 }
 
-func (s *Service) now() time.Time { return s.Now() }
-
 func (s *Service) env(log *jobs.Logger, srv store.Server) remote.Env {
-	var e remote.Env
+	e := remote.Env{Log: log}
 	if s.RemoteEnv != nil {
 		e = s.RemoteEnv(log)
-	} else {
-		e = remote.Env{Log: log}
 	}
 	e.User, e.NoSudo = srv.LoginUser(), !srv.NeedsSudo()
 	return e
@@ -122,11 +112,17 @@ func (s *Service) env(log *jobs.Logger, srv store.Server) remote.Env {
 
 // JobType returns the job type to register.
 func (s *Service) JobType() jobs.Type {
-	step := func(name string, fn func(ctx context.Context, r *jobs.Run, d *data) error) jobs.Step {
-		return jobs.Step{Name: name, Run: s.step(fn)}
+	step := func(name string, fn func(context.Context, *jobs.Run, *data) error) jobs.Step {
+		return jobs.CancellableStep(name, func(ctx context.Context, r *jobs.Run) error {
+			d, err := s.load(ctx, r)
+			if err != nil {
+				return err
+			}
+			return fn(ctx, r, d)
+		})
 	}
 	return jobs.Type{
-		Name: JobType, Queue: jobs.Provisioning, MaxAttempts: 1, // a failure is the admin's to retry: retries ask for input
+		Name: JobType, Queue: jobs.Provisioning, MaxAttempts: 1,
 		Steps: []jobs.Step{
 			step(StepPreflight, s.preflight),
 			step(StepInstallAccess, s.installAccess),
@@ -140,13 +136,15 @@ func (s *Service) JobType() jobs.Type {
 			step(StepSmokeTest, s.smokeTest),
 			step(StepActivate, s.activate),
 		},
-		OnFailed:    s.onFailed,
-		OnCancelled: s.onCancelled,
+		OnFailed: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
+			return s.stopped(ctx, tx, j, j.Step, cause.Error(), false)
+		},
+		OnCancelled: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, _ string) error {
+			return s.stopped(ctx, tx, j, j.Step, "cancelled", true)
+		},
 	}
 }
 
-// data is everything a step reads about its server, loaded fresh by every step
-// so a resumed job sees what earlier steps and earlier runs stored.
 type data struct {
 	Payload jobPayload
 	Server  store.Server
@@ -154,116 +152,83 @@ type data struct {
 	Files   map[string][]byte
 	Man     *manifest.Manifest
 	Params  map[string]string // public and secret
+	Secret  map[string]string
 	Gen     map[string]string
 	Addrs   []render.Address
 }
 
-// step wraps a step function: it loads the server, ends the step's context
-// when the admin cancels, and turns what a cancel breaks into ErrCancelled.
-func (s *Service) step(fn func(ctx context.Context, r *jobs.Run, d *data) error) func(context.Context, *jobs.Run) error {
-	return func(ctx context.Context, r *jobs.Run) error {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		go func() {
-			select {
-			case <-r.Cancelling():
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-		d, err := s.load(ctx, r)
-		if err == nil {
-			err = fn(ctx, r, d)
-		}
-		if err != nil {
-			select {
-			case <-r.Cancelling():
-				return jobs.ErrCancelled
-			default:
-			}
-		}
-		return err
+func (s *Service) loadServerState(ctx context.Context, serverID int64) (srv store.Server, addrs []render.Address, public, secret, genVals map[string]string, err error) {
+	if srv, err = store.GetServer(ctx, s.DB.R, serverID); err != nil {
+		return
 	}
+	extra, err := store.ServerAddresses(ctx, s.DB.R, srv.ID)
+	if err != nil {
+		return
+	}
+	addrs = RenderAddresses(srv, extra)
+	public = store.ParseParams(srv.Params)
+	if secret, err = sealed.OpenParams(s.Vault, srv.ID, srv.ParamsSecret); err != nil {
+		return
+	}
+	rows, err := store.GeneratedValues(ctx, s.DB.R, srv.ID)
+	if err != nil {
+		return
+	}
+	genVals, err = sealed.OpenGenerated(s.Vault, srv.ID, rows)
+	return
 }
 
-// load reads the server and its template version, and registers every
-// generated value and secret parameter for redaction before any remote call.
 func (s *Service) load(ctx context.Context, r *jobs.Run) (*data, error) {
 	d := &data{}
 	if err := r.Payload(&d.Payload); err != nil {
 		return nil, err
 	}
-	srv, err := store.GetServer(ctx, s.DB.R, d.Payload.ServerID)
+	srv, addrs, public, secret, genVals, err := s.loadServerState(ctx, d.Payload.ServerID)
 	if err != nil {
 		return nil, fmt.Errorf("load server %d: %w", d.Payload.ServerID, err)
 	}
-	d.Server = srv
-	extra, err := store.ServerAddresses(ctx, s.DB.R, srv.ID)
-	if err != nil {
-		return nil, err
-	}
-	d.Addrs = RenderAddresses(srv, extra)
 	tpl, err := store.GetTemplate(ctx, s.DB.R, srv.TemplateID)
 	if err != nil {
 		return nil, err
 	}
-	d.Slug = tpl.Slug
 	v, err := s.Templates.Version(ctx, srv.TemplateID, srv.TemplateVersion)
 	if err != nil {
 		return nil, fmt.Errorf("load template version %d: %w", srv.TemplateVersion, err)
 	}
-	d.Files = v.Files
 	m, fs := manifest.Parse(v.Files[manifest.Name])
 	if m == nil {
 		return nil, fmt.Errorf("the manifest of version %d does not parse: %v", srv.TemplateVersion, fs)
 	}
-	d.Man = m
-
-	d.Params = store.ParseParams(srv.Params)
-	secret, err := sealed.OpenParams(s.Vault, srv.ID, srv.ParamsSecret)
-	if err != nil {
-		return nil, err
-	}
-	for k, val := range secret {
-		d.Params[k] = val
+	for _, val := range secret {
 		r.Log().Redact(val)
 	}
-	rows, err := store.GeneratedValues(ctx, s.DB.R, srv.ID)
-	if err != nil {
-		return nil, err
-	}
-	if d.Gen, err = sealed.OpenGenerated(s.Vault, srv.ID, rows); err != nil {
-		return nil, err
-	}
-	for _, val := range d.Gen {
+	for _, val := range genVals {
 		r.Log().Redact(val)
 	}
+	maps.Copy(public, secret)
+	d.Server, d.Addrs, d.Slug, d.Files, d.Man, d.Params, d.Secret, d.Gen = srv, addrs, tpl.Slug, v.Files, m, public, secret, genVals
 	return d, nil
 }
 
-// renderContext is what templates see for this server.
-func (d *data) renderContext() render.Context {
+func renderServer(srv store.Server) render.Server {
+	ctry, loc := render.Where(srv.Country, srv.Prefix())
+	return render.Server{
+		Name: srv.Name, Number: srv.Number, IP: srv.IP, SSHIP: srv.ConnectIP(), SSHPort: srv.SSHPort,
+		Country: ctry, Location: loc, ManagementHostname: srv.ManagementHostname, ProxyHostname: srv.ProxyHostname,
+	}
+}
+
+func (d *data) render() (*render.Rendered, error) {
 	params := map[string]any{}
 	for _, p := range d.Man.Parameters {
 		if raw, ok := d.Params[p.Key]; ok {
 			params[p.Key] = render.ParamValue(p, raw)
 		}
 	}
-	ctry, loc := render.Where(d.Server.Country, d.Server.Prefix())
-	return render.Context{
-		Server: render.Server{
-			Name: d.Server.Name, Number: d.Server.Number, IP: d.Server.IP, SSHIP: d.Server.ConnectIP(), SSHPort: d.Server.SSHPort,
-			Country: ctry, Location: loc,
-			ManagementHostname: d.Server.ManagementHostname, ProxyHostname: d.Server.ProxyHostname,
-		},
-		Addresses: d.Addrs,
-		Params:    params, Gen: d.Gen, Template: render.Template{Slug: d.Slug, Version: d.Server.TemplateVersion},
-	}
-}
-
-// render renders the version for the server; the first problem is the error.
-func (d *data) render() (*render.Rendered, error) {
-	out, fs := render.Render(d.Man, d.Files, d.renderContext())
+	out, fs := render.Render(d.Man, d.Files, render.Context{
+		Server: renderServer(d.Server), Addresses: d.Addrs, Params: params, Gen: d.Gen,
+		Template: render.Template{Slug: d.Slug, Version: d.Server.TemplateVersion},
+	})
 	for _, f := range fs {
 		if f.Severity == "error" {
 			return nil, fmt.Errorf("rendering the template: %s", f)
@@ -282,12 +247,19 @@ func (s *Service) target(srv store.Server, user, password string) sshx.Target {
 	}
 }
 
-// connect opens the login user's connection with Proxier's key.
 func (s *Service) connect(ctx context.Context, r *jobs.Run, srv store.Server) (*sshx.Client, error) {
 	return s.SSH.Connect(ctx, s.target(srv, srv.LoginUser(), ""), r.Log())
 }
 
-// rootErr names a refused root login for what it is.
+func (s *Service) withSSH(ctx context.Context, r *jobs.Run, srv store.Server, fn func(*sshx.Client) error) error {
+	c, err := s.connect(ctx, r, srv)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	return fn(c)
+}
+
 func rootErr(err error) error {
 	if errors.Is(err, sshx.ErrAuth) {
 		return jobs.Permanent(errors.New("authentication failed: the server refused the root password"))
@@ -295,7 +267,6 @@ func rootErr(err error) error {
 	return err
 }
 
-// keyErr names a refused key login for what it is.
 func keyErr(user string, err error) error {
 	if errors.Is(err, sshx.ErrAuth) {
 		return jobs.Permanent(fmt.Errorf("authentication failed: the server refused Proxier's key for %s; put Proxier's public key (Settings → SSH) into that account's authorized_keys", user))
@@ -314,8 +285,7 @@ func (s *Service) preflight(ctx context.Context, r *jobs.Run, d *data) error {
 	var err error
 	if d.Server.KeyAccess() {
 		r.Log().Info("Connecting to %s:%d as %s with Proxier's key", d.Server.ConnectIP(), d.Server.SSHPort, d.Server.LoginUser())
-		c, err = s.connect(ctx, r, d.Server)
-		if err != nil {
+		if c, err = s.connect(ctx, r, d.Server); err != nil {
 			return keyErr(d.Server.LoginUser(), err)
 		}
 		defer func() { _ = c.Close() }()
@@ -328,8 +298,7 @@ func (s *Service) preflight(ctx context.Context, r *jobs.Run, d *data) error {
 			return jobs.Permanent(errors.New("the root password is needed; use Retry and enter it"))
 		}
 		r.Log().Info("Connecting to %s:%d as root", d.Server.ConnectIP(), d.Server.SSHPort)
-		c, err = s.SSH.Connect(ctx, s.target(d.Server, "root", pw), r.Log())
-		if err != nil {
+		if c, err = s.SSH.Connect(ctx, s.target(d.Server, "root", pw), r.Log()); err != nil {
 			return rootErr(err)
 		}
 		defer func() { _ = c.Close() }()
@@ -341,24 +310,19 @@ func (s *Service) preflight(ctx context.Context, r *jobs.Run, d *data) error {
 func (s *Service) installAccess(ctx context.Context, r *jobs.Run, d *data) error {
 	env := s.env(r.Log(), d.Server)
 	if d.Server.KeyAccess() {
-		// Key access is the admin's: the account already trusts Proxier's key.
-		// Nothing is created here; preflight has proved the key and root.
 		r.Log().Info("Access for %s is the account's own: Proxier's key is already installed", d.Server.LoginUser())
 		return nil
 	}
-	// A key login may already work: this is a resume after the password was
-	// erased, or after a crash between the key login and the erasure.
 	switch c, err := s.connect(ctx, r, d.Server); {
 	case err == nil:
 		defer func() { _ = c.Close() }()
-		if verr := remote.VerifyAccess(ctx, env, c); verr == nil {
+		if remote.VerifyAccess(ctx, env, c) == nil {
 			r.Log().Info("Access for %s is already in place", remote.DeployUser)
 			return r.DeleteSecret(ctx, rootPasswordSecret)
 		}
 	case !errors.Is(err, sshx.ErrAuth):
 		return err
 	}
-
 	pw, ok, _ := r.Secret(rootPasswordSecret)
 	if !ok || pw == "" {
 		return jobs.Permanent(errors.New("the root password is needed again; use Retry and enter it"))
@@ -387,25 +351,19 @@ func (s *Service) installAccess(ctx context.Context, r *jobs.Run, d *data) error
 	if err := remote.VerifyAccess(ctx, env, c); err != nil {
 		return err
 	}
-	// From here nothing can use or show the password.
 	return r.DeleteSecret(ctx, rootPasswordSecret)
 }
 
 func (s *Service) baseBootstrap(ctx context.Context, r *jobs.Run, d *data) error {
-	c, err := s.connect(ctx, r, d.Server)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	env := s.env(r.Log(), d.Server)
-	if d.Server.MinimalSetup() {
-		r.Log().Info("Server setup is deploy-only: no SSH hardening, firewall or TCP BBR")
-		return remote.MinimalBootstrap(ctx, env, c)
-	}
-	reconnect := func(ctx context.Context) (remote.Conn, error) {
-		return s.connect(ctx, r, d.Server)
-	}
-	return remote.BaseBootstrap(ctx, env, c, reconnect, d.Server.SSHPort, d.Man.Ports)
+	return s.withSSH(ctx, r, d.Server, func(c *sshx.Client) error {
+		env := s.env(r.Log(), d.Server)
+		if d.Server.MinimalSetup() {
+			r.Log().Info("Server setup is deploy-only: no SSH hardening, firewall or TCP BBR")
+			return remote.MinimalBootstrap(ctx, env, c)
+		}
+		reconnect := func(ctx context.Context) (remote.Conn, error) { return s.connect(ctx, r, d.Server) }
+		return remote.BaseBootstrap(ctx, env, c, reconnect, d.Server.SSHPort, d.Man.Ports)
+	})
 }
 
 func (s *Service) dnsStep(ctx context.Context, r *jobs.Run, d *data) error {
@@ -414,15 +372,23 @@ func (s *Service) dnsStep(ctx context.Context, r *jobs.Run, d *data) error {
 	if srv.ProxyHostname != srv.ManagementHostname {
 		names = append(names, srv.ProxyHostname)
 	}
+	w := s.Waiter()
 	if srv.ManualDNS {
 		if d.Payload.SkipDNS {
 			r.Log().Info("The DNS check is skipped: %s is a record made by hand, and the member checks it", srv.ManagementHostname)
 			return nil
 		}
-		return s.manualDNSStep(ctx, r, srv, names)
+		for _, name := range names {
+			r.Log().Info("%s is in none of the Cloudflare zones: its record is made by hand. Waiting for resolvers to show %s", name, name)
+			if err := w.Wait(ctx, w.Apex(ctx, name), name, srv.IP, r.Log()); errors.Is(err, dns.ErrNotVisible) {
+				return fmt.Errorf("%s does not point to %s on every resolver. Make sure the record A %s → %s exists at your DNS provider, then retry: %w", name, srv.IP, name, srv.IP, err)
+			} else if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	drv := s.DNS()
-	zones := map[string]string{}
+	drv, zones := s.DNS(), map[string]string{}
 	for _, name := range names {
 		rec, err := drv.Ensure(ctx, name, srv.IP, srv.Name, d.Payload.OverwriteDNS)
 		var conflict *dns.ConflictError
@@ -432,43 +398,22 @@ func (s *Service) dnsStep(ctx context.Context, r *jobs.Run, d *data) error {
 		if err != nil {
 			return err
 		}
-		err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 			return store.UpsertDNSRecord(ctx, tx, store.DNSRecord{
 				ServerID: srv.ID, Provider: rec.Provider, ZoneID: rec.ZoneID, Zone: rec.Zone, Name: rec.Name, Type: rec.Type,
 				Content: rec.Content, RecordID: rec.RecordID,
-			}, db.At(s.now()))
-		})
-		if err != nil {
+			}, db.At(s.Now()))
+		}); err != nil {
 			return err
 		}
 		zones[name] = rec.Zone
 		r.Log().Info("DNS record %s → %s is in place (DNS only, TTL 60)", name, srv.IP)
 	}
-	w := s.Waiter()
 	for _, name := range names {
 		r.Log().Info("Waiting for resolvers to show %s", name)
-		if err := w.Wait(ctx, zones[name], name, srv.IP, r.Log()); err != nil {
-			if errors.Is(err, dns.ErrNotVisible) {
-				return fmt.Errorf("%s is not visible on every resolver: %w", name, err)
-			}
-			return err
-		}
-	}
-	return nil
-}
-
-// manualDNSStep is the DNS step of a hostname in none of the Cloudflare
-// zones: the member made its record by hand, so Proxier writes nothing and
-// waits for the resolvers to show it, as for its own records.
-func (s *Service) manualDNSStep(ctx context.Context, r *jobs.Run, srv store.Server, names []string) error {
-	w := s.Waiter()
-	for _, name := range names {
-		r.Log().Info("%s is in none of the Cloudflare zones: its record is made by hand. Waiting for resolvers to show %s", name, name)
-		err := w.Wait(ctx, w.Apex(ctx, name), name, srv.IP, r.Log())
-		if errors.Is(err, dns.ErrNotVisible) {
-			return fmt.Errorf("%s does not point to %s on every resolver. Make sure the record A %s → %s exists at your DNS provider, then retry: %w", name, srv.IP, name, srv.IP, err)
-		}
-		if err != nil {
+		if err := w.Wait(ctx, zones[name], name, srv.IP, r.Log()); errors.Is(err, dns.ErrNotVisible) {
+			return fmt.Errorf("%s is not visible on every resolver: %w", name, err)
+		} else if err != nil {
 			return err
 		}
 	}
@@ -476,7 +421,7 @@ func (s *Service) manualDNSStep(ctx context.Context, r *jobs.Run, srv store.Serv
 }
 
 func (s *Service) generatedValues(ctx context.Context, r *jobs.Run, d *data) error {
-	all, created, err := ensureGenerated(d)
+	all, created, err := gen.Ensure(d.Man.Generated, d.Gen)
 	if err != nil {
 		return err
 	}
@@ -484,15 +429,14 @@ func (s *Service) generatedValues(ctx context.Context, r *jobs.Run, d *data) err
 		r.Log().Info("All %d generated values exist already", len(d.Gen))
 		return nil
 	}
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		for _, k := range created {
-			if err := store.PutGenerated(ctx, tx, d.Server.ID, k, sealed.SealGen(s.Vault, d.Server.ID, k, all[k]), db.At(s.now())); err != nil {
+			if err := store.PutGenerated(ctx, tx, d.Server.ID, k, sealed.SealGen(s.Vault, d.Server.ID, k, all[k]), db.At(s.Now())); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	for _, k := range created {
@@ -507,11 +451,10 @@ func (s *Service) uploadFiles(ctx context.Context, r *jobs.Run, d *data) error {
 	if err != nil {
 		return err
 	}
-	// Refuse unusable endpoints before uploading or starting the stack.
-	if _, err := sealed.Endpoints(rendered.Endpoints, flagOf(d.Server.Country), shownName(d.Server.Country), d.Server.Number); err != nil {
+	srv := d.Server
+	if _, err := sealed.Endpoints(rendered.Endpoints, country.Flag(srv.Country), country.Name(srv.Country, "en"), srv.Number); err != nil {
 		return jobs.Permanent(err)
 	}
-	srv := d.Server
 	dep, err := s.provisionDeployment(ctx, r, d)
 	if err != nil {
 		return err
@@ -532,18 +475,17 @@ func (s *Service) uploadFiles(ctx context.Context, r *jobs.Run, d *data) error {
 	for i, f := range rendered.Files {
 		files[i] = remote.File{Path: f.Path, Mode: f.Mode, Content: f.Content}
 	}
-	c, err := s.connect(ctx, r, srv)
-	if err != nil {
+	if err := s.withSSH(ctx, r, srv, func(c *sshx.Client) error {
+		_, err := remote.UploadFiles(ctx, s.env(r.Log(), srv), c, d.Man.Dir, files, previous)
 		return err
-	}
-	defer func() { _ = c.Close() }()
-	if _, err := remote.UploadFiles(ctx, s.env(r.Log(), srv), c, d.Man.Dir, files, previous); err != nil {
+	}); err != nil {
 		return err
 	}
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		rows := make([]store.DeployedFile, len(files))
 		for i, f := range files {
-			rows[i] = store.DeployedFile{DeploymentID: dep, Path: f.Path, Mode: int(f.Mode.Perm()), SHA256: sum(f.Content),
+			h := sha256.Sum256(f.Content)
+			rows[i] = store.DeployedFile{DeploymentID: dep, Path: f.Path, Mode: int(f.Mode.Perm()), SHA256: hex.EncodeToString(h[:]),
 				Content: sealed.SealFile(s.Vault, dep, f.Path, f.Content)}
 		}
 		if err := store.ReplaceDeployedFiles(ctx, tx, dep, rows); err != nil {
@@ -553,8 +495,6 @@ func (s *Service) uploadFiles(ctx context.Context, r *jobs.Run, d *data) error {
 	})
 }
 
-// provisionDeployment returns the server's running provision deployment, made
-// on the first run of this step; a retry reuses it, its files replaced.
 func (s *Service) provisionDeployment(ctx context.Context, r *jobs.Run, d *data) (int64, error) {
 	srv := d.Server
 	if dep, ok, err := store.RunningDeployment(ctx, s.DB.R, srv.ID, "provision"); err != nil {
@@ -562,21 +502,17 @@ func (s *Service) provisionDeployment(ctx context.Context, r *jobs.Run, d *data)
 	} else if ok {
 		return dep.ID, nil
 	}
-	secret, err := sealed.OpenParams(s.Vault, srv.ID, srv.ParamsSecret)
-	if err != nil {
-		return 0, err
-	}
 	var id int64
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		var err error
 		id, err = store.InsertDeployment(ctx, tx, store.Deployment{
 			ServerID: srv.ID, Kind: "provision", TemplateVersion: srv.TemplateVersion, Params: srv.Params,
-			JobID: nullInt(r.Info().ID),
-		}, db.At(s.now()))
+			JobID: sql.NullInt64{Int64: r.Info().ID, Valid: true},
+		}, db.At(s.Now()))
 		if err != nil {
 			return err
 		}
-		if blob := sealed.SealDeploymentSecrets(s.Vault, id, sealed.DeploymentSecrets{Params: secret, Gen: d.Gen}); blob != nil {
+		if blob := sealed.SealDeploymentSecrets(s.Vault, id, sealed.DeploymentSecrets{Params: d.Secret, Gen: d.Gen}); blob != nil {
 			return store.SetDeploymentParamsSecret(ctx, tx, id, blob)
 		}
 		return nil
@@ -591,22 +527,19 @@ func (s *Service) install(ctx context.Context, r *jobs.Run, d *data) error {
 	}
 	var steps []manifest.Step
 	for _, st := range rendered.Install {
-		if st.Kind != "base-bootstrap" && st.Kind != "upload-files" { // job steps of their own
+		if st.Kind != "base-bootstrap" && st.Kind != "upload-files" {
 			steps = append(steps, st)
 		}
 	}
-	c, err := s.connect(ctx, r, d.Server)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	for i, st := range steps {
-		r.Log().Info("Template step %d of %d: %s", i+1, len(steps), st.Kind)
-		if err := remote.RunStep(ctx, s.env(r.Log(), d.Server), c, d.Man.Dir, st); err != nil {
-			return err
+	return s.withSSH(ctx, r, d.Server, func(c *sshx.Client) error {
+		for i, st := range steps {
+			r.Log().Info("Template step %d of %d: %s", i+1, len(steps), st.Kind)
+			if err := remote.RunStep(ctx, s.env(r.Log(), d.Server), c, d.Man.Dir, st); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Service) endpointsStep(ctx context.Context, r *jobs.Run, d *data) error {
@@ -615,7 +548,7 @@ func (s *Service) endpointsStep(ctx context.Context, r *jobs.Run, d *data) error
 		return err
 	}
 	srv := d.Server
-	rows, err := sealed.EndpointRows(s.Vault, srv.ID, rendered.Endpoints, flagOf(srv.Country), shownName(srv.Country), srv.Number)
+	rows, err := sealed.EndpointRows(s.Vault, srv.ID, rendered.Endpoints, country.Flag(srv.Country), country.Name(srv.Country, "en"), srv.Number)
 	if err != nil {
 		return err
 	}
@@ -623,7 +556,7 @@ func (s *Service) endpointsStep(ctx context.Context, r *jobs.Run, d *data) error
 		r.Log().Info("Endpoint %s: %s:%d (%s)", row.Key, row.Host, row.Port, row.DisplayName)
 	}
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		return store.ReplaceEndpoints(ctx, tx, srv.ID, rows, db.At(s.now()))
+		return store.ReplaceEndpoints(ctx, tx, srv.ID, rows, db.At(s.Now()))
 	})
 }
 
@@ -632,22 +565,9 @@ func (s *Service) selfCheck(ctx context.Context, r *jobs.Run, d *data) error {
 	if err != nil {
 		return err
 	}
-	c, err := s.connect(ctx, r, d.Server)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	return remote.SelfCheckReport(ctx, s.env(r.Log(), d.Server), c, d.Man.Dir, rendered.Checks, remote.DefaultThresholds)
-}
-
-// proxyOptions are the options of a proxy test from the settings and the
-// template's own URL.
-func (s *Service) proxyOptions(ctx context.Context, templateURL string) (proxy.Options, error) {
-	url, timeout, stall, err := conf.ProxyTest(ctx, s.Settings, templateURL)
-	if err != nil {
-		return proxy.Options{}, err
-	}
-	return proxy.Options{URL: url, Timeout: timeout, Stall: stall}, nil
+	return s.withSSH(ctx, r, d.Server, func(c *sshx.Client) error {
+		return remote.SelfCheckReport(ctx, s.env(r.Log(), d.Server), c, d.Man.Dir, rendered.Checks, remote.DefaultThresholds)
+	})
 }
 
 func (s *Service) smokeTest(ctx context.Context, r *jobs.Run, d *data) error {
@@ -663,10 +583,11 @@ func (s *Service) smokeTest(ctx context.Context, r *jobs.Run, d *data) error {
 	if err != nil {
 		return err
 	}
-	base, err := s.proxyOptions(ctx, rendered.ProxyTestURL)
+	url, timeout, stall, err := conf.ProxyTest(ctx, s.Settings, rendered.ProxyTestURL)
 	if err != nil {
 		return err
 	}
+	base := proxy.Options{URL: url, Timeout: timeout, Stall: stall}
 	timings := map[string]proxyTiming{}
 	for _, e := range eps {
 		opts := base
@@ -676,8 +597,7 @@ func (s *Service) smokeTest(ctx context.Context, r *jobs.Run, d *data) error {
 		var last proxy.Result
 		for attempt := 1; attempt <= s.SmokeAttempts; attempt++ {
 			r.Log().Info("Proxy test through %s, attempt %d of %d", e.Key, attempt, s.SmokeAttempts)
-			last = s.ProxyTest(ctx, e, opts)
-			if last.OK {
+			if last = s.ProxyTest(ctx, e, opts); last.OK {
 				r.Log().Info("Proxy test passed: first byte after %d ms, %d kbit/s", last.FirstByteMS, last.ThroughputKbps)
 				timings[e.Key] = proxyTiming{FirstByteMS: last.FirstByteMS, Kbps: last.ThroughputKbps}
 				break
@@ -700,16 +620,13 @@ func (s *Service) smokeTest(ctx context.Context, r *jobs.Run, d *data) error {
 }
 
 func (s *Service) activate(ctx context.Context, r *jobs.Run, d *data) error {
-	srv := d.Server
 	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		return s.activateTx(ctx, tx, srv, r.Info().Actor(), map[string]any{"proxy_test": d.Payload.ProxyTest, "forced": false})
+		return s.activateTx(ctx, tx, d.Server, r.Info().Actor(), map[string]any{"proxy_test": d.Payload.ProxyTest, "forced": false})
 	})
 }
 
-// activateTx makes the server active, closes its provision deployment as
-// succeeded and records server.activated.
 func (s *Service) activateTx(ctx context.Context, tx *sqlx.Tx, srv store.Server, actor string, payload map[string]any) error {
-	now := db.At(s.now())
+	now := db.At(s.Now())
 	if err := store.MarkActive(ctx, tx, srv.ID, srv.TemplateVersion, now); err != nil {
 		return err
 	}
@@ -722,7 +639,6 @@ func (s *Service) activateTx(ctx context.Context, tx *sqlx.Tx, srv store.Server,
 	} else if dep, ok, err := store.FailedDeployment(ctx, tx, srv.ID, "provision"); err != nil {
 		return err
 	} else if ok {
-		// Activate anyway: the deployment the failure closed becomes the current one.
 		if _, err := tx.ExecContext(ctx, `UPDATE servers_deployments SET state = 'succeeded', error = NULL WHERE id = ?`, dep.ID); err != nil {
 			return err
 		}
@@ -731,22 +647,6 @@ func (s *Service) activateTx(ctx context.Context, tx *sqlx.Tx, srv store.Server,
 	return err
 }
 
-// --- failure and cancellation
-
-func (s *Service) onFailed(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
-	step := ""
-	_ = tx.GetContext(ctx, &step, `SELECT error_step FROM jobs WHERE id = ?`, j.ID)
-	return s.stopped(ctx, tx, j, step, cause.Error(), false)
-}
-
-func (s *Service) onCancelled(ctx context.Context, tx *sqlx.Tx, j jobs.Info, by string) error {
-	step := ""
-	_ = tx.GetContext(ctx, &step, `SELECT name FROM job_steps WHERE job_id = ? AND state = 'cancelled' ORDER BY idx LIMIT 1`, j.ID)
-	return s.stopped(ctx, tx, j, step, "cancelled", true)
-}
-
-// stopped puts the job's server into failed with the step and error, fails its
-// running deployment and records the failure event.
 func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, step, errText string, cancelled bool) error {
 	id, err := strconv.ParseInt(strings.TrimPrefix(j.ResourceKey, "server:"), 10, 64)
 	if err != nil {
@@ -755,11 +655,10 @@ func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, step, e
 	if len(errText) > maxFailedError {
 		errText = errText[:maxFailedError]
 	}
-	now := db.At(s.now())
 	if err := store.MarkFailed(ctx, tx, id, step, errText); err != nil {
 		return err
 	}
-	if err := store.FailRunningDeployments(ctx, tx, j.ID, errText, now); err != nil {
+	if err := store.FailRunningDeployments(ctx, tx, j.ID, errText, db.At(s.Now())); err != nil {
 		return err
 	}
 	payload := map[string]any{"step": step, "error": errText}
@@ -770,7 +669,62 @@ func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, step, e
 	return err
 }
 
-// --- small helpers
+// --- retry and activate anyway
+
+// NeedsPassword reports whether Retry of srv needs the root password again.
+func NeedsPassword(srv store.Server) bool {
+	return !srv.KeyAccess() && (srv.FailedStep == StepPreflight || srv.FailedStep == StepInstallAccess)
+}
+
+// Retry resumes provisioning of a failed server at the step that failed.
+func (s *Service) Retry(ctx context.Context, serverID int64, rootPassword string, overwriteDNS bool, actor string) (int64, error) {
+	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	if err != nil {
+		return 0, err
+	}
+	if srv.State != "failed" || !srv.ProvisionJobID.Valid || srv.Retiring() {
+		return 0, ErrNotAllowed
+	}
+	opts := jobs.RetryOptions{Payload: map[string]any{"overwrite_dns": overwriteDNS}}
+	if NeedsPassword(srv) {
+		if rootPassword == "" {
+			return 0, FieldErrors{"root_password": {Key: "servers.err.password_required"}}
+		}
+		opts.Secrets = map[string]string{rootPasswordSecret: rootPassword}
+	}
+	var newID int64
+	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		var err error
+		if newID, err = s.Jobs.RetryWithTx(ctx, tx, srv.ProvisionJobID.Int64, actor, opts); err != nil {
+			return err
+		}
+		if err := store.MarkProvisioning(ctx, tx, serverID, newID); err != nil {
+			return err
+		}
+		return store.ReopenDeployment(ctx, tx, serverID, newID, "provision")
+	})
+	if err != nil {
+		return 0, err
+	}
+	s.Jobs.Kick()
+	return newID, nil
+}
+
+// ActivateAnyway makes a server active whose provisioning stopped only at the smoke test.
+func (s *Service) ActivateAnyway(ctx context.Context, serverID int64, actor string) error {
+	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		srv, err := store.GetServer(ctx, tx, serverID)
+		if err != nil {
+			return err
+		}
+		if srv.State != "failed" || srv.FailedStep != StepSmokeTest || srv.Retiring() {
+			return ErrNotAllowed
+		}
+		return s.activateTx(ctx, tx, srv, actor, map[string]any{"forced": true, "proxy_test": map[string]any{"error": srv.FailedError}})
+	})
+}
+
+// --- preview and helpers
 
 func marshalStrings(m map[string]string) string {
 	if len(m) == 0 {
@@ -780,49 +734,24 @@ func marshalStrings(m map[string]string) string {
 	return string(b)
 }
 
-// secretMask stands for a secret in a preview made without Reveal.
-const secretMask = "•••"
-
-// PreviewContext builds the render context of a template draft for a real
-// server: its address, names, parameters and generated values. Without reveal
-// every generated value and secret parameter is shown as ••• so a preview on a
-// shared screen leaks nothing. Generated values the draft declares and the
-// server lacks are made on the spot, for the preview only.
+// PreviewContext builds the render context of a template draft for a real server.
 func (s *Service) PreviewContext(ctx context.Context, serverID int64, reveal bool) (func(m *manifest.Manifest, slug string) (render.Context, error), error) {
-	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	srv, addrs, public, secret, have, err := s.loadServerState(ctx, serverID)
 	if err != nil {
 		return nil, err
 	}
-	ctry, loc := render.Where(srv.Country, srv.Prefix())
-	secret, err := sealed.OpenParams(s.Vault, srv.ID, srv.ParamsSecret)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := store.GeneratedValues(ctx, s.DB.R, srv.ID)
-	if err != nil {
-		return nil, err
-	}
-	have, err := sealed.OpenGenerated(s.Vault, srv.ID, rows)
-	if err != nil {
-		return nil, err
-	}
-	extra, err := store.ServerAddresses(ctx, s.DB.R, srv.ID)
-	if err != nil {
-		return nil, err
-	}
-	addrs := RenderAddresses(srv, extra)
-	public := store.ParseParams(srv.Params)
+	rSrv := renderServer(srv)
 	return func(m *manifest.Manifest, slug string) (render.Context, error) {
 		all, _, err := gen.Ensure(m.Generated, have)
 		if err != nil {
 			return render.Context{}, err
 		}
-		genValues := map[string]string{}
+		genValues := make(map[string]string, len(all))
 		for k, val := range all {
-			genValues[k] = val
 			if !reveal {
-				genValues[k] = secretMask
+				val = secretMask
 			}
+			genValues[k] = val
 		}
 		params := map[string]any{}
 		for _, p := range m.Parameters {
@@ -838,13 +767,8 @@ func (s *Service) PreviewContext(ctx context.Context, serverID int64, reveal boo
 			}
 		}
 		return render.Context{
-			Server: render.Server{
-				Name: srv.Name, Number: srv.Number, IP: srv.IP, SSHIP: srv.ConnectIP(), SSHPort: srv.SSHPort,
-				Country: ctry, Location: loc,
-				ManagementHostname: srv.ManagementHostname, ProxyHostname: srv.ProxyHostname,
-			},
-			Addresses: addrs,
-			Params:    params, Gen: genValues, Template: render.Template{Slug: slug, Version: srv.TemplateVersion},
+			Server: rSrv, Addresses: addrs, Params: params, Gen: genValues,
+			Template: render.Template{Slug: slug, Version: srv.TemplateVersion},
 		}, nil
 	}, nil
 }

@@ -2,27 +2,29 @@ package routerscripts_test
 
 import (
 	"context"
-	"go/parser"
-	"go/token"
-	"os"
-	"path/filepath"
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts"
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/generations"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/params/paramstest"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/rscriptstest"
-	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/auth"
+	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/notify"
+	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
 func TestModuleIsWired(t *testing.T) {
 	h := rscriptstest.New(t)
 	app := h.App
 	if _, ok := app.Module("routerscripts"); !ok {
-		t.Fatal("the module is not registered")
+		t.Fatal("module not registered")
 	}
 	n := 0
 	for _, e := range app.Events.Types() {
@@ -35,121 +37,92 @@ func TestModuleIsWired(t *testing.T) {
 		}
 		if e.Notify || e.NotifyIf != nil {
 			emoji, documented := map[string]string{"routerscript.fetched": "📥", "routerscript.agent_session_opened": "🤖"}[e.Name]
-			if !documented {
-				t.Errorf("%s notifies and isn't in docs/events.md", e.Name)
-			}
-			if !app.I18n.Has("notify."+e.Name) || !app.I18n.Has("notify."+e.Name+".body") || e.Emoji != emoji {
-				t.Errorf("%s notifies without its texts or emoji", e.Name)
+			if !documented || !app.I18n.Has("notify."+e.Name) || !app.I18n.Has("notify."+e.Name+".body") || e.Emoji != emoji {
+				t.Errorf("%s notifies without documented texts/emoji: %+v", e.Name, e)
 			}
 		}
 	}
 	if n != len(routerscripts.Events) || n != 15 {
 		t.Errorf("%d events declared, module has %d", n, len(routerscripts.Events))
 	}
+	sitetest.AssertJobStepTitles(t, app.I18n, h.Mod.JobTypes())
 
-	nav := h.Mod.Nav()
-	if len(nav) != 1 || nav[0].Group != "routerscripts" || nav[0].Href != "/router-scripts" || nav[0].Order != 10 || nav[0].GoKey != "p" {
+	if nav := h.Mod.Nav(); len(nav) != 1 || nav[0].Group != "routerscripts" || nav[0].Href != "/router-scripts" || nav[0].Order != 10 || nav[0].GoKey != "p" {
 		t.Errorf("nav: %+v", nav)
 	}
-	if body := h.Login.Get("/").Body.String(); !strings.Contains(body, `href="/router-scripts"`) || !strings.Contains(body, "Router scripts") {
-		t.Error("the nav has no Scripts under Router scripts")
-	}
+	sitetest.MustContain(t, h.Login.MustGet("/"), `href="/router-scripts"`, "Router scripts")
 
 	ctx := i18n.WithLocalizer(context.Background(), app.I18n.Localizer(i18n.EN, nil))
 	id := h.Script("fresh-router", paramstest.WithEnd(paramstest.Today()))
 	h.Exec(`UPDATE rscripts_scripts SET slug = 'fr-boot' WHERE id = ?`, id)
-	got, err := h.Mod.NameSubjects(ctx, "router_script", []string{strconv.FormatInt(id, 10), "99", "x"})
-	if err != nil || len(got) != 1 || got["1"].Label != "fresh-router" || got["1"].Href != "/router-scripts/1" {
+	if got, err := h.Mod.NameSubjects(ctx, "router_script", []string{strconv.FormatInt(id, 10), "99", "x"}); err != nil || len(got) != 1 || got["1"].Label != "fresh-router" || got["1"].Href != "/router-scripts/1" {
 		t.Errorf("subjects: %+v %v", got, err)
 	}
 	for _, q := range []string{"FRESH", "fr-boot", ""} {
-		hits, err := h.Mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, q, 10)
-		if err != nil || len(hits) != 2 || hits[0].Label != "fresh-router" || hits[0].Meta != "router script · v1 · 0 generations" || hits[0].Href != "/router-scripts/1" ||
+		if hits, err := h.Mod.Search(ctx, sitetest.Owner, q, 10); err != nil || len(hits) != 2 || hits[0].Label != "fresh-router" || hits[0].Meta != "router script · v1 · 0 generations" ||
 			hits[1].Label != "Generate for a new router · fresh-router" || hits[1].Href != "/router-scripts/1/generate" {
 			t.Errorf("search %q: %+v %v", q, hits, err)
 		}
 	}
-	if hits, _ := h.Mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "zzz", 10); len(hits) != 0 {
-		t.Errorf("nothing: %+v", hits)
+	if hits, _ := h.Mod.Search(ctx, sitetest.Owner, "zzz", 10); len(hits) != 0 {
+		t.Errorf("unexpected search hits: %+v", hits)
 	}
-	if err := h.Mod.Scripts.Archive(ctx, id, true, "admin"); err != nil {
-		t.Fatal(err)
+	sitetest.Must(t, h.Mod.Scripts.Archive(ctx, id, true, "admin"))
+	if hits, _ := h.Mod.Search(ctx, sitetest.Owner, "fresh", 10); len(hits) != 0 {
+		t.Errorf("archived script in search: %+v", hits)
 	}
-	if hits, _ := h.Mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "fresh", 10); len(hits) != 0 {
-		t.Errorf("archived: %+v", hits)
-	}
-	if body := h.Login.Get("/activity?subject=router_script:1").Body.String(); !strings.Contains(body, `href="/router-scripts/1"`) {
-		t.Error("Activity does not link the script")
-	}
+	sitetest.MustContain(t, h.Login.MustGet("/activity?subject=router_script:1"), `href="/router-scripts/1"`)
 }
 
-var keyLiteral = regexp.MustCompile(`"((?:rscripts|scripts|params|generations)\.[a-z0-9_.]*[a-z0-9_])"(\s*\+)?`)
+type stubChannel struct{}
 
-// TestEveryUsedMessageKeyExists scans the module's Go and templ files for
-// literal keys, as the other modules do.
-func TestEveryUsedMessageKeyExists(t *testing.T) {
+func (stubChannel) Name() string                                       { return "stub" }
+func (stubChannel) Configured(context.Context) (bool, error)           { return true, nil }
+func (stubChannel) Address(auth.Member) string                         { return "addr" }
+func (stubChannel) Send(context.Context, string, notify.Message) error { return nil }
+
+func TestFetchedNotificationText(t *testing.T) {
 	h := rscriptstest.New(t)
-	var files []string
-	_ = filepath.WalkDir(".", func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && (strings.HasSuffix(p, ".go") || strings.HasSuffix(p, ".templ")) &&
-			!strings.HasSuffix(p, "_templ.go") && !strings.HasSuffix(p, "_test.go") && p != "messages.go" && p != "messages_generations.go" && p != "params/messages.go" &&
-			!strings.HasPrefix(p, "rscriptstest/") && !strings.HasPrefix(p, "migrations/") {
-			files = append(files, p)
-		}
-		return nil
-	})
-	used := 0
-	for _, f := range files {
-		b, _ := os.ReadFile(f)
-		for i, line := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "//") {
-				continue
+	h.App.Notify.AddChannel(stubChannel{})
+	ctx := context.Background()
+	gid := h.Generate(h.Script("fresh-router", paramstest.Annotated()), "Dacha", func(f *generations.Form) { f.Router.Mode, f.Link.Mode = generations.RouterNone, generations.LinkType })
+
+	for _, c := range []struct {
+		lang            i18n.Lang
+		ua, title, body string
+	}{
+		{i18n.EN, "Mikrotik/7.24.5 Fetch", "Dacha · fresh-router v1 was fetched from 198.51.100.4", "Mikrotik/7.24.5 Fetch. Its fetch URL is used up."},
+		{i18n.EN, "", "Dacha · fresh-router v1 was fetched from 198.51.100.4", "Its fetch URL is used up."},
+		{i18n.RU, "Mikrotik/7.24.5 Fetch", "Dacha · fresh-router v1: файл скачан с 198.51.100.4", "Mikrotik/7.24.5 Fetch. Ссылка для скачивания больше не работает."},
+		{i18n.RU, "", "Dacha · fresh-router v1: файл скачан с 198.51.100.4", "Ссылка для скачивания больше не работает."},
+	} {
+		sitetest.Must(t, h.App.Auth.SetLanguage(ctx, 1, c.lang))
+		ev := events.Event{Module: "routerscripts", Type: "routerscript.fetched", Subject: generations.Subject(gid), Actor: "system", Payload: map[string]any{"ip": "198.51.100.4", "user_agent": c.ua}}
+		sitetest.Must(t, h.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+			var err error
+			if ev.ID, err = h.App.Events.Record(ctx, tx, ev); err != nil {
+				return err
 			}
-			for _, m := range keyLiteral.FindAllStringSubmatch(line, -1) {
-				if m[2] != "" {
-					continue
-				}
-				used++
-				if !h.App.I18n.Has(m[1]) {
-					t.Errorf("%s:%d: message key %q is not in the catalog", f, i+1, m[1])
-				}
-			}
+			return h.App.Notify.Subscriber().Handle(ctx, tx, ev)
+		}))
+		var raw string
+		sitetest.Must(t, h.App.DB.R.Get(&raw, `SELECT message FROM notifications WHERE event_id = ?`, ev.ID))
+		var msg notify.Message
+		sitetest.Must(t, json.Unmarshal([]byte(raw), &msg))
+		if msg.Title != c.title || msg.Body != c.body || msg.Emoji != "📥" {
+			t.Errorf("%s %q: %+v", c.lang, c.ua, msg)
 		}
-	}
-	if used < 100 {
-		t.Errorf("only %d keys found; the scan is broken", used)
 	}
 }
 
-// TestImportsOnlyPorts: the module knows subscriptions and routing only by
-// their root packages, and servers not at all (ADR 0002).
-func TestImportsOnlyPorts(t *testing.T) {
+func TestEveryUsedMessageKeyExistsAndImportsOnlyPorts(t *testing.T) {
+	h := rscriptstest.New(t)
+	re := regexp.MustCompile(`"((?:rscripts|scripts|params|generations)\.[a-z0-9_.]*[a-z0-9_])"`)
+	sitetest.AssertUsedMessageKeys(t, h.App.I18n, ".", re, func(k string) bool { return strings.HasSuffix(k, "_") })
 	const mods = "github.com/tikhonp/proxier/internal/modules/"
-	fset := token.NewFileSet()
-	n := 0
-	err := filepath.WalkDir(".", func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
-			return err
-		}
-		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		n++
-		for _, imp := range f.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
-			switch {
-			case path == mods+"servers" || strings.HasPrefix(path, mods+"servers/"):
-				t.Errorf("%s imports %s", p, path)
-			case strings.HasPrefix(p, "rscriptstest/"):
-				// the harness wires the real modules as main.go does
-			case strings.HasPrefix(path, mods+"subscriptions/"), strings.HasPrefix(path, mods+"routing/"):
-				t.Errorf("%s imports %s", p, path)
-			}
-		}
-		return nil
-	})
-	if err != nil || n < 15 {
-		t.Fatalf("%d files: %v", n, err)
-	}
+	sitetest.AssertImportsOnly(t, ".", mods, []string{
+		mods + "routerscripts", mods + "routerscripts/agent", mods + "routerscripts/generations",
+		mods + "routerscripts/migrations", mods + "routerscripts/pages", mods + "routerscripts/params",
+		mods + "routerscripts/scripts", mods + "routerscripts/store", mods + "subscriptions", mods + "routing",
+	}, []string{"rscriptstest"}, 12)
 }

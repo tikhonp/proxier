@@ -21,14 +21,10 @@ func (h *handler) tailnetPage(c *echo.Context) error {
 }
 
 func (h *handler) renderTailnet(c *echo.Context, status int, v tailnetView) error {
-	ctx := c.Request().Context()
-	v.Status = h.Tailnet.Status(ctx)
-	s := h.shell(c, "Tailnet", "/settings")
-	return web.Render(c, status, tailnetPage(s, h.sortedPages(), v))
+	v.Status = h.Tailnet.Status(c.Request().Context())
+	return web.Render(c, status, tailnetPage(h.shell(c, "Tailnet", "/settings"), h.SettingsPages, v))
 }
 
-// tailnetReauth restarts the node with a new pre-auth key. The key is used for
-// that login only and never stored.
 func (h *handler) tailnetReauth(c *echo.Context) error {
 	ctx := c.Request().Context()
 	key := strings.TrimSpace(c.FormValue("authkey"))
@@ -42,7 +38,6 @@ func (h *handler) tailnetReauth(c *echo.Context) error {
 	return web.Redirect(c, "/settings/integrations/tailnet?saved=reauth")
 }
 
-// tailnetStatusKind maps the node's state to a status marker.
 func tailnetStatusKind(s tailnet.State) string {
 	switch s {
 	case tailnet.Running:

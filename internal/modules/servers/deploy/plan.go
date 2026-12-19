@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,7 +10,8 @@ import (
 	"fmt"
 	"hash"
 	"io/fs"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/tikhonp/proxier/internal/modules/servers/country"
@@ -25,18 +27,15 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// Kinds of change a plan can be for.
 const (
 	KindRedeploy = "redeploy"
 	KindUpgrade  = "upgrade"
 	KindParams   = "params"
 )
 
-// Target is what a plan renders: a version of the server's template with
-// parameter values. Version 0 is the version in force. Params overlay the
-// stored values by key; keys the version does not declare are ignored.
+// Target is what a plan renders: a version of the server's template with parameter values.
 type Target struct {
-	Kind    string // redeploy upgrade params; "" derives it from Version
+	Kind    string
 	Version int
 	Params  map[string]string
 	Force   bool
@@ -44,44 +43,38 @@ type Target struct {
 
 // FileChange is one file that differs from the server's current files.
 type FileChange struct {
-	Path, Change     string // change: added changed removed
+	Path, Change     string
 	ModeFrom, ModeTo fs.FileMode
-	Diff             string // masked unified diff
-	// SecretOnly: only a secret value differs, so the masked diff is empty.
+	Diff             string
 	SecretOnly       bool
 	OldSize, NewSize int
 }
 
 // EndpointChange is an endpoint of the target compared with the stored one.
 type EndpointChange struct {
-	Key, Change string // added removed changed
+	Key, Change string
 	URIChanged  bool
 }
 
-// Plan is what a redeploy would do, rendered for the server and compared with
-// its current files. It never holds a secret value.
+// Plan is what a redeploy would do, compared with the server's current files.
 type Plan struct {
 	ServerID               int64
 	Kind                   string
 	FromVersion, ToVersion int
 	Force                  bool
 	Files                  []FileChange
-	// UploadCount is how many files the job uploads: the added and changed
-	// ones, or all of them when forced.
-	UploadCount   int
-	NewGenerated  []string
-	Endpoints     []EndpointChange
-	ParamsAdded   []string // declared by the target, not by the version in force
-	ParamsRemoved []string // declared by the version in force, not by the target
-	ParamsChanged []string // declared by both, with another value
-	MissingParams []string // required, no default, not given
-	Steps         []string // job step names that will run
-	Warnings      []Msg
-	// Problems are the parameter values the version refuses, by form field
-	// ("param.log_level"); with any, Apply changes nothing.
-	Problems FieldErrors
-	Empty    bool
-	Hash     string
+	UploadCount            int
+	NewGenerated           []string
+	Endpoints              []EndpointChange
+	ParamsAdded            []string
+	ParamsRemoved          []string
+	ParamsChanged          []string
+	MissingParams          []string
+	Steps                  []string
+	Warnings               []Msg
+	Problems               FieldErrors
+	Empty                  bool
+	Hash                   string
 }
 
 // RenderError is a version that does not render for the server.
@@ -89,8 +82,84 @@ type RenderError struct{ Message string }
 
 func (e *RenderError) Error() string { return "rendering the template: " + e.Message }
 
-// current is the server's current files: the latest succeeded deployment that
-// uploaded any.
+// CheckSetup is what health checks and retirement need of a server's template version.
+type CheckSetup struct {
+	Server       store.Server
+	Dir          string
+	Checks       []manifest.Check
+	ProxyTestURL string
+	Uninstall    []manifest.Step
+}
+
+// --- secret masking
+
+// Secrets are a server's secret values by key.
+type Secrets map[string][]string
+
+// Add records value under key; empty or duplicate values are ignored.
+func (s Secrets) Add(key, value string) {
+	if value != "" && !slices.Contains(s[key], value) {
+		s[key] = append(s[key], value)
+	}
+}
+
+// AddAll records every value of m.
+func (s Secrets) AddAll(m map[string]string) {
+	for k, v := range m {
+		s.Add(k, v)
+	}
+}
+
+func (s Secrets) merge(other Secrets) {
+	for k, vals := range other {
+		for _, v := range vals {
+			s.Add(k, v)
+		}
+	}
+}
+
+// Masker replaces secret values in file contents by placeholders, longest value first.
+type Masker struct{ r *strings.Replacer }
+
+// NewMasker builds a masker; values missing on other are tagged with side ("old" or "new").
+func NewMasker(own, other Secrets, side string) Masker {
+	type pair struct{ value, ph string }
+	var pairs []pair
+	for k, vals := range own {
+		for _, v := range vals {
+			ph := "•••" + k + "•••"
+			if _, ok := other[k]; ok && !slices.Contains(other[k], v) && side != "" {
+				ph = "•••" + k + " (" + side + ")•••"
+			}
+			pairs = append(pairs, pair{v, ph})
+		}
+	}
+	slices.SortFunc(pairs, func(a, b pair) int {
+		if d := cmp.Compare(len(b.value), len(a.value)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.value, b.value)
+	})
+	args := make([]string, 0, 2*len(pairs))
+	for _, p := range pairs {
+		args = append(args, p.value, p.ph)
+	}
+	return Masker{r: strings.NewReplacer(args...)}
+}
+
+// Apply returns b with every secret replaced.
+func (m Masker) Apply(b []byte) []byte {
+	if m.r == nil {
+		return b
+	}
+	return []byte(m.r.Replace(string(b)))
+}
+
+// Mask is the masker of one side with nothing to compare against.
+func Mask(s Secrets) Masker { return NewMasker(s, nil, "") }
+
+// --- plan computation
+
 type current struct {
 	Dep     store.Deployment
 	Files   map[string]curFile
@@ -102,7 +171,6 @@ type curFile struct {
 	Content []byte
 }
 
-// mix writes a line into the plan's hash (a hash.Hash never fails to write).
 func mix(h hash.Hash, format string, args ...any) { _, _ = fmt.Fprintf(h, format, args...) }
 
 func (s *Service) loadCurrent(ctx context.Context, serverID int64) (*current, error) {
@@ -128,54 +196,32 @@ func (s *Service) loadCurrent(ctx context.Context, serverID int64) (*current, er
 	return c, nil
 }
 
-// computed is a target rendered for a server, with everything a plan and the
-// job steps that apply it need.
 type computed struct {
-	Srv    store.Server
-	Slug   string
-	Target Target
-	// Addrs are the server's primary address and its additional ones, as
-	// templates and endpoints see them.
-	Addrs []render.Address
-
-	Man      *manifest.Manifest
-	CurMan   *manifest.Manifest // the version in force; nil when it no longer parses
-	Public   map[string]string  // parameters to store: public
-	Secret   map[string]string  // and secret
-	Gen      map[string]string  // every generated value the target renders with, new ones included
-	OldGen   map[string]string
-	Created  []string // generated values the target adds
-	Rendered *render.Rendered
-	Eps      []endpoint.Endpoint
-	Cur      *current
-	// Upload is what the job puts on the server; Remove what it deletes.
-	Upload []remote.File
-	Remove []string
-
-	Plan Plan
-	// Errs are the parameter values the version refuses.
-	Errs FieldErrors
-
+	Srv                 store.Server
+	Slug                string
+	Target              Target
+	Addrs               []render.Address
+	Man, CurMan         *manifest.Manifest
+	Public, Secret      map[string]string
+	Gen, OldGen         map[string]string
+	Created             []string
+	Rendered            *render.Rendered
+	Eps                 []endpoint.Endpoint
+	Cur                 *current
+	Upload              []remote.File
+	Remove              []string
+	Plan                Plan
+	Errs                FieldErrors
 	currentSecretParams map[string]string
 	hash                hash.Hash
 	filesChanged        int
 }
 
-// allParams is every parameter value, public and secret.
-func (c *computed) allParams() map[string]string {
-	out := map[string]string{}
-	for k, v := range c.Public {
-		out[k] = v
-	}
-	for k, v := range c.Secret {
-		out[k] = v
-	}
-	return out
-}
-
 func (c *computed) renderContext() render.Context {
+	all := make(map[string]string, len(c.Public)+len(c.Secret))
+	maps.Copy(all, c.Public)
+	maps.Copy(all, c.Secret)
 	params := map[string]any{}
-	all := c.allParams()
 	for _, p := range c.Man.Parameters {
 		if raw, ok := all[p.Key]; ok {
 			params[p.Key] = render.ParamValue(p, raw)
@@ -185,15 +231,13 @@ func (c *computed) renderContext() render.Context {
 	return render.Context{
 		Server: render.Server{
 			Name: c.Srv.Name, Number: c.Srv.Number, IP: c.Srv.IP, SSHIP: c.Srv.ConnectIP(), SSHPort: c.Srv.SSHPort,
-			Country: ctry, Location: loc,
-			ManagementHostname: c.Srv.ManagementHostname, ProxyHostname: c.Srv.ProxyHostname,
+			Country: ctry, Location: loc, ManagementHostname: c.Srv.ManagementHostname, ProxyHostname: c.Srv.ProxyHostname,
 		},
-		Addresses: c.Addrs,
-		Params:    params, Gen: c.Gen, Template: render.Template{Slug: c.Slug, Version: c.Plan.ToVersion},
+		Addresses: c.Addrs, Params: params, Gen: c.Gen,
+		Template: render.Template{Slug: c.Slug, Version: c.Plan.ToVersion},
 	}
 }
 
-// parseVersion loads a version's manifest.
 func (s *Service) parseVersion(ctx context.Context, templateID int64, n int) (*manifest.Manifest, map[string][]byte, error) {
 	v, err := s.Templates.Version(ctx, templateID, n)
 	if err != nil {
@@ -206,81 +250,78 @@ func (s *Service) parseVersion(ctx context.Context, templateID int64, n int) (*m
 	return m, v.Files, nil
 }
 
-// compute renders the target for srv and compares it with the current files.
-// genOverlay replaces generated values (a rotation's pending ones). It writes
-// nothing; new generated values exist in memory only.
-func (s *Service) compute(ctx context.Context, srv store.Server, t Target, genOverlay map[string]string) (*computed, error) {
+func (s *Service) prepareComputed(ctx context.Context, srv store.Server, t Target, genOverlay map[string]string, ensureGen bool) (*computed, map[string][]byte, error) {
 	tpl, err := store.GetTemplate(ctx, s.DB.R, srv.TemplateID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if t.Version == 0 {
-		t.Version = srv.TemplateVersion
-	}
+	t.Version = cmp.Or(t.Version, srv.TemplateVersion)
 	if t.Kind == "" {
 		t.Kind = KindRedeploy
 		if t.Version != srv.TemplateVersion {
 			t.Kind = KindUpgrade
 		}
 	}
-	c := &computed{Srv: srv, Slug: tpl.Slug, Target: t, Errs: FieldErrors{}}
-	c.Plan = Plan{ServerID: srv.ID, Kind: t.Kind, FromVersion: srv.TemplateVersion, ToVersion: t.Version, Force: t.Force}
+	c := &computed{
+		Srv: srv, Slug: tpl.Slug, Target: t, Errs: FieldErrors{},
+		Plan: Plan{ServerID: srv.ID, Kind: t.Kind, FromVersion: srv.TemplateVersion, ToVersion: t.Version, Force: t.Force},
+	}
 	extra, err := store.ServerAddresses(ctx, s.DB.R, srv.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.Addrs = provision.RenderAddresses(srv, extra)
-
 	var tplFiles map[string][]byte
 	if c.Man, tplFiles, err = s.parseVersion(ctx, srv.TemplateID, t.Version); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if t.Version == srv.TemplateVersion {
 		c.CurMan = c.Man
 	} else if m, _, err := s.parseVersion(ctx, srv.TemplateID, srv.TemplateVersion); err == nil {
 		c.CurMan = m
 	}
-
 	if err := s.computeParams(ctx, c); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
 	rows, err := store.GeneratedValues(ctx, s.DB.R, srv.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.OldGen, err = sealed.OpenGenerated(s.Vault, srv.ID, rows); err != nil {
+		return nil, nil, err
+	}
+	if ensureGen {
+		if c.Gen, c.Created, err = gen.Ensure(c.Man.Generated, c.OldGen); err != nil {
+			return nil, nil, err
+		}
+		maps.Copy(c.Gen, genOverlay)
+		c.Plan.NewGenerated = slices.Clone(c.Created)
+	} else {
+		c.Gen = c.OldGen
+	}
+	return c, tplFiles, nil
+}
+
+func (s *Service) compute(ctx context.Context, srv store.Server, t Target, genOverlay map[string]string) (*computed, error) {
+	c, tplFiles, err := s.prepareComputed(ctx, srv, t, genOverlay, true)
 	if err != nil {
 		return nil, err
 	}
-	if c.OldGen, err = sealed.OpenGenerated(s.Vault, srv.ID, rows); err != nil {
-		return nil, err
-	}
-	if c.Gen, c.Created, err = gen.Ensure(c.Man.Generated, c.OldGen); err != nil {
-		return nil, err
-	}
-	for k, v := range genOverlay {
-		c.Gen[k] = v
-	}
-	c.Plan.NewGenerated = append([]string(nil), c.Created...)
-
 	if c.Cur, err = s.loadCurrent(ctx, srv.ID); err != nil {
 		return nil, err
 	}
-
-	var findings []string
-	var fatal bool
 	rendered, fs := render.Render(c.Man, tplFiles, c.renderContext())
+	var findings []string
 	for _, f := range fs {
 		if f.Severity == "error" {
 			findings = append(findings, f.String())
-			fatal = true
 		}
 	}
-	if fatal {
+	if len(findings) > 0 {
 		return nil, &RenderError{Message: strings.Join(findings, "; ")}
 	}
 	c.Rendered = rendered
-
-	if err := s.diffFiles(c); err != nil {
-		return nil, err
-	}
+	s.diffFiles(c)
 	if err := s.diffEndpoints(ctx, c); err != nil {
 		return nil, err
 	}
@@ -288,32 +329,28 @@ func (s *Service) compute(ctx context.Context, srv store.Server, t Target, genOv
 	return c, nil
 }
 
-// computeParams applies the given values over the stored ones, fills defaults
-// and checks each declared parameter. Values of parameters the target does not
-// declare stay in storage as they were.
 func (s *Service) computeParams(ctx context.Context, c *computed) error {
 	srv, t := c.Srv, c.Target
 	secretStored, err := sealed.OpenParams(s.Vault, srv.ID, srv.ParamsSecret)
 	if err != nil {
 		return err
 	}
+	c.currentSecretParams = secretStored
 	stored := store.ParseParams(srv.Params)
-	for k, v := range secretStored {
-		stored[k] = v
-	}
-	declared := map[string]manifest.Parameter{}
+	maps.Copy(stored, secretStored)
+
+	declared := make(map[string]manifest.Parameter, len(c.Man.Parameters))
 	for _, p := range c.Man.Parameters {
 		declared[p.Key] = p
 	}
-	oldDeclared := map[string]bool{}
+	oldDeclared := map[string]manifest.Parameter{}
 	if c.CurMan != nil {
 		for _, p := range c.CurMan.Parameters {
-			oldDeclared[p.Key] = true
+			oldDeclared[p.Key] = p
 		}
 	}
 
 	c.Public, c.Secret = map[string]string{}, map[string]string{}
-	// What the version no longer declares is kept as it is.
 	for k, v := range stored {
 		if _, ok := declared[k]; ok {
 			continue
@@ -327,15 +364,14 @@ func (s *Service) computeParams(ctx context.Context, c *computed) error {
 	for _, p := range c.Man.Parameters {
 		raw, given := t.Params[p.Key]
 		if !given || p.Secret && strings.TrimSpace(raw) == "" && stored[p.Key] != "" {
-			// A secret left blank in a form keeps the value it has.
 			raw = stored[p.Key]
 		}
 		raw = strings.TrimSpace(raw)
 		if raw == "" && p.Default != nil {
 			raw = *p.Default
 		}
-		_, hadBefore := stored[p.Key]
-		if !oldDeclared[p.Key] && !hadBefore {
+		oldP, wasDeclared := oldDeclared[p.Key]
+		if _, hadBefore := stored[p.Key]; !wasDeclared && !hadBefore {
 			c.Plan.ParamsAdded = append(c.Plan.ParamsAdded, p.Key)
 		}
 		if raw == "" {
@@ -354,8 +390,14 @@ func (s *Service) computeParams(ctx context.Context, c *computed) error {
 		} else {
 			c.Public[p.Key] = raw
 		}
-		if oldDeclared[p.Key] && c.oldValue(p.Key, stored) != raw {
-			c.Plan.ParamsChanged = append(c.Plan.ParamsChanged, p.Key)
+		if wasDeclared {
+			oldVal := strings.TrimSpace(stored[p.Key])
+			if oldVal == "" && oldP.Default != nil {
+				oldVal = *oldP.Default
+			}
+			if oldVal != raw {
+				c.Plan.ParamsChanged = append(c.Plan.ParamsChanged, p.Key)
+			}
 		}
 	}
 	for k := range oldDeclared {
@@ -363,49 +405,27 @@ func (s *Service) computeParams(ctx context.Context, c *computed) error {
 			c.Plan.ParamsRemoved = append(c.Plan.ParamsRemoved, k)
 		}
 	}
-	sort.Strings(c.Plan.ParamsAdded)
-	sort.Strings(c.Plan.ParamsRemoved)
-	sort.Strings(c.Plan.ParamsChanged)
-	sort.Strings(c.Plan.MissingParams)
+	slices.Sort(c.Plan.ParamsAdded)
+	slices.Sort(c.Plan.ParamsRemoved)
+	slices.Sort(c.Plan.ParamsChanged)
+	slices.Sort(c.Plan.MissingParams)
 	return nil
 }
 
-// oldValue is what the version in force rendered the parameter with: the
-// stored value, else its default.
-func (c *computed) oldValue(key string, stored map[string]string) string {
-	if v := strings.TrimSpace(stored[key]); v != "" {
-		return v
-	}
-	if c.CurMan != nil {
-		for _, p := range c.CurMan.Parameters {
-			if p.Key == key && p.Default != nil {
-				return *p.Default
-			}
-		}
-	}
-	return ""
-}
-
-// secrets returns the values to hide on the side of the current files and on
-// the side of the target.
 func (c *computed) secrets() (old, new Secrets) {
-	old = Secrets{}
+	old, new = Secrets{}, Secrets{}
 	old.AddAll(c.OldGen)
 	old.AddAll(c.currentSecretParams)
 	if c.Cur != nil {
 		old.AddAll(c.Cur.Secrets.Gen)
 		old.AddAll(c.Cur.Secrets.Params)
 	}
-	new = Secrets{}
 	new.AddAll(c.Gen)
 	new.AddAll(c.Secret)
 	return old, new
 }
 
-// DiffMaskers returns the maskers for comparing two deployments of a server:
-// each hides everything that may be in its files (the server's values now and
-// the deployment's own), and a value that only one side was rendered with
-// says "(old)" or "(new)", so a changed secret still shows as a change.
+// DiffMaskers returns maskers for comparing two deployments of a server.
 func (s *Service) DiffMaskers(ctx context.Context, srv store.Server, prev, cur store.Deployment) (oldMask, newMask Masker, err error) {
 	now, err := s.StoredSecrets(ctx, srv, nil)
 	if err != nil {
@@ -429,26 +449,16 @@ func (s *Service) DiffMaskers(ctx context.Context, srv store.Server, prev, cur s
 	if err != nil {
 		return oldMask, newMask, err
 	}
-	withNow := func(own Secrets) Secrets {
+	withNow := func(x Secrets) Secrets {
 		out := Secrets{}
-		for k, vals := range own {
-			for _, v := range vals {
-				out.Add(k, v)
-			}
-		}
-		for k, vals := range now {
-			for _, v := range vals {
-				out.Add(k, v)
-			}
-		}
+		out.merge(x)
+		out.merge(now)
 		return out
 	}
 	return NewMasker(withNow(a), b, "old"), NewMasker(withNow(b), a, "new"), nil
 }
 
-// StoredSecrets returns every secret value that may be in a deployment's
-// files: the server's generated values and secret parameters now, and those
-// the deployment's own files were rendered with.
+// StoredSecrets returns every secret value that may appear in a deployment's files.
 func (s *Service) StoredSecrets(ctx context.Context, srv store.Server, dep *store.Deployment) (Secrets, error) {
 	out := Secrets{}
 	rows, err := store.GeneratedValues(ctx, s.DB.R, srv.ID)
@@ -479,13 +489,7 @@ func (s *Service) StoredSecrets(ctx context.Context, srv store.Server, dep *stor
 	return out, nil
 }
 
-// diffFiles compares the rendered files with the current ones.
-func (s *Service) diffFiles(c *computed) error {
-	srvSecret, err := sealed.OpenParams(s.Vault, c.Srv.ID, c.Srv.ParamsSecret)
-	if err != nil {
-		return err
-	}
-	c.currentSecretParams = srvSecret
+func (s *Service) diffFiles(c *computed) {
 	oldSecrets, newSecrets := c.secrets()
 	oldMask := NewMasker(oldSecrets, newSecrets, "old")
 	newMask := NewMasker(newSecrets, oldSecrets, "new")
@@ -494,19 +498,13 @@ func (s *Service) diffFiles(c *computed) error {
 	if c.Cur != nil {
 		curFiles = c.Cur.Files
 	}
-	rendered := map[string]render.RenderedFile{}
+	rendered := make(map[string]render.RenderedFile, len(c.Rendered.Files))
 	for _, f := range c.Rendered.Files {
 		rendered[f.Path] = f
 	}
-
-	paths := make([]string, 0, len(rendered))
-	for p := range rendered {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
 	hash := sha256.New()
 	var changed int
-	for _, p := range paths {
+	for _, p := range slices.Sorted(maps.Keys(rendered)) {
 		f := rendered[p]
 		old, had := curFiles[p]
 		change := ""
@@ -529,10 +527,6 @@ func (s *Service) diffFiles(c *computed) error {
 			oldMasked = nil
 		}
 		for _, d := range templates.Diff(map[string][]byte{p: oldMasked}, map[string][]byte{p: newMasked}) {
-			if !had {
-				// templates.Diff reads an empty old file as a changed file; this one is new.
-				d.Change = templates.Added
-			}
 			fc.Diff = d.Unified
 			if had && d.Change == templates.Unchanged && !bytes.Equal(old.Content, f.Content) {
 				fc.SecretOnly = true
@@ -541,14 +535,10 @@ func (s *Service) diffFiles(c *computed) error {
 		c.Plan.Files = append(c.Plan.Files, fc)
 		mix(hash, "file %s %s %o>%o %x\n", p, change, old.Mode.Perm(), f.Mode.Perm(), sha256.Sum256(newMasked))
 	}
-	var gone []string
-	for p := range curFiles {
-		if _, ok := rendered[p]; !ok {
-			gone = append(gone, p)
+	for _, p := range slices.Sorted(maps.Keys(curFiles)) {
+		if _, ok := rendered[p]; ok {
+			continue
 		}
-	}
-	sort.Strings(gone)
-	for _, p := range gone {
 		old := curFiles[p]
 		c.Remove = append(c.Remove, p)
 		changed++
@@ -559,14 +549,10 @@ func (s *Service) diffFiles(c *computed) error {
 		c.Plan.Files = append(c.Plan.Files, fc)
 		mix(hash, "removed %s\n", p)
 	}
-	sort.Slice(c.Plan.Files, func(i, j int) bool { return c.Plan.Files[i].Path < c.Plan.Files[j].Path })
-	c.Plan.UploadCount = len(c.Upload)
-	c.hash = hash
-	c.filesChanged = changed
-	return nil
+	slices.SortFunc(c.Plan.Files, func(a, b FileChange) int { return cmp.Compare(a.Path, b.Path) })
+	c.Plan.UploadCount, c.hash, c.filesChanged = len(c.Upload), hash, changed
 }
 
-// diffEndpoints compares the target's endpoints with the stored ones.
 func (s *Service) diffEndpoints(ctx context.Context, c *computed) error {
 	eps, err := sealed.Endpoints(c.Rendered.Endpoints, country.Flag(c.Srv.Country), country.Name(c.Srv.Country, "en"), c.Srv.Number)
 	if err != nil {
@@ -581,7 +567,7 @@ func (s *Service) diffEndpoints(ctx context.Context, c *computed) error {
 	if err != nil {
 		return err
 	}
-	old := map[string]endpoint.Endpoint{}
+	old := make(map[string]endpoint.Endpoint, len(stored))
 	for _, e := range stored {
 		old[e.Key] = e
 	}
@@ -593,7 +579,7 @@ func (s *Service) diffEndpoints(ctx context.Context, c *computed) error {
 			c.Plan.Endpoints = append(c.Plan.Endpoints, EndpointChange{Key: e.Key, Change: "added"})
 			continue
 		}
-		if endpointsEqual(o, e) {
+		if o.Type == e.Type && o.Host == e.Host && o.Port == e.Port && o.Credential == e.Credential && o.DisplayName == e.DisplayName && maps.Equal(o.Params, e.Params) {
 			continue
 		}
 		ch := EndpointChange{Key: e.Key, Change: "changed"}
@@ -604,33 +590,15 @@ func (s *Service) diffEndpoints(ctx context.Context, c *computed) error {
 		}
 		c.Plan.Endpoints = append(c.Plan.Endpoints, ch)
 	}
-	var removed []string
-	for k := range old {
+	for _, k := range slices.Sorted(maps.Keys(old)) {
 		if !seen[k] {
-			removed = append(removed, k)
+			c.Plan.Endpoints = append(c.Plan.Endpoints, EndpointChange{Key: k, Change: "removed"})
+			c.Plan.Warnings = append(c.Plan.Warnings, Msg{Key: "servers.plan.warn.endpoint_removed", Args: i18n.Args{"key": k}})
 		}
-	}
-	sort.Strings(removed)
-	for _, k := range removed {
-		c.Plan.Endpoints = append(c.Plan.Endpoints, EndpointChange{Key: k, Change: "removed"})
-		c.Plan.Warnings = append(c.Plan.Warnings, Msg{Key: "servers.plan.warn.endpoint_removed", Args: i18n.Args{"key": k}})
 	}
 	return nil
 }
 
-func endpointsEqual(a, b endpoint.Endpoint) bool {
-	if a.Type != b.Type || a.Host != b.Host || a.Port != b.Port || a.Credential != b.Credential || a.DisplayName != b.DisplayName || len(a.Params) != len(b.Params) {
-		return false
-	}
-	for k, v := range a.Params {
-		if bv, ok := b.Params[k]; !ok || bv != v {
-			return false
-		}
-	}
-	return true
-}
-
-// finishPlan sets the steps, the warnings, Empty and the hash.
 func (s *Service) finishPlan(c *computed) {
 	p := &c.Plan
 	if p.ToVersion < p.FromVersion {
@@ -657,8 +625,7 @@ func (s *Service) finishPlan(c *computed) {
 	}
 }
 
-// Plan renders the target for the server and compares it with the server's
-// current files. It writes nothing. A server that is not active has no plan.
+// Plan renders the target for the server and compares it with its current files.
 func (s *Service) Plan(ctx context.Context, serverID int64, t Target) (Plan, error) {
 	c, err := s.computeFor(ctx, serverID, t)
 	if err != nil {
@@ -675,11 +642,7 @@ func (s *Service) computeFor(ctx context.Context, serverID int64, t Target) (*co
 	return s.compute(ctx, srv, t, nil)
 }
 
-// RollBack returns the target that undoes the server's latest failed
-// deployment: the version and parameters of the current files, forced, because
-// the failed deployment may have changed the server in ways the stored
-// current files do not show. Only the latest deployment, and only a failed one
-// that put files on the server, can be rolled back.
+// RollBack returns the target that undoes the server's latest failed deployment.
 func (s *Service) RollBack(ctx context.Context, serverID int64) (Target, error) {
 	srv, err := s.activeServer(ctx, s.DB.R, serverID)
 	if err != nil {
@@ -693,16 +656,11 @@ func (s *Service) RollBack(ctx context.Context, serverID int64) (Target, error) 
 		return Target{}, ErrNoRollBack
 	}
 	cur, err := s.loadCurrent(ctx, serverID)
-	if err != nil {
-		return Target{}, err
-	}
-	if cur == nil {
-		return Target{}, ErrNoRollBack
+	if err != nil || cur == nil {
+		return Target{}, cmp.Or(err, ErrNoRollBack)
 	}
 	params := store.ParseParams(cur.Dep.Params)
-	for k, v := range cur.Secrets.Params {
-		params[k] = v
-	}
+	maps.Copy(params, cur.Secrets.Params)
 	t := Target{Kind: KindRedeploy, Version: cur.Dep.TemplateVersion, Params: params, Force: true}
 	if t.Version != srv.TemplateVersion {
 		t.Kind = KindUpgrade
@@ -710,13 +668,12 @@ func (s *Service) RollBack(ctx context.Context, serverID int64) (Target, error) 
 	return t, nil
 }
 
-// canRollBack reports whether RollBack would answer.
+// CanRollBack reports whether RollBack would answer.
 func (s *Service) CanRollBack(ctx context.Context, serverID int64) bool {
 	_, err := s.RollBack(ctx, serverID)
 	return err == nil
 }
 
-// summarize says in a log line what a plan holds.
 func (p Plan) summarize() string {
 	var added, changed, removed int
 	for _, f := range p.Files {
@@ -738,4 +695,69 @@ func marshalParams(m map[string]string) string {
 	}
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+// --- check and retirement setups
+
+// CheckSetup renders the version in force for the server with its stored parameters.
+func (s *Service) CheckSetup(ctx context.Context, serverID int64) (CheckSetup, error) {
+	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	if err != nil {
+		return CheckSetup{}, err
+	}
+	c, err := s.compute(ctx, srv, Target{}, nil)
+	if err != nil {
+		return CheckSetup{Server: srv}, err
+	}
+	return CheckSetup{Server: srv, Dir: c.Man.Dir, Checks: c.Rendered.Checks, ProxyTestURL: c.Rendered.ProxyTestURL, Uninstall: c.Rendered.Uninstall}, nil
+}
+
+// StackNamesIP reports whether the version in force renders differently at ip than at srv.IP.
+func (s *Service) StackNamesIP(ctx context.Context, serverID int64, ip string) (bool, error) {
+	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	if err != nil {
+		return false, err
+	}
+	now, err := s.compute(ctx, srv, Target{}, nil)
+	if err != nil {
+		return false, err
+	}
+	moved := srv
+	moved.IP = ip
+	then, err := s.compute(ctx, moved, Target{}, nil)
+	if err != nil {
+		return false, err
+	}
+	a, err := json.Marshal(now.Rendered)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(then.Rendered)
+	return !bytes.Equal(a, b), err
+}
+
+// RetirementSetup renders only the uninstall steps so a broken file or endpoint never blocks cleanup.
+func (s *Service) RetirementSetup(ctx context.Context, serverID int64) (CheckSetup, error) {
+	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	if err != nil {
+		return CheckSetup{}, err
+	}
+	c, _, err := s.prepareComputed(ctx, srv, Target{}, nil, false)
+	if err != nil {
+		return CheckSetup{}, err
+	}
+	renderCtx := c.renderContext()
+	endpoints, _ := render.Render(&manifest.Manifest{Parameters: c.Man.Parameters, Endpoints: c.Man.Endpoints}, nil, renderCtx)
+	renderCtx.Clients = render.ClientsOf(endpoints.Endpoints)
+	rendered, findings := render.Render(&manifest.Manifest{Parameters: c.Man.Parameters, Steps: manifest.Steps{Uninstall: c.Man.Steps.Uninstall}}, nil, renderCtx)
+	var problems []string
+	for _, f := range findings {
+		if f.Severity == "error" {
+			problems = append(problems, f.String())
+		}
+	}
+	if len(problems) > 0 {
+		return CheckSetup{}, fmt.Errorf("render uninstall steps: %s", strings.Join(problems, "; "))
+	}
+	return CheckSetup{Server: srv, Dir: c.Man.Dir, Uninstall: rendered.Uninstall}, nil
 }

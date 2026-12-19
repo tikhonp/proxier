@@ -1,6 +1,4 @@
-// Package snapshot is pure: a service's names (Set), their canonical text and
-// hash, and diffs between two sets. A snapshot is stored as text, never one
-// row per name.
+// Package snapshot holds canonical domain sets, text encoding, hashing, and set diffs.
 package snapshot
 
 import (
@@ -10,21 +8,16 @@ import (
 	"strings"
 )
 
-// Skipped is an upstream entry that was left out, and why.
 type Skipped struct {
 	Entry  string `json:"entry"`
-	Reason string `json:"reason"` // i18n key: services.skip.unsupported, services.skip.invalid
+	Reason string `json:"reason"`
 }
 
-// Set is what a service holds at a moment.
 type Set struct {
-	Suffix, Exact []string // sorted, unique; no exact name is also suffix
+	Suffix, Exact []string
 	Skipped       []Skipped
 }
 
-// New makes the canonical set: sorted, without duplicates, and without exact
-// names that are also suffix. Nothing else is removed: an upstream service
-// keeps names under its own suffixes (mtvpn compatibility).
 func New(suffix, exact []string, skipped []Skipped) Set {
 	s := Set{Suffix: uniq(suffix), Skipped: skipped}
 	for _, e := range uniq(exact) {
@@ -41,10 +34,8 @@ func uniq(in []string) []string {
 	return slices.Compact(out)
 }
 
-// Count is the number of names.
 func (s Set) Count() int { return len(s.Suffix) + len(s.Exact) }
 
-// Hash is SHA-256 hex of the canonical form; skipped entries don't count.
 func (s Set) Hash() string {
 	h := sha256.New()
 	for _, n := range s.Suffix {
@@ -56,7 +47,6 @@ func (s Set) Hash() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Has reports whether the set holds name in that form.
 func (s Set) Has(name string, exact bool) bool {
 	list := s.Suffix
 	if exact {
@@ -66,13 +56,40 @@ func (s Set) Has(name string, exact bool) bool {
 	return found
 }
 
-// Encode is the stored text of sorted names.
 func Encode(names []string) string { return strings.Join(names, "\n") }
 
-// Decode reads what Encode wrote.
 func Decode(text string) []string {
 	if text == "" {
 		return nil
 	}
 	return strings.Split(text, "\n")
 }
+
+type Diff struct{ AddedSuffix, AddedExact, RemovedSuffix, RemovedExact []string }
+
+func Compare(old, new Set) Diff {
+	var d Diff
+	d.AddedSuffix, d.RemovedSuffix = sides(old.Suffix, new.Suffix)
+	d.AddedExact, d.RemovedExact = sides(old.Exact, new.Exact)
+	return d
+}
+
+func sides(old, new []string) (added, removed []string) {
+	for i, j := 0, 0; i < len(old) || j < len(new); {
+		switch {
+		case j == len(new) || (i < len(old) && old[i] < new[j]):
+			removed = append(removed, old[i])
+			i++
+		case i == len(old) || new[j] < old[i]:
+			added = append(added, new[j])
+			j++
+		default:
+			i++
+			j++
+		}
+	}
+	return added, removed
+}
+
+func (d Diff) Added() int   { return len(d.AddedSuffix) + len(d.AddedExact) }
+func (d Diff) Removed() int { return len(d.RemovedSuffix) + len(d.RemovedExact) }

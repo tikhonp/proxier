@@ -11,11 +11,7 @@ import (
 func TestRunUsage(t *testing.T) {
 	for args, want := range map[string]int{"": 2, "nope": 2, "help": 0, "version": 0} {
 		var out, errOut bytes.Buffer
-		var argv []string
-		if args != "" {
-			argv = strings.Fields(args)
-		}
-		if got := run(argv, &out, &errOut); got != want {
+		if got := run(strings.Fields(args), &out, &errOut); got != want {
 			t.Errorf("run(%q) = %d, want %d", args, got, want)
 		}
 	}
@@ -31,36 +27,33 @@ func TestHealthcheckCommand(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	defer srv.Close()
-	listen := srv.Listener.Addr().String() // 127.0.0.1:port
-	env := func(v string) func(string) string {
-		return func(k string) string {
+	listen := srv.Listener.Addr().String()
+	check := func(v string) int {
+		return healthcheck(func(k string) string {
 			if k == "PROXIER_LISTEN" {
 				return v
 			}
 			return ""
+		}, &bytes.Buffer{})
+	}
+	for _, tc := range []struct {
+		name, listen string
+		status       int
+		closeSrv     bool
+		want         int
+	}{
+		{"healthy", listen, http.StatusOK, false, 0},
+		{":port form", ":" + listen[strings.LastIndex(listen, ":")+1:], http.StatusOK, false, 0},
+		{"unhealthy", listen, http.StatusServiceUnavailable, false, 1},
+		{"bad addr", "not an address", http.StatusOK, false, 1},
+		{"closed", listen, http.StatusOK, true, 1},
+	} {
+		status = tc.status
+		if tc.closeSrv {
+			srv.Close()
 		}
-	}
-	run := func(v string) int {
-		var errOut bytes.Buffer
-		return healthcheck(env(v), &errOut)
-	}
-
-	if got := run(listen); got != 0 {
-		t.Fatalf("healthy server: exit %d", got)
-	}
-	// ":port" form, as PROXIER_LISTEN is written in compose.
-	if got := run(":" + listen[strings.LastIndex(listen, ":")+1:]); got != 0 {
-		t.Fatalf(":port form: exit %d", got)
-	}
-	status = http.StatusServiceUnavailable
-	if got := run(listen); got != 1 {
-		t.Fatalf("unhealthy server: exit %d", got)
-	}
-	srv.Close()
-	if got := run(listen); got != 1 {
-		t.Fatalf("nothing listening: exit %d", got)
-	}
-	if got := run("not an address"); got != 1 {
-		t.Fatalf("bad PROXIER_LISTEN: exit %d", got)
+		if got := check(tc.listen); got != tc.want {
+			t.Errorf("%s: exit %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }

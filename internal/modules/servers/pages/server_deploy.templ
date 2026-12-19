@@ -1,0 +1,321 @@
+package pages
+
+import (
+	"net/url"
+
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+// ---- plan screen ------------------------------------------------------------
+
+templ planPage(s ui.Shell, v planView) {
+	@serverSubPage(s, v.S, i18n.T(ctx, "servers.plan.crumb."+v.Kind), v.Title, v.Note) {
+		@alertMsg("love", "alert", v.Err)
+		if v.Form {
+			@ui.Area(i18n.T(ctx, "servers.plan.target"), "") {
+				@ui.PostForm(serverHref(v.S.ID)+"/plan", "form area-body") {
+					<input type="hidden" name="kind" value={ v.Kind }/>
+					if v.Kind == "upgrade" {
+						@fieldBox("plan-version", i18n.T(ctx, "servers.plan.version"), "", i18n.T(ctx, "servers.plan.version.help")) {
+							<select id="plan-version" class="pc-inp" name="version">@filterOpts(v.Versions, itoa(v.Version))</select>
+						}
+					} else {
+						<input type="hidden" name="version" value={ itoa(v.Version) }/>
+					}
+					if v.Plan != nil && len(v.Plan.MissingParams) > 0 {
+						@alertMsg("gold", "status", i18n.T(ctx, "servers.plan.missing"))
+					}
+					if len(v.Fields) == 0 {
+						<p class="subtle">{ i18n.T(ctx, "servers.plan.no_params") }</p>
+					}
+					@paramInputs(v.Fields)
+					<div class="form-actions"><button type="submit" class="pc-btn">{ i18n.T(ctx, "servers.plan.show") }</button></div>
+				}
+			}
+		}
+		if v.Plan != nil && !v.Missing {
+			if len(v.Summary) > 0 {
+				<p class="plan-sum">
+					for i, s := range v.Summary {
+						if i > 0 {
+							<span class="subtle"> · </span>
+						}
+						<span class="bold">{ s }</span>
+					}
+				</p>
+			}
+			if v.Plan.Empty {
+				@band2("pine", i18n.T(ctx, "servers.plan.nothing"), i18n.T(ctx, "servers.plan.nothing.note"))
+			}
+			if len(v.Warnings) > 0 {
+				@ui.Band("gold") {
+					@warnList(v.Warnings)
+				}
+			}
+			if len(v.Plan.ParamsAdded)+len(v.Plan.ParamsRemoved)+len(v.Plan.ParamsChanged) > 0 {
+				@ui.Area(i18n.T(ctx, "servers.plan.params"), "") {
+					<div class="area-body">
+						@paramDiffRows(v.Plan.ParamsAdded, i18n.T(ctx, "servers.plan.param.added"))
+						@paramDiffRows(v.Plan.ParamsChanged, i18n.T(ctx, "servers.plan.param.changed"))
+						@paramDiffRows(v.Plan.ParamsRemoved, i18n.T(ctx, "servers.plan.param.removed"))
+					</div>
+				}
+			}
+			if len(v.Diff.Files) > 0 {
+				@ui.Area(i18n.T(ctx, "servers.plan.files"), i18n.T(ctx, "servers.plan.files.note")) {
+					@ui.Diff(v.Diff)
+				}
+			}
+			if len(v.Plan.NewGenerated) > 0 {
+				@ui.Area(i18n.T(ctx, "servers.plan.generated"), "") {
+					<div class="area-body">
+						<p class="subtle">{ i18n.T(ctx, "servers.plan.generated.note") }</p>
+						@strRows(v.Plan.NewGenerated)
+					</div>
+				}
+			}
+			if len(v.Endpoints) > 0 {
+				@ui.Area(i18n.T(ctx, "servers.plan.endpoints"), "") {
+					<div class="area-body">
+						for _, e := range v.Endpoints {
+							<div class="row">@ui.Status(pick(e.Warn, "look", "ok"), e.Key)<span>{ e.Text }</span></div>
+						}
+					</div>
+				}
+			}
+			@ui.Area(i18n.T(ctx, "servers.plan.steps"), i18n.T(ctx, "servers.plan.steps.note")) {
+				<ol class="area-body plan-steps">
+					for _, st := range v.Steps {
+						<li>{ st }</li>
+					}
+				</ol>
+			}
+			<div class="form-actions plan-actions">
+				if v.Apply != nil {
+					@ui.ActionButton(*v.Apply)
+				}
+				if v.Force != nil {
+					@ui.ActionButton(*v.Force)
+				}
+				@ui.CancelLink(serverHref(v.S.ID))
+				if v.Kind == "rollback" || v.Apply != nil {
+					<span class="sm subtle">{ i18n.T(ctx, "servers.plan.failure_note") }</span>
+				}
+			</div>
+		}
+	}
+}
+
+templ paramDiffRows(keys []string, label string) {
+	for _, k := range keys {
+		<div class="row"><span class="bold">{ k }</span><span class="subtle">{ label }</span></div>
+	}
+}
+
+// ---- rollout ----------------------------------------------------------------
+
+templ rolloutPlanPage(s ui.Shell, v rolloutPlanView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{
+			Crumbs: []ui.Crumb{{Label: i18n.T(ctx, "servers.title"), Href: "/servers"}, {Label: i18n.T(ctx, "servers.rollout.crumb")}},
+			Title:  i18n.T(ctx, "servers.rollout.plan.title", i18n.Args{"n": len(v.Items), "to": vlabel(v.To)}),
+			Note:   i18n.T(ctx, "servers.rollout.plan.note"),
+		})
+		@alertMsg("love", "alert", v.Err)
+		if len(v.Items) > 0 {
+			<form method="post" action="/servers/rollout/plan" class="form" id="rollout-form">
+				@ui.CSRFInput()
+				for _, id := range v.ServerIDs {
+					<input type="hidden" name="server" value={ i64(id) }/>
+				}
+				@ui.Area(i18n.T(ctx, "servers.rollout.servers"), i18n.T(ctx, "servers.rollout.servers.note")) {
+					for i, it := range v.Items {
+						<div class="row rollout-plan">
+							<span class="subtle">{ itoa(i + 1) }</span>
+							<span class="bold">{ it.Flag } { it.Name }</span>
+							<span>{ it.From } → { it.To }</span>
+							if it.Skip != "" {
+								<span class="subtle">{ i18n.T(ctx, "servers.rollout.skipped") }: { it.Skip }</span>
+							} else if it.Problem != "" {
+								<span class="err">{ it.Problem }</span>
+							} else {
+								<span class="subtle">{ it.Files }</span>
+							}
+						</div>
+						if len(it.Fields) > 0 {
+							<div class="area-body rollout-params">
+								<p class="sm subtle">{ i18n.T(ctx, "servers.rollout.needs", i18n.Args{"name": it.Name}) }</p>
+								@paramInputs(it.Fields)
+							</div>
+						}
+					}
+				}
+				<div class="form-actions plan-actions">
+					if v.CanStart {
+						<button type="submit" class="pc-btn pc-pri" formaction="/servers/rollout" data-action="rollout.start">{ i18n.T(ctx, "servers.rollout.start") }</button>
+					} else {
+						<button type="button" class="pc-btn pc-pri" disabled data-action="rollout.start">{ i18n.T(ctx, "servers.rollout.start") }</button>
+						<button type="submit" class="pc-btn">{ i18n.T(ctx, "servers.rollout.check") }</button>
+					}
+					@ui.CancelLink("/servers")
+					<span class="sm subtle">{ i18n.T(ctx, "servers.rollout.stops_at_first") }</span>
+				</div>
+			</form>
+		}
+	}
+}
+
+templ rolloutProgressPage(s ui.Shell, v rolloutView) {
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "servers.title"), Href: "/servers"}, ui.Crumb{Label: i18n.T(ctx, "servers.rollout.crumb")})
+				<div class="jobtitle"><h1>{ v.Title }</h1>@ui.Status(v.Kind, v.Word)</div>
+				<p class="subtle">{ v.Note }</p>
+			</div>
+			<div class="actions">
+				if v.Stop != nil {
+					@ui.ActionButton(*v.Stop)
+				}
+			</div>
+		</div>
+		@maybePoll("rollout", v.PollHref) {
+			<p class="foot">{ v.Summary }</p>
+			<div class="tbl">
+				<div class="colhead rollout" aria-hidden="true">
+					@colSpans("", "servers.col.name", "servers.col.status", "servers.rollout.col.version", "servers.rollout.col.step")
+				</div>
+				for _, r := range v.Rows {
+					<div class={ "row", "rollout", templ.KV("pc-cur", r.Current) }>
+						<span class="subtle">{ itoa(r.Position + 1) }</span>
+						<a href={ templ.SafeURL(r.Href) } class="bold" title={ r.Name }>{ r.Flag } { r.Name }</a>
+						<span>@ui.Status(r.Kind, r.Word)</span>
+						<span>{ r.Version }</span>
+						<span class={ "wrap", templ.KV("err", r.Error), templ.KV("subtle", !r.Error) }>
+							{ r.Step }
+							if r.JobHref != "" {
+								<a href={ templ.SafeURL(r.JobHref) } class="sm">→</a>
+							}
+						</span>
+					</div>
+				}
+			</div>
+			if v.Done != "" {
+				<p class="foot">{ v.Done }</p>
+			}
+		}
+	}
+}
+
+// ---- rotate -----------------------------------------------------------------
+
+templ rotatePageView(s ui.Shell, v rotateView) {
+	@serverSubPage(s, v.S, i18n.T(ctx, "servers.act.rotate"), i18n.T(ctx, "servers.rotate.title", i18n.Args{"name": v.S.Name}), i18n.T(ctx, "servers.rotate.note")) {
+		if v.Disabled {
+			@ui.Band("gold") {
+				{ i18n.T(ctx, "servers.rotate.none") }
+			}
+		} else {
+			@ui.Area(i18n.T(ctx, "servers.rotate.changes"), "") {
+				<div class="area-body">@strRows(v.Keys)</div>
+			}
+			@ui.Area(i18n.T(ctx, "servers.rotate.links"), "") {
+				<p class="area-body">{ v.Usage }</p>
+			}
+			@ui.Band("gold") {
+				{ v.Warning }
+			}
+			<div class="form-actions plan-actions">
+				@ui.ActionButton(v.Rotate)
+				@ui.CancelLink(serverHref(v.S.ID))
+				<span class="sm subtle">{ i18n.T(ctx, "servers.rotate.restore_note") }</span>
+			</div>
+		}
+	}
+}
+
+// ---- stack tab & diff -------------------------------------------------------
+
+templ stackPage(s ui.Shell, v stackView) {
+	@ui.Layout(s) {
+		@serverHead(v.serverView, "stack")
+		if v.S.State == "retired" {
+			@ui.Band("iris") {
+				{ i18n.T(ctx, "servers.stack.retired") }
+			}
+		} else if v.Dep == nil {
+			@ui.EmptyState(i18n.T(ctx, "servers.stack.empty"), i18n.T(ctx, "servers.stack.empty_next"))
+		} else {
+			@ui.Area(i18n.T(ctx, "servers.stack.files"), v.DepNote) {
+				<div class="stack-cols area-body">
+					<nav class="stack-tree" aria-label={ i18n.T(ctx, "servers.stack.files") }>
+						for _, f := range v.Files {
+							if f.Dir {
+								<div class={ "row", "tree-dir", depthClass(f.Depth) }><span class="subtle">{ f.Name }</span></div>
+							} else {
+								<a href={ templ.SafeURL(serverHref(v.S.ID) + "/stack?file=" + url.QueryEscape(f.Path)) } class={ "row", "pc-row", depthClass(f.Depth), templ.KV("pc-cur", f.Path == v.Selected) }>
+									<span class="bold">{ f.Name }</span>
+									@optSpan("sm subtle", pick(v.Secrets[f.Path], i18n.T(ctx, "servers.stack.secrets"), ""))
+								</a>
+							}
+						}
+					</nav>
+					<div class="stack-file">@stackCode(v.Selected, v.Code, v.Masked, v.RevealHref)</div>
+				</div>
+			}
+		}
+		@ui.Area(i18n.T(ctx, "servers.stack.history"), i18n.T(ctx, "servers.stack.history.note")) {
+			if len(v.History) == 0 {
+				<p class="subtle area-body">{ i18n.T(ctx, "servers.stack.history.none") }</p>
+			}
+			for _, d := range v.History {
+				<div class={ "row", "dep", templ.KV("pc-cur", d.Current) }>
+					<span class="subtle">{ d.Time }</span>
+					<span class="bold">{ d.Kind }</span>
+					<span class={ templ.KV("err", d.State == "failed") }>{ d.Result }</span>
+					<span>{ d.Version }</span>
+					<span class="actions">
+						if d.JobHref != "" {
+							<a href={ templ.SafeURL(d.JobHref) } class="pc-btn pc-sm">{ i18n.T(ctx, "servers.stack.job") }</a>
+						}
+						if d.DiffHref != "" {
+							<a href={ templ.SafeURL(d.DiffHref) } class="pc-btn pc-sm">{ i18n.T(ctx, "servers.stack.diff") }</a>
+						}
+					</span>
+					@optSpan("err sm dep-error", d.Error)
+				</div>
+			}
+			if v.CanRoll {
+				<div class="area-body"><a href={ templ.SafeURL(serverHref(v.S.ID) + "/rollback") } class="pc-btn pc-sm" data-action="server.rollback">{ i18n.T(ctx, "servers.act.rollback") }</a></div>
+			}
+		}
+	}
+}
+
+templ stackCode(p string, code []ui.CodeLine, masked bool, revealHref string) {
+	<div id="stack-code">
+		<div class="row stack-file-head">
+			<span class="bold">{ p }</span>
+			if masked {
+				<span class="sm subtle">{ i18n.T(ctx, "servers.stack.masked") }</span>
+				<button type="button" class="pc-btn pc-sm" hx-get={ revealHref } hx-target="#stack-code" hx-swap="outerHTML">{ i18n.T(ctx, "servers.stack.reveal") }</button>
+			}
+		</div>
+		@ui.Code("filecode", code)
+	</div>
+}
+
+templ stackDiffPage(s ui.Shell, v stackDiffView) {
+	@ui.Layout(s) {
+		@serverHead(v.serverView, "stack")
+		@ui.Area(i18n.T(ctx, "servers.stack.diff.heading", i18n.Args{"a": v.From, "b": v.To}), i18n.T(ctx, "servers.stack.diff.note")) {
+			if len(v.Diff.Files) == 0 {
+				<p class="subtle area-body">{ i18n.T(ctx, "servers.stack.diff.same") }</p>
+			} else {
+				@ui.Diff(v.Diff)
+			}
+		}
+		<p class="foot"><a href={ templ.SafeURL(serverHref(v.S.ID) + "/stack") }>{ i18n.T(ctx, "servers.stack.back") }</a> · { i64(v.Prev.ID) } → { i64(v.Dep.ID) }</p>
+	}
+}

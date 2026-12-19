@@ -7,20 +7,16 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// The outcomes of a response, as the fetch log stores them.
 const (
 	OK           = "ok"
 	StubDisabled = "stub-disabled"
 	StubExpired  = "stub-expired"
 	StubDeleted  = "stub-deleted"
 	StubEmpty    = "stub-empty"
+	stubPrefix   = "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?encryption=none&type=tcp&security=none#"
 )
 
-// stubPrefix is a VLESS URI that can't connect; the fragment carries the text.
-const stubPrefix = "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?encryption=none&type=tcp&security=none#"
-
-// Escape percent-encodes every byte but A–Z a–z 0–9 - . _ ~, so a space is
-// %20 and "@" is %40 (docs/integrations/subscription-format.md).
+// Escape percent-encodes every byte but A–Z a–z 0–9 - . _ ~ (RFC 3986).
 func Escape(s string) string {
 	const hex = "0123456789ABCDEF"
 	var b strings.Builder
@@ -37,12 +33,8 @@ func Escape(s string) string {
 	return b.String()
 }
 
-// StubURI is the stub entry named text.
 func StubURI(text string) string { return stubPrefix + Escape(text) }
 
-// StubText is the stub's name in loc's language; outcome is one of the Stub*
-// constants; expires matters only for StubExpired, whose text names the last
-// day the link worked.
 func StubText(loc *i18n.Localizer, outcome string, expires time.Time, contact string) string {
 	var key string
 	args := i18n.Args{"contact": contact}
@@ -63,7 +55,6 @@ func StubText(loc *i18n.Localizer, outcome string, expires time.Time, contact st
 	return loc.T(key, args)
 }
 
-// Messages are the stub texts; the module adds them to its catalog.
 var Messages = i18n.Messages{
 	"links.stub.disabled":         {EN: "⛔ Link disabled", RU: "⛔ Ссылка отключена"},
 	"links.stub.disabled.contact": {EN: "⛔ Link disabled · {contact}", RU: "⛔ Ссылка отключена · {contact}"},

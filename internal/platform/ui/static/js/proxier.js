@@ -7,6 +7,8 @@
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
   var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+  var escKey = function (k) { return window.CSS && CSS.escape ? CSS.escape(k) : k; };
+  var submitForm = function (f) { if (f.requestSubmit) f.requestSubmit(); else f.submit(); };
 
   // ---- key line messages -------------------------------------------------
   var msgTimer;
@@ -29,18 +31,14 @@
     return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || el.isContentEditable;
   }
 
-  // ⌃N ⌃P move a selection down and up, as ↓ ↑ do, wherever the arrows move
-  // one: the pop-ups and a list's rows (never a plain field or the code, where
-  // they stay the field's own). With ⌘ ⌥ ⇧ they are the browser's. A layout
-  // that isn't Latin (Russian) gives a Cyrillic e.key, so its physical key counts.
+  // ⌃N ⌃P move a selection down and up; physical key counts for non-Latin layouts.
   function ctrlStep(e) {
     if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return 0;
     var k = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : ({ KeyN: 'n', KeyP: 'p' })[e.code];
     return k === 'n' ? 1 : k === 'p' ? -1 : 0;
   }
 
-  // ⌃D ⌃U move half a window, as in vim: the cursor through a list's rows,
-  // or the page. Never in a field or the code, where ⌃D is macOS's forward delete.
+  // ⌃D ⌃U move half a window, as in vim.
   function ctrlHalf(e) {
     if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return 0;
     var k = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : ({ KeyD: 'd', KeyU: 'u' })[e.code];
@@ -69,7 +67,6 @@
     if (h) h.textContent = h.getAttribute('data-default') || '';
   }
 
-  // i puts the caret in the page's first field (a list's filter comes first)
   function firstField() {
     return $$('#main input, #main textarea, #main select, #main .cm-content').filter(function (f) {
       return f.offsetParent !== null && !f.disabled && !f.closest('dialog') &&
@@ -77,29 +74,17 @@
     })[0];
   }
 
-  // esc follows a form's Cancel ([data-cancel]); after anything was typed on
-  // the page it asks for a second esc, so one stray press loses nothing.
   var dirty = false, leaveAt = 0;
   function cancelLink() {
     return $$('[data-cancel]').filter(function (a) { return a.offsetParent !== null && !a.closest('dialog'); })[0];
   }
 
-  // x and e reach a row's own page as #key-x: the page's key acts once it's loaded
   function pageKey(k) {
-    var el = $('[data-key="' + (window.CSS && CSS.escape ? CSS.escape(k) : k) + '"]:not([data-row-only])');
+    var el = $('[data-key="' + escKey(k) + '"]:not([data-row-only])');
     return el && el.offsetParent !== null ? el : null;
   }
-  document.addEventListener('DOMContentLoaded', function () {
-    var m = /^#key-([a-z])$/.exec(window.location.hash);
-    if (!m) return;
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    var el = pageKey(m[1]);
-    if (el) el.click();
-  });
 
   // ---- g + letter --------------------------------------------------------
-  // While g waits for its letter, the key line says so, as the Main screen
-  // draws it; g g goes to the first row, or the top of a page without a list.
   var pendingG = false, gTimer, hintBeforeG = null;
   function setPending(on) {
     var w = $('#whichkey'), h = $('#keyhints');
@@ -155,8 +140,8 @@
     var q = $('#pal-input').value.trim().toLowerCase();
     var acts = actionItems().filter(function (a) { return !q || a.title.toLowerCase().indexOf(q) >= 0; });
     var seq = ++palSeq;
-    if (palMode === 'act') { renderPalette([], acts); return; }
     renderPalette([], acts);
+    if (palMode === 'act') return;
     clearTimeout(palTimer);
     palTimer = setTimeout(function () {
       fetch('/search?q=' + encodeURIComponent(q), { credentials: 'same-origin', headers: { 'HX-Request': 'true' } })
@@ -187,8 +172,7 @@
         var row = document.createElement('div');
         row.className = 'pal-row pc-row';
         row.setAttribute('role', 'option');
-        var c = document.createElement('span');
-        c.className = 'caret'; c.setAttribute('aria-hidden', 'true'); c.textContent = '›';
+        var c = document.createElement('span'); c.className = 'caret'; c.setAttribute('aria-hidden', 'true'); c.textContent = '›';
         var t = document.createElement('span'); t.className = 'bold'; t.textContent = it.title;
         var m = document.createElement('span'); m.className = 'meta'; m.textContent = it.meta;
         row.appendChild(c); row.appendChild(t); row.appendChild(m);
@@ -212,8 +196,7 @@
   }
   function markPalette() {
     palItems.forEach(function (it, i) { it.row.classList.toggle('pc-cur', i === palIdx); });
-    var cur = palItems[palIdx];
-    if (cur) cur.row.scrollIntoView({ block: 'nearest' });
+    if (palItems[palIdx]) palItems[palIdx].row.scrollIntoView({ block: 'nearest' });
   }
   function runItem(it) {
     closePalette();
@@ -239,9 +222,6 @@
   }
 
   // ---- code editors: Full screen -------------------------------------------
-  // The header and the sidebar go and the editor takes the window under the
-  // page's title (app.css, .code-full); the title's actions stay. The editor's
-  // own esc leaves the code (editor.js), the next esc leaves full screen.
   function codeFull() { var a = $('#app'); return !!a && a.classList.contains('code-full'); }
   function setCodeFull(on) {
     var a = $('#app');
@@ -256,10 +236,40 @@
     if (on && hb) say(hb.getAttribute('data-t-hint'));
   }
 
-  // ---- clicks ------------------------------------------------------------
+  // ---- bulk actions of the server list -------------------------------------
+  function bulkFormOf(el) {
+    if (!el || !el.getAttribute) return null;
+    var id = el.getAttribute('form');
+    return id ? document.getElementById(id) : (el.closest ? el.closest('form[data-bulk]') : null);
+  }
+  function shouldMarkDirty(t) {
+    if (!t || !t.closest || !t.closest('#main') || t.closest('.filter-form')) return false;
+    var bf = bulkFormOf(t);
+    return !(bf && bf.hasAttribute('data-bulk'));
+  }
+  function refreshBulk(form) {
+    var boxes = $$('input[name="server"][form="' + form.id + '"]');
+    var on = boxes.filter(function (b) { return b.checked; });
+    form.setAttribute('data-bulk-empty', on.length ? 'false' : 'true');
+    var cnt = $('[data-bulk-count]', form);
+    if (cnt) cnt.textContent = String(on.length);
+    var allBox = $('input[data-bulk-all][form="' + form.id + '"]') || $('input[data-bulk-all]', form);
+    if (allBox) {
+      allBox.checked = boxes.length > 0 && on.length === boxes.length;
+      allBox.indeterminate = on.length > 0 && on.length < boxes.length;
+    }
+    var reason = !on.length ? form.getAttribute('data-reason-none') :
+      on.some(function (b) { return b.getAttribute('data-state') !== 'active'; }) ? form.getAttribute('data-reason-state') : '';
+    $$('[data-bulk-action]', form).forEach(function (btn) {
+      btn.disabled = !!reason;
+      if (reason) btn.setAttribute('title', reason); else btn.removeAttribute('title');
+    });
+  }
+
+  // ---- clicks, inputs, changes ---------------------------------------------
   document.addEventListener('click', function (e) {
-    var t = e.target.closest ? e.target.closest('[data-code-full],[data-open-palette],[data-drawer-toggle],[data-dialog-open],[data-dialog-close],[data-copy],[data-copy-from],[data-switch]') : null;
     if (pal && !pal.classList.contains('hidden') && e.target === pal) closePalette();
+    var t = e.target.closest ? e.target.closest('[data-code-full],[data-open-palette],[data-drawer-toggle],[data-dialog-open],[data-dialog-close],[data-copy],[data-copy-from],[data-switch],[data-bulk-clear],[data-preset]') : null;
     if (!t) return;
     if (t.hasAttribute('data-code-full')) { setCodeFull(!codeFull()); return; }
     if (t.hasAttribute('data-open-palette')) { openPalette(t.getAttribute('data-open-palette')); return; }
@@ -289,8 +299,29 @@
       var on = t.getAttribute('aria-checked') !== 'true';
       t.setAttribute('aria-checked', on ? 'true' : 'false');
       if (input) input.value = on ? 'true' : 'false';
+      return;
+    }
+    if (t.hasAttribute('data-bulk-clear')) {
+      var f = bulkFormOf(t);
+      if (!f) return;
+      $$('input[name="server"][form="' + f.id + '"]').forEach(function (b) { b.checked = false; });
+      refreshBulk(f);
+      var allBox = $('input[data-bulk-all][form="' + f.id + '"]') || $('input[data-bulk-all]', f);
+      if (allBox) allBox.focus();
+      return;
+    }
+    if (t.hasAttribute('data-preset') && t.form) {
+      t.getAttribute('data-preset').split(',').forEach(function (pair) {
+        var kv = pair.split('='), sel = $('select[name="level.' + kv[0] + '"]', t.form);
+        if (sel) sel.value = kv[1];
+      });
     }
   });
+
+  function slug(name) {
+    var s = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return s.length > 63 ? s.slice(0, 63).replace(/-+$/, '') : s;
+  }
 
   document.addEventListener('input', function (e) {
     var t = e.target;
@@ -305,78 +336,40 @@
       var btn = dlg && $('[data-confirm-submit]', dlg);
       if (btn) btn.disabled = t.value !== t.getAttribute('data-confirm-name');
     }
+    if (t.id) {
+      $$('[data-slug-of="' + t.id + '"]').forEach(function (el) {
+        var n = t.value.trim().toLowerCase(), keep = el.getAttribute('data-slug-keep');
+        var out = keep && new RegExp(keep).test(n) ? n : slug(n);
+        out = out || el.getAttribute('data-slug-empty') || '';
+        if (el.tagName === 'INPUT') el.placeholder = out; else el.textContent = out;
+      });
+    }
   });
 
-  // ---- bulk actions of the server list: only active servers can be taken ----
-  function bulkFormOf(el) {
-    if (!el || !el.getAttribute) return null;
-    var id = el.getAttribute('form');
-    if (id) return document.getElementById(id);
-    return el.closest ? el.closest('form[data-bulk]') : null;
-  }
-  function shouldMarkDirty(t) {
-    if (!t || !t.closest || !t.closest('#main') || t.closest('.filter-form')) return false;
-    var bf = bulkFormOf(t);
-    return !(bf && bf.hasAttribute('data-bulk'));
-  }
-  function refreshBulk(form) {
-    var boxes = Array.prototype.slice.call(document.querySelectorAll('input[name="server"][form="' + form.id + '"]'));
-    var on = boxes.filter(function (b) { return b.checked; });
-    form.setAttribute('data-bulk-empty', on.length ? 'false' : 'true');
-    var cnt = form.querySelector('[data-bulk-count]');
-    if (cnt) cnt.textContent = String(on.length);
-    var allBox = document.querySelector('input[data-bulk-all][form="' + form.id + '"]') || form.querySelector('input[data-bulk-all]');
-    if (allBox) {
-      allBox.checked = boxes.length > 0 && on.length === boxes.length;
-      allBox.indeterminate = on.length > 0 && on.length < boxes.length;
-    }
-    var reason = '';
-    if (!on.length) reason = form.getAttribute('data-reason-none');
-    else if (on.some(function (b) { return b.getAttribute('data-state') !== 'active'; })) reason = form.getAttribute('data-reason-state');
-    Array.prototype.forEach.call(form.querySelectorAll('[data-bulk-action]'), function (btn) {
-      btn.disabled = !!reason;
-      if (reason) btn.setAttribute('title', reason); else btn.removeAttribute('title');
-    });
-  }
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
-    if (t.hasAttribute('data-auto-submit') && t.form) {
-      if (t.form.requestSubmit) t.form.requestSubmit();
-      else t.form.submit();
-      return;
-    }
+    if (t.hasAttribute('data-auto-submit') && t.form) { submitForm(t.form); return; }
     if (shouldMarkDirty(t)) dirty = true;
     if (t.hasAttribute('data-bulk-all')) {
       var f = bulkFormOf(t);
       if (!f) return;
-      Array.prototype.forEach.call(document.querySelectorAll('input[name="server"][form="' + f.id + '"]'), function (b) { b.checked = t.checked; });
+      $$('input[name="server"][form="' + f.id + '"]').forEach(function (b) { b.checked = t.checked; });
       refreshBulk(f);
     } else if (t.name === 'server' && t.getAttribute('form')) {
       var form = document.getElementById(t.getAttribute('form'));
       if (form && form.hasAttribute('data-bulk')) refreshBulk(form);
+    } else if (t.matches && t.matches('input[data-pick]')) {
+      var out = t.form && $('[data-pick-count]', t.form);
+      if (out) out.textContent = String($$('input[data-pick]:checked', t.form).length);
     }
-  });
-  document.addEventListener('click', function (e) {
-    var clr = e.target && e.target.closest && e.target.closest('[data-bulk-clear]');
-    if (!clr) return;
-    var f = bulkFormOf(clr);
-    if (!f) return;
-    Array.prototype.forEach.call(document.querySelectorAll('input[name="server"][form="' + f.id + '"]'), function (b) { b.checked = false; });
-    refreshBulk(f);
-    var allBox = document.querySelector('input[data-bulk-all][form="' + f.id + '"]') || f.querySelector('input[data-bulk-all]');
-    if (allBox) allBox.focus();
-  });
-  document.addEventListener('DOMContentLoaded', function () {
-    var f = document.querySelector('form[data-bulk]');
-    if (f) refreshBulk(f);
+    syncDepends();
   });
 
   // ---- keyboard ----------------------------------------------------------
   document.addEventListener('keydown', function (e) {
     var k = e.key;
 
-    // inside the search pop-up
     if (pal && !pal.classList.contains('hidden')) {
       if (k === 'Escape') { closePalette(); e.preventDefault(); }
       else if (k === 'ArrowDown' || ctrlStep(e) > 0) { palIdx = Math.min(palItems.length - 1, palIdx + 1); markPalette(); e.preventDefault(); }
@@ -390,17 +383,12 @@
 
     if (k === 'Escape') {
       if (closeKeys()) { e.preventDefault(); return; }
-      // a panel that closes with esc (the catalog preview) carries data-esc on its ×
       var esc = $('[data-esc]');
       if (esc && esc.offsetParent !== null && !typing(e.target)) { esc.click(); e.preventDefault(); return; }
       if (document.body.classList.contains('drawer-open')) { document.body.classList.remove('drawer-open'); return; }
       if (typing(e.target)) { e.target.blur(); setPending(false); return; }
       if (pendingG) { setPending(false); return; }
-      // never from a dialog, which esc closes itself
       if (e.target.closest && e.target.closest('dialog')) return;
-      // one step at a time: the row cursor (so x and e reach the page again),
-      // full screen (after a field: the code's own esc only leaves the code),
-      // then the form, through its Cancel
       if (currentRow()) { dropCursor(); e.preventDefault(); return; }
       if (codeFull()) { setCodeFull(false); e.preventDefault(); return; }
       var cancel = cancelLink();
@@ -416,7 +404,6 @@
       return;
     }
 
-    // ⌘↵ / Ctrl↵ submits the form of a dialog or any form with a field focused
     if (k === 'Enter' && (e.metaKey || e.ctrlKey)) {
       var f = e.target.closest && e.target.closest('form');
       if (f) { f.requestSubmit(); e.preventDefault(); }
@@ -449,7 +436,7 @@
     if (pendingG) {
       setPending(false);
       if (k === 'g') { if (rows().length) setCursor(0); else window.scrollTo(0, 0); e.preventDefault(); return; }
-      var a = $('[data-go-key="' + (window.CSS && CSS.escape ? CSS.escape(k) : k) + '"]');
+      var a = $('[data-go-key="' + escKey(k) + '"]');
       if (a) { window.location.href = a.getAttribute('href'); e.preventDefault(); }
       return;
     }
@@ -476,7 +463,6 @@
         if (r) {
           var href = r.getAttribute('data-href');
           if (href) { window.location.href = href; e.preventDefault(); }
-          // data-enter: the row itself acts (a <summary> expands its group)
           else if (r.hasAttribute('data-enter')) { r.click(); e.preventDefault(); }
         }
         return;
@@ -492,14 +478,10 @@
       }
     }
 
-    // page and row actions: data-key="r", the row's own first, then the page's
-    // (data-row-only: a key that acts on the row under the cursor, never on the page)
     if (k.length === 1) {
       var row = currentRow();
-      var el = row && $('[data-key="' + (window.CSS && CSS.escape ? CSS.escape(k) : k) + '"]', row);
+      var el = row && $('[data-key="' + escKey(k) + '"]', row);
       if (el && el.offsetParent !== null) { el.click(); e.preventDefault(); return; }
-      // x and e are the row's thing's, never the page's (x on a subscription's
-      // link isn't the subscription's delete): on the row's page, if it has them
       if (row && (k === 'x' || k === 'e')) {
         var to = row.getAttribute('data-href') || row.getAttribute('href');
         if (to && (row.getAttribute('data-page-keys') || '').split(' ').indexOf(k) >= 0) { window.location.href = to + '#key-' + k; e.preventDefault(); }
@@ -510,26 +492,13 @@
     }
   });
 
-  // ---- the log box (#log) scrolls on its own: it opens at its end (the
-  // newest lines, where a failure says why) and follows new lines while the
-  // reader is at the end. Scrolling up to read stops following; scrolling back
-  // to the end, Follow, f or G starts it again. Only the box moves, never the
-  // page: what is below the log stays where the reader left it.
+  // ---- log box (#log) and live stream --------------------------------------
   var follow = true;
   function logAtEnd(l) { return l.scrollHeight - l.scrollTop - l.clientHeight < 4; }
-  function showFollow(on) {
-    var c = $('[data-log-follow]');
-    if (c) c.checked = on;
-  }
-  function setFollow(l, on) {
-    follow = on;
-    showFollow(on);
-    if (on) l.scrollTop = l.scrollHeight;
-  }
-  // Expand is offered when the box holds more than it shows (or is expanded)
+  function showFollow(on) { var c = $('[data-log-follow]'); if (c) c.checked = on; }
+  function setFollow(l, on) { follow = on; showFollow(on); if (on) l.scrollTop = l.scrollHeight; }
   function logTools(l) {
-    var b = $('[data-log-expand]');
-    var sec = l.closest('.jobmain');
+    var b = $('[data-log-expand]'), sec = l.closest('.jobmain');
     if (b) b.classList.toggle('hidden', !(sec && sec.classList.contains('log-full')) && l.scrollHeight <= l.clientHeight);
   }
   (function () {
@@ -545,11 +514,8 @@
       if (e.target.matches && e.target.matches('[data-log-follow]')) setFollow(log, e.target.checked);
     });
     document.addEventListener('click', function (e) {
-      var b = e.target.closest && e.target.closest('[data-log-expand]');
-      var sec = log.closest('.jobmain');
+      var b = e.target.closest && e.target.closest('[data-log-expand]'), sec = log.closest('.jobmain');
       if (!b || !sec) return;
-      // expanded, the log's column is the window's height: brought to its top,
-      // the box fills the window under the head
       var full = sec.classList.toggle('log-full');
       b.setAttribute('aria-pressed', full ? 'true' : 'false');
       b.textContent = b.getAttribute(full ? 'data-t-less' : 'data-t-more');
@@ -558,12 +524,8 @@
       logTools(log);
     });
     window.addEventListener('resize', function () { logTools(log); });
-  })();
 
-  // ---- live job log: EventSource reconnects with Last-Event-ID by itself
-  (function () {
-    var log = $('#log[data-stream]');
-    if (!log || !window.EventSource) return;
+    if (!log.hasAttribute('data-stream') || !window.EventSource) return;
     var es = new EventSource(log.getAttribute('data-stream'));
     var fl = $('[data-log-follow]');
     if (fl) fl.closest('label').classList.remove('hidden');
@@ -584,82 +546,37 @@
     es.addEventListener('state', function (e) { swap('job-head', e.data); });
     es.addEventListener('done', function () {
       es.close();
-      // nothing more to follow
       if (fl) fl.closest('label').classList.add('hidden');
-      // a page whose other parts depend on the job's outcome (a server being provisioned)
       if (log.hasAttribute('data-reload-on-done')) setTimeout(function () { window.location.reload(); }, 600);
     });
   })();
 
-  // ---- Settings' tab strip, wider than a phone: the current tab is brought into
-  // it (it may be the sixth of seven), and its ends fade where it has more
+  // ---- Settings' tab strip fade & mobile Notifications groups --------------
   (function () {
     var nav = $('.settings-nav');
-    if (!nav) return;
-    function ends() {
-      var over = nav.scrollWidth - nav.clientWidth > 1;
-      nav.classList.toggle('more-start', over && nav.scrollLeft > 1);
-      nav.classList.toggle('more-end', over && nav.scrollLeft < nav.scrollWidth - nav.clientWidth - 1);
+    if (nav) {
+      function ends() {
+        var over = nav.scrollWidth - nav.clientWidth > 1;
+        nav.classList.toggle('more-start', over && nav.scrollLeft > 1);
+        nav.classList.toggle('more-end', over && nav.scrollLeft < nav.scrollWidth - nav.clientWidth - 1);
+      }
+      var cur = $('a[aria-current="page"]', nav);
+      if (cur && nav.scrollWidth > nav.clientWidth) {
+        var n = nav.getBoundingClientRect(), c = cur.getBoundingClientRect();
+        nav.scrollLeft += c.left - n.left - (n.width - c.width) / 2;
+      }
+      ends();
+      nav.addEventListener('scroll', ends, { passive: true });
+      window.addEventListener('resize', ends);
     }
-    var cur = $('a[aria-current="page"]', nav);
-    if (cur && nav.scrollWidth > nav.clientWidth) {
-      // only the strip moves, never the page
-      var n = nav.getBoundingClientRect(), c = cur.getBoundingClientRect();
-      nav.scrollLeft += c.left - n.left - (n.width - c.width) / 2;
-    }
-    ends();
-    nav.addEventListener('scroll', ends, { passive: true });
-    window.addEventListener('resize', ends);
-  })();
-
-  // ---- Settings › Notifications on a phone: every group open is a 14,000 px page,
-  // so the groups start closed but the one holding the rule just switched (#rule-…)
-  (function () {
     var groups = $$('details.rules');
-    if (!groups.length || !window.matchMedia || !window.matchMedia('(max-width: 760px)').matches) return;
-    var at = location.hash && document.getElementById(location.hash.slice(1));
-    groups.forEach(function (g) { if (!at || !g.contains(at)) g.open = false; });
+    if (groups.length && window.matchMedia && window.matchMedia('(max-width: 760px)').matches) {
+      var at = location.hash && document.getElementById(location.hash.slice(1));
+      groups.forEach(function (g) { if (!at || !g.contains(at)) g.open = false; });
+    }
   })();
 
-  // ---- [data-slug-of]: what a name gives as a tag or file name, as the admin
-  // types it (selector.Slug: ASCII letters and digits, every other run a "-",
-  // up to 63; a name already of the data-slug-keep shape stays as it is). A
-  // field shows it as its placeholder, anything else as its text.
-  function slug(name) {
-    var s = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    return s.length > 63 ? s.slice(0, 63).replace(/-+$/, '') : s;
-  }
-  document.addEventListener('input', function (e) {
-    if (!e.target.id) return;
-    $$('[data-slug-of="' + e.target.id + '"]').forEach(function (el) {
-      var n = e.target.value.trim().toLowerCase(), keep = el.getAttribute('data-slug-keep');
-      var out = keep && new RegExp(keep).test(n) ? n : slug(n);
-      out = out || el.getAttribute('data-slug-empty') || '';
-      if (el.tagName === 'INPUT') el.placeholder = out; else el.textContent = out;
-    });
-  });
-
-  // ---- a count of the ticked [data-pick] boxes of a form ([data-pick-count])
-  document.addEventListener('change', function (e) {
-    if (!e.target.matches || !e.target.matches('input[data-pick]')) return;
-    var f = e.target.form;
-    var out = f && $('[data-pick-count]', f);
-    if (out) out.textContent = String($$('input[data-pick]:checked', f).length);
-  });
-
-  // ---- a preset fills the access grid of its form ([data-preset]: "servers=manage,…")
-  document.addEventListener('click', function (e) {
-    var b = e.target.closest && e.target.closest('[data-preset]');
-    if (!b || !b.form) return;
-    b.getAttribute('data-preset').split(',').forEach(function (pair) {
-      var kv = pair.split('=');
-      var sel = b.form.querySelector('select[name="level.' + kv[0] + '"]');
-      if (sel) sel.value = kv[1];
-    });
-  });
-
-  // htmx swaps no 4xx: a refusal for the member's access (403 with
-  // .forbidden) is said in the key line instead of nothing happening
+  // ---- htmx hooks ----------------------------------------------------------
   document.addEventListener('htmx:responseError', function (e) {
     var x = e.detail && e.detail.xhr;
     if (!x || x.status !== 403) return;
@@ -667,51 +584,42 @@
     if (p) say(p.textContent);
   });
 
-  // htmx swaps leave the cursor pointing at nothing
   document.addEventListener('htmx:afterSwap', function () {
     cursor = -1;
-    // the answer marks the row the cursor belongs on (a row moved with J K)
     var c = $('[data-cursor]');
     if (c) { var at = rows().indexOf(c); if (at >= 0) setCursor(at); }
-    // a dialog that arrives in a swap opens itself (the QR code)
     var d = $('dialog[data-autoopen]');
     if (d) { d.removeAttribute('data-autoopen'); if (d.showModal && !d.open) d.showModal(); }
-    // the draft or base config changed under the editor (an agent saved): saving would only be refused
     if ($('[data-ed-stale]')) {
-      var off = document.querySelectorAll('[form="draft-form"][type="submit"],[form="sr-form"][type="submit"],[data-action="tpl.validate"]');
-      for (var i = 0; i < off.length; i++) off[i].disabled = true;
+      $$('[form="draft-form"][type="submit"],[form="sr-form"][type="submit"],[data-action="tpl.validate"]').forEach(function (el) { el.disabled = true; });
     }
+    syncDepends();
   });
 
-  // ---- [data-reveal]: the answer to this element's request is brought into view
-  // and focused. The template editor's results land under the code once the
-  // columns stack, below the window, so Validate seemed to do nothing. A start
-  // already in view, with room for its first lines, stays where it is.
   document.addEventListener('htmx:afterSettle', function (e) {
-    var cfg = e.detail && e.detail.requestConfig;
-    var t = e.detail && e.detail.target;
-    // settling fires on every swapped element (an out-of-band one too): act once, on the target
+    var cfg = e.detail && e.detail.requestConfig, t = e.detail && e.detail.target;
     if (!cfg || !cfg.elt || !cfg.elt.hasAttribute || !cfg.elt.hasAttribute('data-reveal') || e.target !== t || !t.isConnected) return;
-    var keys = $('#keyline');
-    var bottom = window.innerHeight - (keys ? keys.offsetHeight : 0);
-    var r = t.getBoundingClientRect();
+    var keys = $('#keyline'), bottom = window.innerHeight - (keys ? keys.offsetHeight : 0), r = t.getBoundingClientRect();
     if (r.top < 0 || r.top + Math.min(r.height, 160) > bottom) {
       var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       t.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
     }
-    // a screen reader and the keyboard go on from the results, not from the button
     if (t.hasAttribute('tabindex')) t.focus({ preventScroll: true });
   });
 
-  // ---- sortable lists: drag a row by its handle; the new order is posted
-  // as order=<id>,<id>,… by the list's form (an htmx form, so the area swaps)
+  // ---- sortable lists ------------------------------------------------------
   var dragged = null, startOrder = '';
   function sortOrder(list) {
     return $$('[data-sort-id]', list).map(function (r) { return r.getAttribute('data-sort-id'); }).join(',');
   }
   document.addEventListener('mousedown', function (e) {
+    if (e.target.tagName === 'DIALOG' && e.target.open) {
+      var r = e.target.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close();
+      return;
+    }
     var h = e.target.closest && e.target.closest('[data-sort-handle]');
-    if (h) { var r = h.closest('[data-sort-id]'); if (r) r.setAttribute('draggable', 'true'); }
+    if (h) { var row = h.closest('[data-sort-id]'); if (row) row.setAttribute('draggable', 'true'); }
   });
   document.addEventListener('dragstart', function (e) {
     var r = e.target.closest && e.target.closest('[data-sortable] [data-sort-id][draggable]');
@@ -740,19 +648,16 @@
     if (order === startOrder) return;
     var form = $('form[data-sortable-form]', list.parentNode) || $('form[data-sortable-form]');
     if (!form) return;
-    form.querySelector('input[name="order"]').value = order;
-    if (form.requestSubmit) form.requestSubmit(); else form.submit();
+    $('input[name="order"]', form).value = order;
+    submitForm(form);
   }
   document.addEventListener('drop', function (e) { if (dragged) { e.preventDefault(); dropped(); } });
   document.addEventListener('dragend', dropped);
 
-  // fields that depend on a choice: [data-depends="access"][data-when="key"]
-  // shows while the radio or select named access has that value. Hidden fields
-  // are disabled, so the browser posts only the chosen way in.
+  // ---- dependent fields & repeatable rows ----------------------------------
   function syncDepends() {
     $$('[data-depends]').forEach(function (el) {
-      var name = el.getAttribute('data-depends');
-      var want = el.getAttribute('data-when');
+      var name = el.getAttribute('data-depends'), want = el.getAttribute('data-when');
       var all = $$('[name="' + name + '"]', el.closest('form') || document);
       var chosen = all.filter(function (i) {
         return i.tagName === 'SELECT' ? i.value === want : i.checked && i.value === want;
@@ -762,12 +667,11 @@
       $$('input, select, textarea', el).forEach(function (f) { f.disabled = !on; });
     });
   }
-  document.addEventListener('change', syncDepends);
-  document.addEventListener('DOMContentLoaded', syncDepends);
-  document.addEventListener('htmx:afterSwap', syncDepends);
 
-  // repeatable rows: [data-addr-add] appends a copy of the last one, and
-  // [data-addr-remove] takes one away, leaving an empty row when it was the last.
+  function clearEntry(entry) {
+    $$('input', entry).forEach(function (i) { i.value = ''; i.removeAttribute('aria-invalid'); });
+    $$('.err', entry).forEach(function (el) { el.remove(); });
+  }
   var addrRows = $('#addr-rows');
   if (addrRows) {
     var addAddr = $('[data-addr-add]');
@@ -775,34 +679,34 @@
       var entries = $$('[data-addr-entry]', addrRows);
       if (!entries.length) return;
       var entry = entries[entries.length - 1].cloneNode(true);
-      $$('input', entry).forEach(function (i) { i.value = ''; i.removeAttribute('aria-invalid'); });
-      $$('.err', entry).forEach(function (e) { e.remove(); });
+      clearEntry(entry);
       addrRows.appendChild(entry);
       var first = $('input', entry);
       if (first) first.focus();
     });
     addrRows.addEventListener('click', function (e) {
       var rm = e.target.closest && e.target.closest('[data-addr-remove]');
-      if (!rm) return;
-      var entry = rm.closest('[data-addr-entry]');
+      var entry = rm && rm.closest('[data-addr-entry]');
       if (!entry) return;
-      var entries = $$('[data-addr-entry]', addrRows);
-      if (entries.length === 1) {
-        $$('input', entry).forEach(function (i) { i.value = ''; i.removeAttribute('aria-invalid'); });
-        $$('.err', entry).forEach(function (el) { el.remove(); });
+      if ($$('[data-addr-entry]', addrRows).length === 1) {
+        clearEntry(entry);
         var first = $('input', entry);
         if (first) first.focus();
-        return;
+      } else {
+        entry.remove();
       }
-      entry.remove();
     });
   }
 
-  // dialog: esc closes natively; a click on the backdrop closes too
-  document.addEventListener('mousedown', function (e) {
-    if (e.target.tagName === 'DIALOG' && e.target.open) {
-      var r = e.target.getBoundingClientRect();
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close();
+  document.addEventListener('DOMContentLoaded', function () {
+    var m = /^#key-([a-z])$/.exec(window.location.hash);
+    if (m) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      var el = pageKey(m[1]);
+      if (el) el.click();
     }
+    var f = $('form[data-bulk]');
+    if (f) refreshBulk(f);
+    syncDepends();
   });
 })();

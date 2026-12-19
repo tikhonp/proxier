@@ -4,13 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"sort"
+	"maps"
+	"slices"
 
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/auth"
 	"github.com/tikhonp/proxier/internal/platform/events"
-	"github.com/tikhonp/proxier/internal/platform/i18n"
-	"github.com/tikhonp/proxier/internal/platform/settings"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
@@ -21,17 +20,15 @@ type Namer interface {
 	NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error)
 }
 
-// subjectNames resolves the subjects of events and jobs to a label and a
-// link. The platform names member, job, settings and schedule; modules name
-// theirs. An unnamed subject shows as "type:id" without a link.
+// subjectNames resolves event and job subjects to a label and link; an unnamed
+// subject falls back to "type:id".
 type subjectNames struct {
-	by       map[string]Namer
-	log      *slog.Logger
-	settings *settings.Store
+	by  map[string]Namer
+	log *slog.Logger
 }
 
-func newSubjectNames(log *slog.Logger, st *settings.Store, namers []Namer) *subjectNames {
-	s := &subjectNames{by: map[string]Namer{}, log: log, settings: st}
+func newSubjectNames(log *slog.Logger, namers []Namer) *subjectNames {
+	s := &subjectNames{by: map[string]Namer{}, log: log}
 	for _, n := range namers {
 		for _, t := range n.SubjectTypes() {
 			s.by[t] = n
@@ -51,12 +48,7 @@ func (s *subjectNames) resolve(ctx context.Context, subs []events.Subject) map[e
 		ids[sub.Type] = append(ids[sub.Type], sub.ID)
 	}
 	out := map[events.Subject]ui.SubjectRef{}
-	types := make([]string, 0, len(ids))
-	for t := range ids {
-		types = append(types, t)
-	}
-	sort.Strings(types)
-	for _, t := range types {
+	for _, t := range slices.Sorted(maps.Keys(ids)) {
 		var named map[string]ui.SubjectRef
 		var err error
 		if n, ok := s.by[t]; ok {
@@ -79,15 +71,13 @@ func (s *subjectNames) resolve(ctx context.Context, subs []events.Subject) map[e
 	return out
 }
 
-// platform names the platform's own subject types.
 func (s *subjectNames) platform(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
-	out := map[string]ui.SubjectRef{}
+	out := make(map[string]ui.SubjectRef, len(ids))
 	for _, id := range ids {
 		switch typ {
 		case "member", "admin": // admin:1 is the subject of events recorded before members
 			mid := auth.SubjectMember(events.Subject{Type: typ, ID: id})
 			ref := ui.SubjectRef{Label: typ + ":" + id}
-			// the member's page on Members, for who may open it
 			if web.Can(ctx, access.Settings, access.LevelManage) {
 				ref.Href = memberHref(mid)
 			}
@@ -98,21 +88,12 @@ func (s *subjectNames) platform(ctx context.Context, typ string, ids []string) (
 		case "job":
 			out[id] = ui.SubjectRef{Label: "#" + id, Href: "/jobs/" + id}
 		case "settings":
-			label := id
-			if i18n.From(ctx).Has("settings." + id) {
-				label = i18n.T(ctx, "settings."+id)
-			}
-			out[id] = ui.SubjectRef{Label: label, Href: "/settings/" + id}
+			out[id] = ui.SubjectRef{Label: tr(ctx, "settings."+id, id), Href: "/settings/" + id}
 		case "schedule":
-			out[id] = ui.SubjectRef{Label: id, Href: "/jobs?type=" + typeOfSchedule(id)}
+			out[id] = ui.SubjectRef{Label: id, Href: "/jobs?type=" + id}
 		default:
 			return nil, fmt.Errorf("no namer for subject type %q", typ)
 		}
 	}
 	return out, nil
 }
-
-// typeOfSchedule is the job type a platform schedule runs: its own name.
-func typeOfSchedule(name string) string { return name }
-
-func sortStrings(s []string) { sort.Strings(s) }

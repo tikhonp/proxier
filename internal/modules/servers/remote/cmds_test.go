@@ -1,7 +1,9 @@
 package remote_test
 
 import (
+	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,7 +21,7 @@ func mustHTTP(t *testing.T, url, resolve string) string {
 }
 
 func TestEveryCommandParsesBack(t *testing.T) {
-	dir := "/opt/proxier/my stack" // a space: quoting must hold
+	dir := "/opt/proxier/my stack"
 	for _, c := range []struct {
 		cmd  string
 		op   remote.Op
@@ -60,19 +62,18 @@ func TestEveryCommandParsesBack(t *testing.T) {
 		{mustHTTP(t, "http://h.example/", ""), remote.OpHTTP, false, []string{"http://h.example/", ""}},
 		{remote.CmdCertExpiry(dir + "/c.pem"), remote.OpCertExpiry, true, []string{dir + "/c.pem"}},
 		{remote.CmdDisk(), remote.OpDisk, false, nil},
+		{remote.CmdStats("/opt/stack"), remote.OpStats, true, []string{"/opt/stack"}},
 	} {
 		got, ok := remote.Parse(c.cmd)
-		if !ok || got.Op != c.op || got.Sudo != c.sudo || !reflect.DeepEqual(append([]string(nil), got.Args...), append([]string(nil), c.args...)) {
+		if !ok || got.Op != c.op || got.Sudo != c.sudo || !slices.Equal(got.Args, c.args) {
 			t.Errorf("Parse(%s) = %+v, %v; want %s sudo=%v args=%q", c.cmd, got, ok, c.op, c.sudo, c.args)
 		}
 	}
 	if _, ok := remote.Parse("rm -rf /"); ok {
-		t.Error("an unknown command parsed")
+		t.Error("unknown command parsed")
 	}
 }
 
-// TestScriptsAreValidShell parses the body of every sh -c command with a real
-// shell parser: a typo in a script would otherwise only show on a real server.
 func TestScriptsAreValidShell(t *testing.T) {
 	dir := "/opt/proxier/x"
 	for _, cmd := range []string{
@@ -84,26 +85,17 @@ func TestScriptsAreValidShell(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		i := indexOf(words, "-c")
+		i := slices.Index(words, "-c")
 		if i < 0 || i+1 >= len(words) {
 			t.Fatalf("no script in %s", cmd)
 		}
 		if _, err := syntax.NewParser().Parse(strings.NewReader(words[i+1]), "script"); err != nil {
-			t.Errorf("the script of %s… does not parse: %v\n%s", words[i+3:], err, words[i+1])
+			t.Errorf("script %v does not parse: %v\n%s", words[i+3:], err, words[i+1])
 		}
 	}
 }
 
-func indexOf(words []string, w string) int {
-	for i, x := range words {
-		if x == w {
-			return i
-		}
-	}
-	return -1
-}
-
-func TestHTTPCommandUsesTheURLsPort(t *testing.T) {
+func TestHTTPCommand(t *testing.T) {
 	for _, c := range []struct{ url, want string }{
 		{"https://h.example:8443/", "h.example:8443:127.0.0.1"},
 		{"https://h.example/", "h.example:443:127.0.0.1"},
@@ -117,25 +109,47 @@ func TestHTTPCommandUsesTheURLsPort(t *testing.T) {
 	if _, err := remote.CmdHTTP("ftp://x/", "127.0.0.1"); err == nil {
 		t.Error("ftp accepted")
 	}
-}
-
-func TestHTTPCommandURLIsNeverAnOption(t *testing.T) {
-	for _, url := range []string{"-o/etc/cron.d/x", "--config=/root/.ssh/id_ed25519"} {
-		cmd := mustHTTP(t, url, "")
+	for _, u := range []string{"-o/etc/cron.d/x", "--config=/root/.ssh/id_ed25519"} {
+		cmd := mustHTTP(t, u, "")
 		words, err := remote.Split(cmd)
-		if err != nil || len(words) < 2 || words[len(words)-2] != "--" || words[len(words)-1] != url {
-			t.Fatalf("%q: %q %v", url, words, err)
+		if err != nil || len(words) < 2 || words[len(words)-2] != "--" || words[len(words)-1] != u {
+			t.Fatalf("%q: %q %v", u, words, err)
 		}
-		if c, ok := remote.Parse(cmd); !ok || c.Op != remote.OpHTTP || c.Args[0] != url {
-			t.Fatalf("%q: %+v %v", url, c, ok)
+		if c, ok := remote.Parse(cmd); !ok || c.Op != remote.OpHTTP || c.Args[0] != u {
+			t.Fatalf("%q: %+v %v", u, c, ok)
 		}
 	}
 	if _, ok := remote.Parse(`curl -sk -o /dev/null -w '%{http_code}' --max-time 10 https://h.example/`); ok {
-		t.Fatal("a curl without -- parsed")
+		t.Fatal("curl without -- parsed")
 	}
 }
 
-func TestOSAndArchChecks(t *testing.T) {
+func TestQuoteAndSplit(t *testing.T) {
+	nasty := []string{
+		"plain", "with space", "it's", `a"b`, "$HOME", "`id`", `back\slash`, "new\nline", "tab\there", "", "'", "''", "a'b'c",
+		"*?[x]", "semi;colon && and", "/opt/dir with space/x", "ünï©ode", "-n", "--", "%{http_code}",
+	}
+	if got, err := remote.Split(remote.Join(nasty...)); err != nil || !reflect.DeepEqual(got, nasty) {
+		t.Fatalf("round trip: %q, %v", got, err)
+	}
+	if remote.Quote("/opt/proxier/x-1.yaml") != "/opt/proxier/x-1.yaml" || remote.Quote("a b") != "'a b'" {
+		t.Error("quoting is not minimal")
+	}
+	for _, cmd := range []string{`echo "x"`, "a | b", "a && b", "echo $X", "a;b", "'open"} {
+		if _, err := remote.Split(cmd); err == nil {
+			t.Errorf("Split(%q) should fail", cmd)
+		}
+	}
+	if sh, err := exec.LookPath("sh"); err == nil {
+		for _, s := range nasty {
+			if out, err := exec.Command(sh, "-c", "printf %s "+remote.Quote(s)).Output(); err != nil || string(out) != s {
+				t.Errorf("sh read %q as %q (%v)", s, out, err)
+			}
+		}
+	}
+}
+
+func TestOSArchListenersAndStackDir(t *testing.T) {
 	for _, c := range []struct {
 		found   string
 		allowed []string
@@ -155,33 +169,46 @@ func TestOSAndArchChecks(t *testing.T) {
 			t.Errorf("OSAllowed(%q, %q) = %v", c.found, c.allowed, got)
 		}
 	}
-	if got := remote.ParseOS("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nID=debian\nVERSION_ID=\"12\"\n"); got != "debian-12" {
-		t.Errorf("ParseOS = %q", got)
-	}
-	if remote.ParseArch("x86_64\n") != "amd64" || remote.ParseArch("aarch64") != "arm64" || remote.ParseArch("riscv64") != "riscv64" {
-		t.Error("ParseArch")
+	if remote.ParseOS("PRETTY_NAME=\"Debian GNU/Linux 12\"\nID=debian\nVERSION_ID=\"12\"\n") != "debian-12" ||
+		remote.ParseArch("x86_64\n") != "amd64" || remote.ParseArch("aarch64") != "arm64" || remote.ParseArch("riscv64") != "riscv64" {
+		t.Error("ParseOS/ParseArch")
 	}
 	ls := remote.ParseListeners("LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:((\"nginx\",pid=812,fd=6))\nLISTEN 0 4096 [::]:80 [::]:* \n")
 	if len(ls) != 2 || ls[0].Port != 443 || ls[0].Describe() != "nginx (pid 812)" || ls[1].Port != 80 || ls[1].Describe() != "an unknown process" {
 		t.Errorf("ParseListeners = %+v", ls)
 	}
-}
-
-func TestStackDirOK(t *testing.T) {
 	for dir, want := range map[string]bool{
-		"/opt/proxier":     true,
-		"/opt/proxier/nl":  true,
-		"/":                false,
-		"/opt":             false,
-		"/opt/":            false,
-		"opt/proxier":      false,
-		"/opt/../etc":      false,
-		"/opt//proxier":    false,
-		"":                 false,
-		"/opt/proxier/./a": false,
+		"/opt/proxier": true, "/opt/proxier/nl": true, "/": false, "/opt": false, "/opt/": false,
+		"opt/proxier": false, "/opt/../etc": false, "/opt//proxier": false, "": false, "/opt/proxier/./a": false,
 	} {
 		if got := remote.StackDirOK(dir); got != want {
 			t.Errorf("StackDirOK(%q) = %v, want %v", dir, got, want)
 		}
+	}
+}
+
+func TestParseStats(t *testing.T) {
+	const statsOut = "##loadavg\n0.42 0.30 0.25 1/200 1234\n##stat\ncpu  1000 10 500 8000 100 0 20 0 0 0\n" +
+		"##meminfo\nMemTotal: 2000000 kB\nMemAvailable: 1500000 kB\n##df\nFilesystem 1-blocks Used Available Capacity Mounted\n" +
+		"/dev/vda1 20000000000 5000000000 15000000000 25% /\n##route\ndefault via 10.0.0.1 dev eth0 proto dhcp\n##netdev\n" +
+		"lo: 111111 100 0 0 0 0 0 0 111111 100 0 0 0 0 0 0\neth0: 5000000 4000 0 0 0 0 0 0 7000000 3000 0 0 0 0 0 0\n" +
+		"docker0: 900000 500 0 0 0 0 0 0 800000 400 0 0 0 0 0 0\n##uptime\n12345.67 23456.78\n##docker\n" +
+		"/stack-nginx-1|running|0|nginx:stable-alpine\n/stack-xray-1|restarting|3|ghcr.io/xtls/xray-core:latest\n"
+	r, err := remote.ParseStats(statsOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Iface != "eth0" || r.RXBytes != 5000000 || r.TXBytes != 7000000 ||
+		r.Load1 != 0.42 || r.CPUTotal != 9630 || r.CPUBusy != 1530 ||
+		r.MemTotal != 2000000*1024 || r.MemUsed != 500000*1024 ||
+		r.DiskTotal != 20000000000 || r.DiskUsed != 5000000000 || r.Uptime != 12345.67 ||
+		len(r.Containers) != 2 || r.Containers[1].Name != "stack-xray-1" || r.Containers[1].Restarts != 3 || r.Containers[1].State != "restarting" {
+		t.Errorf("stats = %+v", r)
+	}
+	if r, err := remote.ParseStats(statsOut[:strings.Index(statsOut, "##docker")] + "##docker\n"); err != nil || len(r.Containers) != 0 {
+		t.Fatalf("without docker: %v %+v", err, r.Containers)
+	}
+	if _, err := remote.ParseStats("##loadavg\n0.1 0 0 1/1 1\n"); err == nil {
+		t.Error("missing section accepted")
 	}
 }

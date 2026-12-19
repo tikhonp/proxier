@@ -1,78 +1,76 @@
-// Package params reads a router script's parameters from the script itself
-// (ADR 0011): the literal :local values of its PARAMETERS block, their
-// descriptions and annotations, the computed values, and the problems a
-// publish has to show. It writes values back as RouterOS literals, changing
-// nothing else in the file. Pure: no database, no clock.
+// Package params reads a router script's PARAMETERS block (ADR 0011) and writes
+// values back as RouterOS literals without touching any other bytes.
 package params
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 )
 
-// Severities of a finding.
 const (
-	Error   = "error"
-	Warning = "warning"
-)
-
-// The @fill kinds.
-const (
+	Error         = "error"
+	Warning       = "warning"
 	FillLink      = "subscription-link"
 	FillList      = "routing-address-list"
 	FillForwarder = "routing-doh-forwarder"
 	FillKey       = "proxier-ssh-key"
 )
 
-// FillKinds are the known @fill kinds, in the order the docs list them.
-var FillKinds = []string{FillLink, FillList, FillForwarder, FillKey}
-
-// ErrUnknown: Fill was given a name that isn't a parameter of the script.
-var ErrUnknown = errors.New("params: not a parameter of the script")
-
-// Errors of Literal; their texts are the i18n keys.
 var (
+	FillKinds  = []string{FillLink, FillList, FillForwarder, FillKey}
+	ErrUnknown = errors.New("params: not a parameter of the script")
 	ErrControl = errors.New("params.err.control")
 	ErrBare    = errors.New("params.err.bare")
 )
 
-// Annotations refine a parameter's form field.
 type Annotations struct {
-	Secret   bool
-	Required bool
-	Choices  []string
-	Pattern  string // as written
-	Fill     string // a Fill kind or ""
+	Secret, Required bool
+	Choices          []string
+	Pattern, Fill    string
 }
 
-// Param is a script parameter: a :local line of the block with one literal.
+func (a Annotations) Strings() []string {
+	var out []string
+	if a.Fill != "" {
+		out = append(out, "@fill "+a.Fill)
+	}
+	if a.Secret {
+		out = append(out, "@secret")
+	}
+	if a.Required {
+		out = append(out, "@required")
+	}
+	if len(a.Choices) > 0 {
+		out = append(out, "@choices "+strings.Join(a.Choices, "|"))
+	}
+	if a.Pattern != "" {
+		out = append(out, "@pattern "+a.Pattern)
+	}
+	return out
+}
+
 type Param struct {
-	Name        string
-	Line        int    // 1-based
-	Default     string // the literal's value, escapes resolved
-	Literal     string // as written: `"10.20.1"`, `7024005`
-	Bare        bool
-	Description string
-	Annotations Annotations
-
-	at int // the literal's byte offset in the body
+	Name, Default, Literal, Description string
+	Line                                int
+	Bare                                bool
+	Annotations                         Annotations
+	at                                  int
 }
 
-// Computed is a :local line of the block whose value isn't one literal.
+func (p Param) IsSecret() bool { return p.Annotations.Secret || p.Annotations.Fill == FillLink }
+
 type Computed struct {
-	Name        string
-	Line        int
-	Expr        string // as written after the name; "" for none
-	Description string
+	Name, Expr, Description string
+	Line                    int
 }
 
-// Item is one parameter or computed value, in script order.
 type Item struct {
 	Param    *Param
 	Computed *Computed
 }
 
-// Name is the item's name.
 func (it Item) Name() string {
 	if it.Param != nil {
 		return it.Param.Name
@@ -80,7 +78,6 @@ func (it Item) Name() string {
 	return it.Computed.Name
 }
 
-// Description is the item's description.
 func (it Item) Description() string {
 	if it.Param != nil {
 		return it.Param.Description
@@ -88,13 +85,11 @@ func (it Item) Description() string {
 	return it.Computed.Description
 }
 
-// Group is a run of items between blank lines.
 type Group struct {
-	Heading string // the group's only description, when it belongs to its first item
+	Heading string
 	Items   []Item
 }
 
-// Finding is a problem of a script. Key is an i18n key under "params.".
 type Finding struct {
 	Line     int            `json:"line"`
 	Severity string         `json:"severity"`
@@ -102,45 +97,36 @@ type Finding struct {
 	Args     map[string]any `json:"args,omitempty"`
 }
 
-// Script is what Parse reads from a body.
 type Script struct {
-	Block    bool // a PARAMETERS line exists
-	Start    int  // its line; 0 without one
-	End      int  // the end marker's line, or the last line read without one
-	Ended    bool // closed by # END PARAMETERS
-	Params   []Param
-	Computed []Computed
-	Groups   []Group
-	Findings []Finding // what the body alone shows, by line
+	Block, Ended bool
+	Start, End   int
+	Params       []Param
+	Computed     []Computed
+	Groups       []Group
+	Findings     []Finding
 }
 
-// Param finds a parameter by name.
 func (s Script) Param(name string) (Param, bool) {
-	for _, p := range s.Params {
-		if p.Name == name {
-			return p, true
-		}
+	if i := slices.IndexFunc(s.Params, func(p Param) bool { return p.Name == name }); i >= 0 {
+		return s.Params[i], true
 	}
 	return Param{}, false
 }
 
-// Errors are the findings that block publishing.
-func (s Script) Errors() []Finding { return bySeverity(s.Findings, Error) }
-
-// Warnings are the findings a publish must confirm.
-func (s Script) Warnings() []Finding { return bySeverity(s.Findings, Warning) }
-
-func bySeverity(fs []Finding, sev string) []Finding {
-	var out []Finding
+func SplitFindings(fs []Finding) (errs, warns []Finding) {
 	for _, f := range fs {
-		if f.Severity == sev {
-			out = append(out, f)
+		if f.Severity == Error {
+			errs = append(errs, f)
+		} else {
+			warns = append(warns, f)
 		}
 	}
-	return out
+	return errs, warns
 }
 
-// Values is every parameter's default.
+func (s Script) Errors() []Finding   { e, _ := SplitFindings(s.Findings); return e }
+func (s Script) Warnings() []Finding { _, w := SplitFindings(s.Findings); return w }
+
 func (s Script) Values() map[string]string {
 	out := make(map[string]string, len(s.Params))
 	for _, p := range s.Params {
@@ -149,8 +135,6 @@ func (s Script) Values() map[string]string {
 	return out
 }
 
-// Changed lists, in script order, the parameters whose value differs from
-// the default.
 func Changed(s Script, values map[string]string) []string {
 	var out []string
 	for _, p := range s.Params {
@@ -161,7 +145,6 @@ func Changed(s Script, values map[string]string) []string {
 	return out
 }
 
-// Gone is a warning per parameter of base (version n) that s doesn't have.
 func Gone(base Script, n int, s Script) []Finding {
 	var out []Finding
 	for _, p := range base.Params {
@@ -172,7 +155,28 @@ func Gone(base Script, n int, s Script) []Finding {
 	return out
 }
 
-// sortFindings orders findings by line, keeping the order of equal lines.
-func sortFindings(fs []Finding) {
-	slices.SortStableFunc(fs, func(a, b Finding) int { return a.Line - b.Line })
+func Fill(body []byte, values map[string]string) ([]byte, error) {
+	return FillParsed(body, Parse(body), values)
+}
+
+func FillParsed(body []byte, s Script, values map[string]string) ([]byte, error) {
+	for name := range values {
+		if _, ok := s.Param(name); !ok {
+			return nil, fmt.Errorf("%w: %s", ErrUnknown, name)
+		}
+	}
+	out, prev := make([]byte, 0, len(body)+64), 0
+	for _, p := range s.Params {
+		v, ok := values[p.Name]
+		if !ok || v == p.Default {
+			continue
+		}
+		lit, err := Literal(p, v)
+		if err != nil {
+			return nil, fmt.Errorf("params: %s: %w", p.Name, err)
+		}
+		out = append(append(out, body[prev:p.at]...), lit...)
+		prev = p.at + len(p.Literal)
+	}
+	return append(out, body[prev:]...), nil
 }

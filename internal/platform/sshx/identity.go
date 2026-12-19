@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"database/sql"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/settings"
 	"golang.org/x/crypto/ssh"
@@ -73,12 +73,8 @@ type identityRow struct {
 // EnsureIdentity creates Proxier's key pair when there is none. Calling it
 // again keeps the key.
 func (s *SSH) EnsureIdentity(ctx context.Context, instanceName string) error {
-	var n int
-	if err := s.d.R.GetContext(ctx, &n, `SELECT COUNT(*) FROM ssh_identity`); err != nil {
+	if exists, err := db.Exists(ctx, s.d.R, `SELECT COUNT(*) FROM ssh_identity`); err != nil || exists {
 		return err
-	}
-	if n > 0 {
-		return nil
 	}
 	return s.replaceIdentity(ctx, instanceName, events.ActorSystem, false)
 }
@@ -111,21 +107,15 @@ func (s *SSH) replaceIdentity(ctx context.Context, instanceName, actor string, r
 	fp := ssh.FingerprintSHA256(sshPub)
 	sealed := s.v.Seal(pem.EncodeToMemory(block), identityAAD)
 
+	onConflict := `DO NOTHING`
+	if regenerated {
+		onConflict = `DO UPDATE SET private_key = excluded.private_key, public_key = excluded.public_key, fingerprint = excluded.fingerprint, created_at = excluded.created_at`
+	}
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		// A concurrent first start must not replace the key it did not see.
-		verb := `INSERT INTO ssh_identity (id, private_key, public_key, fingerprint, created_at) VALUES (1, ?, ?, ?, ?)
-			ON CONFLICT (id) DO NOTHING`
-		if regenerated {
-			verb = `INSERT INTO ssh_identity (id, private_key, public_key, fingerprint, created_at) VALUES (1, ?, ?, ?, ?)
-				ON CONFLICT (id) DO UPDATE SET private_key = excluded.private_key, public_key = excluded.public_key,
-				fingerprint = excluded.fingerprint, created_at = excluded.created_at`
-		}
-		res, err := tx.ExecContext(ctx, verb, sealed, line, fp, s.now())
-		if err != nil {
+		ok, err := db.ExecChanged(ctx, tx, `INSERT INTO ssh_identity (id, private_key, public_key, fingerprint, created_at) VALUES (1, ?, ?, ?, ?) ON CONFLICT (id) `+onConflict,
+			sealed, line, fp, s.now())
+		if err != nil || !ok {
 			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
 		}
 		_, err = s.ev.Record(ctx, tx, events.Event{
 			Type: "ssh.key_generated", Subject: identitySubject, Actor: actor,
@@ -135,25 +125,24 @@ func (s *SSH) replaceIdentity(ctx context.Context, instanceName, actor string, r
 	})
 }
 
+func (s *SSH) identity(ctx context.Context) (identityRow, error) {
+	r, err := db.Get[identityRow](ctx, s.d.R, `SELECT private_key, public_key, fingerprint FROM ssh_identity WHERE id = 1`)
+	if errors.Is(err, db.ErrNotFound) {
+		return r, ErrNoIdentity
+	}
+	return r, err
+}
+
 // PublicKey is Proxier's public key as an authorized_keys line, and its
 // fingerprint.
 func (s *SSH) PublicKey(ctx context.Context) (line, fingerprint string, err error) {
-	var r identityRow
-	if err := s.d.R.GetContext(ctx, &r, `SELECT private_key, public_key, fingerprint FROM ssh_identity WHERE id = 1`); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", ErrNoIdentity
-		}
-		return "", "", err
-	}
-	return r.PublicKey, r.Fingerprint, nil
+	r, err := s.identity(ctx)
+	return r.PublicKey, r.Fingerprint, err
 }
 
 func (s *SSH) signer(ctx context.Context) (ssh.Signer, error) {
-	var r identityRow
-	if err := s.d.R.GetContext(ctx, &r, `SELECT private_key, public_key, fingerprint FROM ssh_identity WHERE id = 1`); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNoIdentity
-		}
+	r, err := s.identity(ctx)
+	if err != nil {
 		return nil, err
 	}
 	pemBytes, err := s.v.Open(r.PrivateKey, identityAAD)

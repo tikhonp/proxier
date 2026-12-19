@@ -1,10 +1,6 @@
 // Package generations fills a router script's version in for one router
-// (docs/processes/router-scripts/script-generation.md, "generating"): the
-// form built from the version, checking its values, generating in one
-// transaction through subscriptions' LinkIssuer and routing's
-// RouterRegistrar, and the generations themselves. A generation stores its
-// values, never its file: the file is params.Fill(the version's body, the
-// values) whenever it is asked for.
+// (docs/processes/router-scripts/script-generation.md): form, check, atomic
+// generation through LinkIssuer and RouterRegistrar, and one-time fetch URLs.
 package generations
 
 import (
@@ -13,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,83 +33,56 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("generations: no such generation")
-	// ErrCantGenerate: the script is archived (also scripts.ErrArchived) or
-	// has no version.
+	ErrNotFound     = errors.New("generations: no such generation")
 	ErrCantGenerate = errors.New("generations: the script is archived or has no version")
+	fileUnsafe      = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	dashes          = regexp.MustCompile(`-{2,}`)
 )
 
-// Value is one parameter's value in a generation.
 type Value struct {
-	Name    string
-	Value   string // "" for a secret one
-	Secret  bool
-	Changed bool
-	Source  string // "", "link", "router", "key"
+	Name, Value, Source string
+	Secret, Changed     bool
 }
 
-// Generation is a version filled in for one router, with the link and the
-// router as they are now.
 type Generation struct {
-	ID               int64
-	OwnerID          int64 // a member
-	ScriptID         int64
-	Script, Slug     string
-	Version          int
-	Current          int // the script's current version now
-	RouterName       string
-	FileName         string
-	Values           []Value // in script order
-	Changed          []string
-	LinkID           int64
-	LinkName         string
-	LinkCreated      bool
-	RouterID         int64
-	RouterRegistered bool
-	HasKey           bool // a @fill proxier-ssh-key parameter got Proxier's key
-	CreatedAt        time.Time
-	CreatedBy        string
-	// As they are now, through the ports and the platform:
-	Link        *subscriptions.IssuedLink // nil: no port, no link, or gone (LinkGone)
-	LinkGone    bool
-	LinkChanged bool // the URL in the file isn't the link's URL now
-	Router      *routing.RegisteredRouter
-	RouterGone  bool
-	KeyChanged  bool
+	ID, OwnerID, ScriptID, LinkID, RouterID int64
+	Script, Slug, RouterName, FileName      string
+	LinkName, CreatedBy                     string
+	Version, Current                        int
+	Values                                  []Value
+	Changed                                 []string
+	LinkCreated, RouterRegistered, HasKey   bool
+	LinkGone, LinkChanged, Archived         bool
+	RouterGone, KeyChanged                  bool
+	CreatedAt                               time.Time
+	Link                                    *subscriptions.IssuedLink
+	Router                                  *routing.RegisteredRouter
 }
 
-// Row is a generation in a list (the script page's Generations area, search).
 type Row struct {
-	ID          int64
-	ScriptID    int64
-	Script      string
-	RouterName  string
-	Version     int
-	CreatedAt   time.Time
-	RouterState string // awaiting, active, paused, removing, removed, ""
+	ID, ScriptID                    int64
+	Script, RouterName, RouterState string
+	Version                         int
+	CreatedAt                       time.Time
 }
 
-// Deps are what the service uses.
 type Deps struct {
 	DB      *db.DB
 	Vault   *vault.Vault
 	Events  *events.Catalog
 	SSH     *sshx.SSH
-	Tailnet *tailnet.Node // may be nil
+	Tailnet *tailnet.Node
 	Scripts *scripts.Service
-	Links   subscriptions.LinkIssuer // may be nil
-	Routers routing.RouterRegistrar  // may be nil
+	Links   subscriptions.LinkIssuer
+	Routers routing.RouterRegistrar
 	I18n    *i18n.Catalog
-	// BaseURL is Proxier's address, the start of every fetch URL.
 	BaseURL *url.URL
 	Now     func() time.Time
 	Log     *slog.Logger
 }
 
-// Service runs generations.
 type Service struct{ d Deps }
 
-// NewService returns the service.
 func NewService(d Deps) *Service {
 	if d.Now == nil {
 		d.Now = time.Now
@@ -119,26 +90,24 @@ func NewService(d Deps) *Service {
 	return &Service{d: d}
 }
 
-// HasLinks and HasRouters report whether the ports are there (absent ports
-// hide their sections).
-func (s *Service) HasLinks() bool   { return s.d.Links != nil }
-func (s *Service) HasRouters() bool { return s.d.Routers != nil }
+func (s *Service) HasLinks() bool     { return s.d.Links != nil }
+func (s *Service) HasRouters() bool   { return s.d.Routers != nil }
+func Subject(id int64) events.Subject { return events.IntSubject("generation", id) }
+func secretsAAD(id int64) string      { return "generation:" + strconv.FormatInt(id, 10) + ":secrets" }
 
-// Subject is a generation's event subject.
-func Subject(id int64) events.Subject {
-	return events.Subject{Type: "generation", ID: strconv.FormatInt(id, 10)}
+func FileName(slug, router string, version int) string {
+	r := strings.Trim(dashes.ReplaceAllString(fileUnsafe.ReplaceAllString(router, "-"), "-"), "-")
+	if r == "" {
+		r = "router"
+	}
+	return slug + "-" + r + "-v" + strconv.Itoa(version) + ".rsc"
 }
 
-func secretsAAD(id int64) string { return "generation:" + strconv.FormatInt(id, 10) + ":secrets" }
-
-// secret: @secret parameters and the subscription link (its URL holds the
-// link's token), with or without the subscriptions module.
-func secret(p params.Param) bool {
-	return p.Annotations.Secret || p.Annotations.Fill == params.FillLink
+func Commands(fetchURL, slug string) (fetch, imp string) {
+	file := slug + ".rsc"
+	return `/tool fetch url="` + fetchURL + `" dst-path=` + file, "/import " + file
 }
 
-// row reads a generation within scope: ErrNotFound outside it, so IDs don't
-// tell what exists.
 func (s *Service) row(ctx context.Context, id int64, scope access.Scope) (store.Generation, error) {
 	g, err := store.GetGeneration(ctx, s.d.DB.R, id, scope)
 	if errors.Is(err, store.ErrNotFound) {
@@ -147,9 +116,6 @@ func (s *Service) row(ctx context.Context, id int64, scope access.Scope) (store.
 	return g, err
 }
 
-// toChange reads a generation to change it (a new fetch URL) or to make a
-// new one from it, which copies its secrets: Forbidden for one scope reads
-// but may not change.
 func (s *Service) toChange(ctx context.Context, id int64, scope access.Scope) (store.Generation, error) {
 	g, err := s.row(ctx, id, scope)
 	if err == nil && !scope.Writes(g.OwnerID) {
@@ -158,34 +124,23 @@ func (s *Service) toChange(ctx context.Context, id int64, scope access.Scope) (s
 	return g, err
 }
 
-// values reads a generation's values: the plain ones and the opened secrets.
 func (s *Service) values(g store.Generation) (plain, secrets map[string]string, err error) {
-	plain, secrets = map[string]string{}, map[string]string{}
-	if err := json.Unmarshal([]byte(g.Vals), &plain); err != nil {
-		return nil, nil, fmt.Errorf("generations: values of %d: %w", g.ID, err)
+	plain, secrets = maps.Clone(g.Vals.V), map[string]string{}
+	if plain == nil {
+		plain = map[string]string{}
 	}
 	if len(g.Secrets) > 0 {
 		b, err := s.d.Vault.Open(g.Secrets, secretsAAD(g.ID))
-		if err != nil {
-			return nil, nil, fmt.Errorf("generations: secrets of %d: %w", g.ID, err)
+		if err == nil {
+			err = json.Unmarshal(b, &secrets)
 		}
-		if err := json.Unmarshal(b, &secrets); err != nil {
+		if err != nil {
 			return nil, nil, fmt.Errorf("generations: secrets of %d: %w", g.ID, err)
 		}
 	}
 	return plain, secrets, nil
 }
 
-func splitNames(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(s, ",")
-}
-
-// Get reads a generation within scope with its link, router and key as they
-// are now. The link and router are the generation's own, so they are read
-// whoever owns them now.
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Generation, error) {
 	g, err := s.row(ctx, id, scope)
 	if err != nil {
@@ -204,47 +159,42 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Genera
 		return Generation{}, err
 	}
 	out := Generation{
-		ID: g.ID, OwnerID: g.OwnerID, ScriptID: g.ScriptID, Script: sc.Name, Slug: sc.Slug, Version: g.Version, Current: sc.Current,
-		RouterName: g.RouterName, FileName: g.FileName, Changed: splitNames(g.Changed), LinkID: g.LinkID, LinkName: g.LinkName,
+		ID: g.ID, OwnerID: g.OwnerID, ScriptID: g.ScriptID, Script: sc.Name, Slug: sc.Slug, Version: g.Version, Current: sc.Current, Archived: sc.Archived,
+		RouterName: g.RouterName, FileName: g.FileName, Changed: g.Changed, LinkID: g.LinkID, LinkName: g.LinkName,
 		LinkCreated: g.LinkCreated, RouterID: g.RouterID, RouterRegistered: g.RouterRegistered, CreatedAt: g.CreatedAt.Time, CreatedBy: g.CreatedBy,
 	}
-	changed := map[string]bool{}
-	for _, n := range out.Changed {
-		changed[n] = true
-	}
-	parsed := params.Parse([]byte(ver.Body))
 	fileURL := ""
-	for _, p := range parsed.Params {
-		v := Value{Name: p.Name, Secret: secret(p), Changed: changed[p.Name]}
+	for _, p := range params.Parse([]byte(ver.Body)).Params {
+		v := Value{Name: p.Name, Secret: p.IsSecret(), Changed: slices.Contains(out.Changed, p.Name)}
 		if !v.Secret {
 			v.Value = plain[p.Name]
 		}
-		switch fill := p.Annotations.Fill; {
-		case fill == params.FillKey:
+		switch p.Annotations.Fill {
+		case params.FillKey:
 			v.Source, out.HasKey = "key", true
-		case fill == params.FillLink && g.LinkID != 0:
-			v.Source, fileURL = "link", secrets[p.Name]
-		case (fill == params.FillList || fill == params.FillForwarder) && g.RouterID != 0:
-			v.Source = "router"
+		case params.FillLink:
+			if g.LinkID != 0 {
+				v.Source, fileURL = "link", secrets[p.Name]
+			}
+		case params.FillList, params.FillForwarder:
+			if g.RouterID != 0 {
+				v.Source = "router"
+			}
 		}
 		out.Values = append(out.Values, v)
 	}
 	if g.LinkID != 0 && s.d.Links != nil {
-		l, err := s.d.Links.Link(ctx, g.LinkID, access.All)
-		switch {
+		switch l, err := s.d.Links.Link(ctx, g.LinkID, access.All); {
 		case errors.Is(err, subscriptions.ErrLinkNotFound) || err == nil && l.State == "deleted":
-			out.LinkGone = true
-			out.LinkChanged = fileURL != ""
+			out.LinkGone, out.LinkChanged = true, fileURL != ""
 		case err != nil:
 			return Generation{}, err
 		default:
-			out.Link = &l
-			out.LinkChanged = fileURL != "" && fileURL != l.URL
+			out.Link, out.LinkChanged = &l, fileURL != "" && fileURL != l.URL
 		}
 	}
 	if g.RouterID != 0 && s.d.Routers != nil {
-		r, err := s.d.Routers.Router(ctx, g.RouterID, access.All)
-		switch {
+		switch r, err := s.d.Routers.Router(ctx, g.RouterID, access.All); {
 		case errors.Is(err, routing.ErrRouterNotFound):
 			out.RouterGone = true
 		case err != nil:
@@ -261,8 +211,6 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Genera
 	return out, nil
 }
 
-// routerState is a generation's router's state now: removed once gone, ""
-// without one (or without routing).
 func (s *Service) routerState(ctx context.Context, g store.Generation) (string, error) {
 	if g.RouterID == 0 || s.d.Routers == nil {
 		return "", nil
@@ -275,8 +223,7 @@ func (s *Service) routerState(ctx context.Context, g store.Generation) (string, 
 }
 
 func (s *Service) rows(ctx context.Context, gens []store.Generation) ([]Row, error) {
-	names := map[int64]string{}
-	out := make([]Row, 0, len(gens))
+	names, out := map[int64]string{}, make([]Row, 0, len(gens))
 	for _, g := range gens {
 		st, err := s.routerState(ctx, g)
 		if err != nil {
@@ -287,14 +234,11 @@ func (s *Service) rows(ctx context.Context, gens []store.Generation) ([]Row, err
 				names[g.ScriptID] = sc.Name
 			}
 		}
-		out = append(out, Row{ID: g.ID, ScriptID: g.ScriptID, Script: names[g.ScriptID], RouterName: g.RouterName, Version: g.Version,
-			CreatedAt: g.CreatedAt.Time, RouterState: st})
+		out = append(out, Row{g.ID, g.ScriptID, names[g.ScriptID], g.RouterName, st, g.Version, g.CreatedAt.Time})
 	}
 	return out, nil
 }
 
-// OfScript lists a script's generations within scope, newest first, with
-// their routers' states now.
 func (s *Service) OfScript(ctx context.Context, scriptID int64, scope access.Scope) ([]Row, error) {
 	gens, err := store.ScriptGenerations(ctx, s.d.DB.R, scriptID, scope)
 	if err != nil {
@@ -303,28 +247,17 @@ func (s *Service) OfScript(ctx context.Context, scriptID int64, scope access.Sco
 	return s.rows(ctx, gens)
 }
 
-// AwaitingCount counts a script's generations within scope whose router
-// awaits setup.
 func (s *Service) AwaitingCount(ctx context.Context, scriptID int64, scope access.Scope) (int, error) {
-	gens, err := store.ScriptGenerations(ctx, s.d.DB.R, scriptID, scope)
-	if err != nil {
-		return 0, err
-	}
+	rows, err := s.OfScript(ctx, scriptID, scope)
 	n := 0
-	for _, g := range gens {
-		st, err := s.routerState(ctx, g)
-		if err != nil {
-			return 0, err
-		}
-		if st == "awaiting" {
+	for _, r := range rows {
+		if r.RouterState == "awaiting" {
 			n++
 		}
 	}
-	return n, nil
+	return n, err
 }
 
-// Search finds generations within scope by router name (any case), newest
-// first.
 func (s *Service) Search(ctx context.Context, scope access.Scope, q string, limit int) ([]Row, error) {
 	all, err := store.AllGenerations(ctx, s.d.DB.R, scope)
 	if err != nil {
@@ -334,8 +267,7 @@ func (s *Service) Search(ctx context.Context, scope access.Scope, q string, limi
 	var keep []store.Generation
 	for _, g := range all {
 		if strings.Contains(strings.ToLower(g.RouterName), q) {
-			keep = append(keep, g)
-			if len(keep) == limit {
+			if keep = append(keep, g); len(keep) == limit {
 				break
 			}
 		}
@@ -343,10 +275,8 @@ func (s *Service) Search(ctx context.Context, scope access.Scope, q string, limi
 	return s.rows(ctx, keep)
 }
 
-// file is the generation's version body and filled file.
 func (s *Service) file(ctx context.Context, id int64, scope access.Scope) (body string, file []byte, parsed params.Script, g store.Generation, err error) {
-	g, err = s.row(ctx, id, scope)
-	if err != nil {
+	if g, err = s.row(ctx, id, scope); err != nil {
 		return
 	}
 	ver, err := s.d.Scripts.Version(ctx, g.ScriptID, g.Version)
@@ -357,50 +287,36 @@ func (s *Service) file(ctx context.Context, id int64, scope access.Scope) (body 
 	if err != nil {
 		return
 	}
-	for k, v := range secrets {
-		plain[k] = v
-	}
-	file, err = params.Fill([]byte(ver.Body), plain)
-	return ver.Body, file, params.Parse([]byte(ver.Body)), g, err
+	maps.Copy(plain, secrets)
+	raw := []byte(ver.Body)
+	parsed = params.Parse(raw)
+	file, err = params.FillParsed(raw, parsed, plain)
+	return ver.Body, file, parsed, g, err
 }
 
-// Body is the generated file: the version's body with every value filled in.
-// It holds secrets: never log it.
 func (s *Service) Body(ctx context.Context, id int64, scope access.Scope) ([]byte, error) {
 	_, file, _, _, err := s.file(ctx, id, scope)
 	return file, err
 }
 
-// Changes is the unified diff of the version's body against the file, every
-// secret parameter's literal shown as •••.
 func (s *Service) Changes(ctx context.Context, id int64, scope access.Scope) (string, error) {
 	body, file, parsed, g, err := s.file(ctx, id, scope)
-	if err != nil {
+	if err != nil || body == string(file) {
 		return "", err
-	}
-	if body == string(file) {
-		return "", nil
 	}
 	sc, err := s.d.Scripts.Get(ctx, g.ScriptID)
 	if err != nil {
 		return "", err
 	}
 	unified := udiff.Unified(fmt.Sprintf("%s-v%d.rsc", sc.Slug, g.Version), g.FileName, body, string(file))
-	return maskSecrets(unified, parsed), nil
-}
-
-// maskSecrets replaces the literal of every secret parameter's line in a
-// unified diff, on both sides and in the context lines.
-func maskSecrets(unified string, parsed params.Script) string {
 	var names []string
 	for _, p := range parsed.Params {
-		if secret(p) {
+		if p.IsSecret() {
 			names = append(names, regexp.QuoteMeta(p.Name))
 		}
 	}
 	if len(names) == 0 {
-		return unified
+		return unified, nil
 	}
-	re := regexp.MustCompile(`(?m)^([ +-][ \t]*:local[ \t]+(?:` + strings.Join(names, "|") + `)[ \t]+)[^\r\n]*`)
-	return re.ReplaceAllString(unified, `${1}"•••"`)
+	return regexp.MustCompile(`(?m)^([ +-][ \t]*:local[ \t]+(?:`+strings.Join(names, "|")+`)[ \t]+)[^\r\n]*`).ReplaceAllString(unified, `${1}"•••"`), nil
 }

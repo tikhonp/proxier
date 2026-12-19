@@ -7,14 +7,8 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-templ importHead(step int) {
-	<div class="titleblock">
-		<div class="head">
-			@listCrumbs(0, "", i18n.T(ctx, "mtvpn.title"))
-			<h1>{ i18n.T(ctx, "mtvpn.title") }</h1>
-			<p class="subtle">{ i18n.T(ctx, "mtvpn.intro") }</p>
-		</div>
-	</div>
+templ importHead(title string, step int) {
+	@pageHead(listCrumbs(ctx, 0, "", title), title, i18n.T(ctx, "mtvpn.intro"))
 	<ol class="stepstrip" aria-label={ i18n.T(ctx, "mtvpn.steps") }>
 		for i, k := range []string{"mtvpn.step.paste", "mtvpn.step.preview", "mtvpn.step.result"} {
 			<li
@@ -27,42 +21,34 @@ templ importHead(step int) {
 	</ol>
 }
 
-templ importPastePage(s ui.Shell, v importPasteView) {
+templ importPastePage(s ui.Shell, text, errMsg string) {
 	@ui.Layout(s) {
-		@importHead(1)
+		@importHead(s.Title, 1)
 		<form method="post" action={ templ.SafeURL(importPath) } enctype="multipart/form-data" class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			@ui.CSRFInput()
 			<div class="field">
 				<label for="imp-text">{ i18n.T(ctx, "mtvpn.field.text") }</label>
-				if v.Err != "" {
-					<p class="err" role="alert">{ v.Err }</p>
-				}
-				<textarea id="imp-text" class="pc-inp" name="text" rows="16" spellcheck="false" autofocus aria-invalid?={ v.Err != "" }>{ v.Text }</textarea>
+				@ui.FieldErr(errMsg)
+				<textarea id="imp-text" class="pc-inp" name="text" rows="16" spellcheck="false" autofocus aria-invalid?={ errMsg != "" }>{ text }</textarea>
 				<p class="sm subtle">{ i18n.T(ctx, "mtvpn.field.text.help") }</p>
 			</div>
-			<div class="field">
-				<label for="imp-file">{ i18n.T(ctx, "mtvpn.field.file") }</label>
+			@field("imp-file", i18n.T(ctx, "mtvpn.field.file"), "") {
 				<input id="imp-file" type="file" name="file" accept=".yaml,.yml,text/plain"/>
-			</div>
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri" data-action="mtvpn.preview">{ i18n.T(ctx, "mtvpn.preview") }</button>
-				<a href={ templ.SafeURL(listsPath) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
+			}
+			@ui.FormActions(i18n.T(ctx, "mtvpn.preview"), "mtvpn.preview", listsPath, ui.Primary)
 		</form>
 	}
 }
 
 templ importStepPage(s ui.Shell, v importView) {
 	@ui.Layout(s) {
+		@importHead(s.Title, pick(v.Im.State == "preview", 2, 3))
 		switch v.Im.State {
 			case "preview":
-				@importHead(2)
 				@importPreviewForm(v)
 			case "running":
-				@importHead(3)
 				@importProgress(v)
 			default:
-				@importHead(3)
 				@importResult(v)
 		}
 	}
@@ -71,53 +57,37 @@ templ importStepPage(s ui.Shell, v importView) {
 templ importPreviewForm(v importView) {
 	<div class="imp-sum">
 		<p class="bold">{ v.Counts }</p>
-		if v.Ignored != "" {
-			<p class="sm subtle">{ v.Ignored }</p>
-		}
+		@optP("sm subtle", v.Ignored)
 	</div>
-	for _, f := range v.Failures {
-		@ui.Alert("gold", "status") {
-			{ i18n.T(ctx, "mtvpn.list_failed", i18n.Args{"url": f.URL, "error": f.Error}) }
-		}
+	for _, f := range v.Im.ListFailures {
+		@optAlert("gold", "status", i18n.T(ctx, "mtvpn.list_failed", i18n.Args{"url": f.URL, "error": srText(ctx, f.Error)}))
 	}
-	<form method="post" action={ templ.SafeURL(importHref(v.Im.ID)) } class="form wide">
-		<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+	@ui.PostForm(importHref(v.Im.ID), "form wide") {
 		<div class="tbl">
-			<div class="colhead improw" aria-hidden="true">
-				<span></span>
-				<span>{ i18n.T(ctx, "mtvpn.col.selector") }</span>
-				<span>{ i18n.T(ctx, "mtvpn.col.from") }</span>
-				<span>{ i18n.T(ctx, "mtvpn.col.status") }</span>
-				<span>{ i18n.T(ctx, "mtvpn.col.choice") }</span>
-			</div>
-			for _, r := range v.Rows {
+			@colhead("improw", "", "mtvpn.col.selector", "mtvpn.col.from", "mtvpn.col.status", "mtvpn.col.choice")
+			for i, r := range v.Im.Rows {
+				{{ kind, status, problem := importRowStatus(ctx, r) }}
 				<div class="row improw">
 					<label class="tick">
-						if r.Row.Status != "invalid" {
-							<input type="checkbox" name="include" value={ strconv.Itoa(r.I) } checked?={ r.Row.Include } aria-label={ r.Row.Selector }/>
+						if r.Status != "invalid" {
+							<input type="checkbox" name="include" value={ strconv.Itoa(i) } checked?={ r.Include } aria-label={ r.Selector }/>
 						}
 					</label>
 					<span class="col">
-						<span title={ r.Row.Selector }>{ r.Row.Selector }</span>
-						if r.Row.Tag != "" {
-							<span class="sm subtle">{ i18n.T(ctx, "mtvpn.tag", i18n.Args{"tag": r.Row.Tag}) }</span>
-						}
+						<span title={ r.Selector }>{ r.Selector }</span>
+						@optSpan("sm subtle", cond(r.Tag != "", i18n.T(ctx, "mtvpn.tag", i18n.Args{"tag": r.Tag})))
 					</span>
-					<span class="sm subtle">{ r.Row.From }</span>
+					<span class="sm subtle">{ r.From }</span>
 					<span class="col">
-						@ui.Status(r.StatusKind, r.Status)
-						if r.Row.Status == "exists" && r.Row.ExistingAs != "" && r.Row.ExistingAs != r.Row.Selector {
-							<span class="sm subtle">{ i18n.T(ctx, "mtvpn.existing_as", i18n.Args{"selector": r.Row.ExistingAs}) }</span>
-						}
-						if r.Problem != "" {
-							<span class="sm love wrap">{ r.Problem }</span>
-						}
+						@ui.Status(kind, status)
+						@optSpan("sm subtle", cond(r.Status == "exists" && r.ExistingAs != "" && r.ExistingAs != r.Selector, i18n.T(ctx, "mtvpn.existing_as", i18n.Args{"selector": r.ExistingAs})))
+						@optSpan("sm love wrap", problem)
 					</span>
 					<span>
-						if r.Row.URL && r.Row.Status == "new" {
-							<select class="pc-inp pc-sm" name={ "convert." + strconv.Itoa(r.I) } aria-label={ i18n.T(ctx, "mtvpn.col.choice") }>
-								<option value="0" selected?={ !r.Row.Convert }>{ i18n.T(ctx, "mtvpn.choice.keep") }</option>
-								<option value="1" selected?={ r.Row.Convert }>{ i18n.T(ctx, "mtvpn.choice.convert") }</option>
+						if r.URL && r.Status == "new" {
+							<select class="pc-inp pc-sm" name={ "convert." + strconv.Itoa(i) } aria-label={ i18n.T(ctx, "mtvpn.col.choice") }>
+								<option value="0" selected?={ !r.Convert }>{ i18n.T(ctx, "mtvpn.choice.keep") }</option>
+								<option value="1" selected?={ r.Convert }>{ i18n.T(ctx, "mtvpn.choice.convert") }</option>
 							</select>
 						} else {
 							<span class="sm muted">—</span>
@@ -126,17 +96,7 @@ templ importPreviewForm(v importView) {
 				</div>
 			}
 		</div>
-		<div class="field">
-			<label for="imp-list">{ i18n.T(ctx, "mtvpn.field.list") }</label>
-			<select id="imp-list" class="pc-inp" name="list">
-				for _, l := range v.Lists {
-					<option value={ i64(l.ID) } selected?={ l.ID == v.Im.ListID }>{ l.Name }</option>
-				}
-			</select>
-			if v.Errs["list"] != "" {
-				<p class="err" role="alert">{ v.Errs["list"] }</p>
-			}
-		</div>
+		@listSelect("imp-list", "list", i18n.T(ctx, "mtvpn.field.list"), v.Lists, v.Im.ListID, v.Errs["list"])
 		if v.Base != "" {
 			<div class="area-body sr-offer">
 				<p>{ v.Base }</p>
@@ -155,19 +115,17 @@ templ importPreviewForm(v importView) {
 							}
 						</select>
 					</div>
-					if v.Errs["config_name"] != "" {
-						<p class="err" role="alert">{ v.Errs["config_name"] }</p>
-					}
+					@ui.FieldErr(v.Errs["config_name"])
 				}
 			</div>
 		}
 		<div class="form-actions">
 			<button type="submit" class="pc-btn pc-pri" data-action="mtvpn.import">{ v.Button }</button>
 			<a href={ templ.SafeURL(importPath) } class="pc-btn">{ i18n.T(ctx, "mtvpn.back") }</a>
-			<a href={ templ.SafeURL(listsPath) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+			@ui.CancelLink(listsPath)
 		</div>
 		<p class="sm subtle">{ i18n.T(ctx, "mtvpn.resync", i18n.Args{"name": v.ListName}) }</p>
-	</form>
+	}
 }
 
 templ importProgress(v importView) {
@@ -194,23 +152,19 @@ templ importResult(v importView) {
 	}
 	<p class="bold imp-sum">{ v.Totals }</p>
 	@ui.Area(i18n.T(ctx, "mtvpn.area.services"), v.ListName) {
-		for _, r := range v.Rows {
+		for _, r := range v.Im.Rows {
 			if r.Outcome != "" {
+				{{ kind, text, errText := importRowOutcome(ctx, r) }}
 				<div class="row impres">
 					<span class="col">
-						if r.Row.ServiceID != 0 {
-							<a href={ templ.SafeURL(svcHref(r.Row.ServiceID)) }>{ r.Row.Tag }</a>
+						if r.ServiceID != 0 {
+							<a href={ templ.SafeURL(svcHref(r.ServiceID)) }>{ r.Tag }</a>
 						} else {
-							<span>{ r.Row.Tag }</span>
+							<span>{ r.Tag }</span>
 						}
-						<span class="sm subtle">{ r.Row.Selector }</span>
+						<span class="sm subtle">{ r.Selector }</span>
 					</span>
-					<span class="col">
-						@ui.Status(r.OutcomeKind, r.Outcome)
-						if r.OutcomeErr != "" {
-							<span class="sm subtle">{ r.OutcomeErr }</span>
-						}
-					</span>
+					<span class="col">@ui.Status(kind, text)@optSpan("sm subtle", errText)</span>
 				</div>
 			}
 		}

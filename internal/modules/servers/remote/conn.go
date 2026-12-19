@@ -1,10 +1,13 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,7 +15,6 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/sshx"
 )
 
-// Conn is what remote needs of an SSH connection; *sshx.Client is one.
 type Conn interface {
 	Run(ctx context.Context, cmd string, o sshx.RunOptions) (sshx.Result, error)
 	Upload(ctx context.Context, path string, data []byte, mode fs.FileMode, o sshx.TransferOptions) error
@@ -20,45 +22,31 @@ type Conn interface {
 
 var _ Conn = (*sshx.Client)(nil)
 
-// Env is what steps share: the job's log and the pace of waits (tests make
-// them fast).
 type Env struct {
-	Log *jobs.Logger
-	// Poll is the pause between tries of wait-http (3 s).
-	Poll time.Duration
-	// Sleep waits d or until ctx ends; nil means a real wait.
-	Sleep func(ctx context.Context, d time.Duration) error
-	// User is the account Proxier logs in as, and the owner of the stack's
-	// files; "" is DeployUser.
-	User string
-	// NoSudo removes the sudo prefix when the login account is root.
+	Log    *jobs.Logger
+	Poll   time.Duration
+	Sleep  func(ctx context.Context, d time.Duration) error
+	User   string
 	NoSudo bool
 }
 
-// login is the account commands run as.
-func (e Env) login() string {
-	if e.User == "" {
-		return DeployUser
-	}
-	return e.User
-}
-
-// elevated is cmd with the `sudo -n` prefix dropped when the login user is
-// root.
-func (e Env) elevated(cmd string) string {
+func (e Env) login() string       { return cmp.Or(e.User, DeployUser) }
+func (e Env) poll() time.Duration { return cmp.Or(e.Poll, 3*time.Second) }
+func (e Env) elevated(c string) string {
 	if e.NoSudo {
-		if rest, ok := strings.CutPrefix(cmd, "sudo -n "); ok {
-			return rest
-		}
+		return strings.TrimPrefix(c, "sudo -n ")
 	}
-	return cmd
+	return c
 }
-
-func (e Env) poll() time.Duration {
-	if e.Poll > 0 {
-		return e.Poll
+func (e Env) info(f string, a ...any) {
+	if e.Log != nil {
+		e.Log.Info(f, a...)
 	}
-	return 3 * time.Second
+}
+func (e Env) warn(f string, a ...any) {
+	if e.Log != nil {
+		e.Log.Warn(f, a...)
+	}
 }
 
 func (e Env) sleep(ctx context.Context, d time.Duration) error {
@@ -75,24 +63,9 @@ func (e Env) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (e Env) info(format string, args ...any) {
-	if e.Log != nil {
-		e.Log.Info(format, args...)
-	}
-}
-
-func (e Env) warn(format string, args ...any) {
-	if e.Log != nil {
-		e.Log.Warn(format, args...)
-	}
-}
-
-// ExitError is a command that exited non-zero. Its message is the last lines
-// of what it printed, which is what the page shows.
 type ExitError struct {
-	What string // "install access", "docker compose up"
-	Code int
-	Tail string
+	What, Tail string
+	Code       int
 }
 
 func (e *ExitError) Error() string {
@@ -102,7 +75,8 @@ func (e *ExitError) Error() string {
 	return fmt.Sprintf("%s failed (exit %d): %s", e.What, e.Code, e.Tail)
 }
 
-// TailLines keeps the last n non-empty lines of stdout and stderr.
+func isExit(err error) bool { var e *ExitError; return errors.As(err, &e) }
+
 func TailLines(n int, outs ...[]byte) string {
 	var lines []string
 	for _, o := range outs {
@@ -118,15 +92,12 @@ func TailLines(n int, outs ...[]byte) string {
 	return strings.Join(lines, "\n")
 }
 
-// RunOpts tunes run.
 type RunOpts struct {
 	Timeout time.Duration
 	Stdin   string
-	Stream  bool // stream the output into the job log
+	Stream  bool
 }
 
-// run executes cmd and returns its stdout. A non-zero exit is an *ExitError
-// naming what; a timeout or a lost connection is the error of sshx.
 func (e Env) run(ctx context.Context, c Conn, what, cmd string, o RunOpts) (string, error) {
 	ro := sshx.RunOptions{Timeout: o.Timeout}
 	if o.Stdin != "" {
@@ -146,4 +117,104 @@ func (e Env) run(ctx context.Context, c Conn, what, cmd string, o RunOpts) (stri
 		return string(res.Stdout), &ExitError{What: what, Code: res.ExitCode, Tail: TailLines(20, res.Stderr, res.Stdout)}
 	}
 	return string(res.Stdout), nil
+}
+
+func runOp(ctx context.Context, env Env, c Conn, msg, what, cmd string, timeout time.Duration, stream bool) error {
+	env.info("%s", msg)
+	_, err := env.run(ctx, c, what, cmd, RunOpts{Timeout: timeout, Stream: stream})
+	return err
+}
+
+func ParseOS(osRelease string) string {
+	vals := map[string]string{}
+	for _, line := range strings.Split(osRelease, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			vals[k] = strings.Trim(v, `"'`)
+		}
+	}
+	if vals["ID"] == "" || vals["VERSION_ID"] == "" {
+		return vals["ID"]
+	}
+	return vals["ID"] + "-" + vals["VERSION_ID"]
+}
+
+func ParseArch(uname string) string {
+	switch a := strings.TrimSpace(uname); a {
+	case "x86_64", "amd64":
+		return "amd64"
+	case "aarch64", "arm64":
+		return "arm64"
+	default:
+		return a
+	}
+}
+
+func OSAllowed(found string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	fd, fv, fok := strings.Cut(found, "-")
+	for _, a := range allowed {
+		if a == found {
+			return true
+		}
+		if base, plus := strings.CutSuffix(a, "+"); plus {
+			if ad, av, ok := strings.Cut(base, "-"); ok && fok && ad == fd && cmpVer(fv, av) >= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cmpVer(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range max(len(pa), len(pb)) {
+		var x, y int
+		if i < len(pa) {
+			x, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			y, _ = strconv.Atoi(pb[i])
+		}
+		if c := cmp.Compare(x, y); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+type Listener struct {
+	Port, PID int
+	Process   string
+}
+
+var usersField = regexp.MustCompile(`users:\(\("([^"]*)",pid=(\d+)`)
+
+func ParseListeners(out string) (res []Listener) {
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) >= 4 {
+			if i := strings.LastIndexByte(f[3], ':'); i >= 0 {
+				if port, err := strconv.Atoi(f[3][i+1:]); err == nil {
+					l := Listener{Port: port}
+					if m := usersField.FindStringSubmatch(line); m != nil {
+						l.Process = m[1]
+						l.PID, _ = strconv.Atoi(m[2])
+					}
+					res = append(res, l)
+				}
+			}
+		}
+	}
+	return res
+}
+
+func (l Listener) Describe() string {
+	if l.Process == "" {
+		return "an unknown process"
+	}
+	if l.PID > 0 {
+		return fmt.Sprintf("%s (pid %d)", l.Process, l.PID)
+	}
+	return l.Process
 }

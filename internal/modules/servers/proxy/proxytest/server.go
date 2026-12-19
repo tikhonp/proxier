@@ -5,6 +5,7 @@ package proxytest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -37,43 +38,31 @@ const Host = "proxy.test"
 
 // Server is the proxy plus its test object.
 type Server struct {
-	t *testing.T
-
-	// UUID and Path are what a client needs; Port is where the proxy listens.
-	UUID, Path string
-	Port       int
-	// CertSHA256 is the hex SHA-256 of the certificate, for proxy.Options.PinCert.
-	CertSHA256 string
-
+	t               *testing.T
+	UUID, Path      string
+	Port            int
+	CertSHA256      string
 	certPEM, keyPEM []string
 
-	mu   sync.Mutex
-	inst *core.Instance
-	// plain stands in for the proxy after RejectTLS: it accepts and hangs up.
-	plain net.Listener
-
+	mu      sync.Mutex
+	inst    *core.Instance
+	plain   net.Listener
 	objects *httptest.Server
 	mode    Mode
 }
 
-// New starts the proxy and the test object server (mode OK(256 KiB)). Both
-// stop when the test ends.
+// New starts the proxy and test object server (mode OK(256 KiB)).
 func New(t *testing.T) *Server {
 	t.Helper()
-	s := &Server{t: t, UUID: uuid.NewString(), Path: "/" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]}
+	s := &Server{t: t, UUID: uuid.NewString(), Path: "/" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16], mode: OK(256 << 10)}
 	s.makeCert()
-	s.mode = OK(256 << 10)
 	s.objects = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		m := s.mode
 		s.mu.Unlock()
 		m(w, r)
 	}))
-	t.Cleanup(func() {
-		// A stalled or slow answer would otherwise hold Close until it gives up.
-		s.objects.CloseClientConnections()
-		s.objects.Close()
-	})
+	t.Cleanup(func() { s.objects.CloseClientConnections(); s.objects.Close() })
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,8 +81,7 @@ func (s *Server) makeCert() {
 		s.t.Fatal(err)
 	}
 	tpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: Host},
-		DNSNames:  []string{Host},
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: Host}, DNSNames: []string{Host},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -113,8 +101,8 @@ func (s *Server) makeCert() {
 	s.certPEM, s.keyPEM = lines("CERTIFICATE", der), lines("EC PRIVATE KEY", kb)
 }
 
-func (s *Server) serverConfig() []byte {
-	cfg := map[string]any{
+func (s *Server) startProxy() {
+	b, err := json.Marshal(map[string]any{
 		"log": map[string]any{"loglevel": "none", "access": "none"},
 		"inbounds": []any{map[string]any{
 			"listen": "127.0.0.1", "port": s.Port, "protocol": "vless",
@@ -125,21 +113,14 @@ func (s *Server) serverConfig() []byte {
 				"xhttpSettings": map[string]any{"path": s.Path, "mode": "auto"},
 			},
 		}},
-		// Behind a VLESS inbound, freedom refuses private addresses unless a
-		// final rule allows them, and the test object is on 127.0.0.1.
 		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"finalRules": []any{map[string]any{"action": "allow"}}}}},
-	}
-	b, err := json.Marshal(cfg)
+	})
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	return b
-}
-
-func (s *Server) startProxy() {
-	cfg, err := serial.LoadJSONConfig(bytes.NewReader(s.serverConfig()))
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(b))
 	if err != nil {
-		s.t.Fatalf("proxytest: xray refused the server config: %v", err)
+		s.t.Fatalf("proxytest: xray refused config: %v", err)
 	}
 	inst, err := core.New(cfg)
 	if err != nil {
@@ -166,31 +147,23 @@ func (s *Server) stop() {
 	}
 }
 
-// Rotate restarts the proxy with another UUID and path (the zero value keeps
-// the current one): clients holding the old values are refused afterwards,
-// like after a credential rotation, and a provisioning test can give the
-// server the values the template generated.
+// Rotate restarts the proxy with another UUID and/or path (empty keeps current).
 func (s *Server) Rotate(uuid, path string) {
 	s.stop()
-	if uuid != "" {
-		s.UUID = uuid
-	}
-	if path != "" {
-		s.Path = path
-	}
+	s.UUID = cmp.Or(uuid, s.UUID)
+	s.Path = cmp.Or(path, s.Path)
 	s.startProxy()
 }
 
-// CloseTCP stops the proxy: connections to its port are refused.
+// CloseTCP stops the proxy so connections are refused.
 func (s *Server) CloseTCP() { s.stop() }
 
-// RejectTLS replaces the proxy with a listener that hangs up on every
-// connection, so the TCP connection works and the TLS handshake does not.
+// RejectTLS replaces the proxy with a listener that closes every accepted conn.
 func (s *Server) RejectTLS() {
 	s.stop()
 	var l net.Listener
 	var err error
-	for range 50 { // the port may take a moment to free up
+	for range 50 {
 		if l, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(s.Port)); err == nil {
 			break
 		}
@@ -222,22 +195,17 @@ func (s *Server) Endpoint() endpoint.Endpoint {
 	}
 }
 
-// Resolve maps the endpoint's host:port to 127.0.0.1, for proxy.Options.Resolve.
+// Resolve maps the endpoint's host:port to 127.0.0.1.
 func (s *Server) Resolve() map[string]string {
-	return map[string]string{
-		net.JoinHostPort(Host, strconv.Itoa(s.Port)): net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port)),
-	}
+	p := strconv.Itoa(s.Port)
+	return map[string]string{net.JoinHostPort(Host, p): net.JoinHostPort("127.0.0.1", p)}
 }
 
 // ObjectURL is the test object, reachable through the proxy.
 func (s *Server) ObjectURL() string { return s.objects.URL + "/object" }
 
 // SetMode changes how the test object answers.
-func (s *Server) SetMode(m Mode) {
-	s.mu.Lock()
-	s.mode = m
-	s.mu.Unlock()
-}
+func (s *Server) SetMode(m Mode) { s.mu.Lock(); s.mode = m; s.mu.Unlock() }
 
 // Mode is how the test object answers.
 type Mode func(w http.ResponseWriter, r *http.Request)
@@ -250,8 +218,7 @@ func OK(n int) Mode {
 	}
 }
 
-// StallAfter sends n bytes of a larger object, then nothing until the client
-// goes away: the throttling that lets the first KB through.
+// StallAfter sends n bytes of a larger object, then blocks until disconnect.
 func StallAfter(n int) Mode {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(n*16))
@@ -263,12 +230,10 @@ func StallAfter(n int) Mode {
 
 // Status answers with code and a short body.
 func Status(code int) Mode {
-	return func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, fmt.Sprintf("status %d", code), code)
-	}
+	return func(w http.ResponseWriter, r *http.Request) { http.Error(w, fmt.Sprintf("status %d", code), code) }
 }
 
-// Slow waits before it starts to send n bytes.
+// Slow waits before sending n bytes.
 func Slow(firstByte time.Duration, n int) Mode {
 	ok := OK(n)
 	return func(w http.ResponseWriter, r *http.Request) {

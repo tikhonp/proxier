@@ -1,8 +1,4 @@
-// Package linkpage is what a browser that opens a link's URL gets: a page
-// that gets the person connected, with apps for their device, buttons that
-// add the link to an app, a copy button and a QR code
-// (docs/integrations/subscription-format.md#browser-page). It is pure: the
-// fetch decides when it is served and what it holds.
+// Package linkpage renders the browser setup page for a subscription link.
 package linkpage
 
 import (
@@ -21,10 +17,8 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// Platform is one tab of the page.
 type Platform string
 
-// The platforms, as their tabs and section ids name them.
 const (
 	IOS     Platform = "ios"
 	Android Platform = "android"
@@ -34,52 +28,68 @@ const (
 	TV      Platform = "tv"
 )
 
-var platformList = []Platform{IOS, Android, MacOS, Windows, Linux, TV}
+var (
+	platformList = []Platform{IOS, Android, MacOS, Windows, Linux, TV}
+	platforms    = []struct {
+		Platform Platform
+		Patterns []string
+	}{
+		{TV, []string{"smart-tv", "smarttv", "tizen", "web0s", "webos", "googletv", "android tv", "bravia", "appletv", "; aft"}},
+		{IOS, []string{"iphone", "ipad", "ipod"}}, {Android, []string{"android", "cros"}},
+		{Windows, []string{"windows"}}, {MacOS, []string{"macintosh", "mac os x"}}, {Linux, []string{"linux", "x11"}},
+	}
+	importFuncs = template.FuncMap{
+		"esc": output.Escape,
+		"b64": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
+	}
+)
 
-// App is a client app that takes the link as a subscription.
-type App struct {
-	Name string
-	imp  *template.Template // nil: no deep link, the person adds the link by hand
+// PlatformOf returns the tab matching userAgent, defaulting to the first shelf.
+func PlatformOf(userAgent string) Platform {
+	ua := strings.ToLower(userAgent)
+	for _, p := range platforms {
+		for _, pat := range p.Patterns {
+			if strings.Contains(ua, pat) {
+				return p.Platform
+			}
+		}
+	}
+	return Shelves[0].Platform
 }
 
-// importData is what an app's deep link template is executed over.
+type App struct {
+	Name string
+	imp  *template.Template
+}
+
 type importData struct{ URL, Title string }
 
-// HasImport: the app has a deep link that adds the link.
 func (a *App) HasImport() bool { return a.imp != nil }
 
-// Import is the app's deep link that adds url, named title; "" for an app
-// without one.
 func (a *App) Import(url, title string) string {
 	if a.imp == nil {
 		return ""
 	}
 	var b strings.Builder
 	if err := a.imp.Execute(&b, importData{url, title}); err != nil {
-		panic(err) // load ran every template, and esc and b64 never fail
+		panic(err)
 	}
 	return b.String()
 }
 
-// Download is one button to an app's official store or release page.
 type Download struct {
 	Label i18n.Message
 	URL   string
 }
 
-// Offer is an app as one platform's tab suggests it.
 type Offer struct {
-	App       *App
-	Note      i18n.Message // zero: none
-	Downloads []Download
-	Manual    i18n.Message // the app's own import, for when there is no deep link or it does nothing
+	App          *App
+	Note, Manual i18n.Message
+	Downloads    []Download
 }
 
-// Shelf is one platform's tab: its apps in order, the first recommended.
 type Shelf struct {
-	Platform Platform
-	// DeepLinks: a browser on the platform can open an app's deep link (a TV
-	// has no browser to tap one in).
+	Platform  Platform
 	DeepLinks bool
 	Offers    []Offer
 }
@@ -87,8 +97,6 @@ type Shelf struct {
 //go:embed apps.yaml
 var appsYAML []byte
 
-// Shelves are the tabs in order, each with its apps in order: the one
-// table the page is drawn from, read from apps.yaml.
 var Shelves = mustLoad(appsYAML)
 
 func mustLoad(data []byte) []Shelf {
@@ -99,23 +107,15 @@ func mustLoad(data []byte) []Shelf {
 	return s
 }
 
-var importFuncs = template.FuncMap{
-	"esc": output.Escape,
-	"b64": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
-}
-
-// appsFile is apps.yaml as written; load checks it and resolves its names.
 type appsFile struct {
-	Apps      map[string]struct{ Name, Import string }
-	Labels    map[string]i18n.Message
-	Manuals   map[string]i18n.Message
-	Platforms []struct {
+	Apps            map[string]struct{ Name, Import string }
+	Labels, Manuals map[string]i18n.Message
+	Platforms       []struct {
 		Platform Platform
 		Apps     []struct {
-			App       string
-			Note      i18n.Message
-			Downloads []struct{ Label, URL string }
-			Manual    string
+			App, Manual string
+			Note        i18n.Message
+			Downloads   []struct{ Label, URL string }
 		}
 	}
 }
@@ -130,8 +130,7 @@ func load(data []byte) ([]Shelf, error) {
 	var errs []error
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 	whole := func(m i18n.Message) bool { return m.EN != "" && m.RU != "" }
-
-	apps := map[string]*App{}
+	apps := make(map[string]*App, len(f.Apps))
 	for id, a := range f.Apps {
 		if a.Name == "" {
 			bad("app %s: no name", id)
@@ -156,9 +155,8 @@ func load(data []byte) ([]Shelf, error) {
 			}
 		}
 	}
-
 	seen := map[Platform]bool{}
-	var shelves []Shelf
+	shelves := make([]Shelf, 0, len(f.Platforms))
 	for _, p := range f.Platforms {
 		switch {
 		case !slices.Contains(platformList, p.Platform):

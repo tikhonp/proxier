@@ -1,8 +1,8 @@
 package events
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -18,28 +18,32 @@ type Own struct {
 	Subjects []Subject
 }
 
+func inPlaceholders(n int) string { return "(?" + strings.Repeat(", ?", n-1) + ")" }
+
 // Where is the condition keeping o's rows, for a table whose actor column is
-// actorCol and whose subject is subject_type and subject_id. A nil Own
-// keeps every row.
+// actorCol and whose subject is subject_type and subject_id. A nil Own keeps every row.
 func (o *Own) Where(actorCol string) (string, []any) {
 	if o == nil {
 		return "1", nil
 	}
+	var parts []string
 	var args []any
-	cond := "0"
 	if len(o.Actors) > 0 {
-		cond = actorCol + " IN (?" + strings.Repeat(", ?", len(o.Actors)-1) + ")"
+		parts = append(parts, actorCol+" IN "+inPlaceholders(len(o.Actors)))
 		for _, a := range o.Actors {
 			args = append(args, a)
 		}
 	}
 	if len(o.Subjects) > 0 {
-		cond += " OR subject_type || ':' || subject_id IN (?" + strings.Repeat(", ?", len(o.Subjects)-1) + ")"
+		parts = append(parts, "subject_type || ':' || subject_id IN "+inPlaceholders(len(o.Subjects)))
 		for _, s := range o.Subjects {
 			args = append(args, s.Type+":"+s.ID)
 		}
 	}
-	return "(" + cond + ")", args
+	if len(parts) == 0 {
+		return "(0)", nil
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
 // Keeps reports whether o keeps a row of actor and subject.
@@ -61,10 +65,7 @@ type Filter struct {
 func List(ctx context.Context, q sqlx.QueryerContext, f Filter) ([]Event, error) {
 	var where []string
 	var args []any
-	add := func(cond string, v any) {
-		where = append(where, cond)
-		args = append(args, v)
-	}
+	add := func(cond string, v ...any) { where = append(where, cond); args = append(args, v...) }
 	if f.Module != "" {
 		add("module = ?", f.Module)
 	}
@@ -72,10 +73,8 @@ func List(ctx context.Context, q sqlx.QueryerContext, f Filter) ([]Event, error)
 		add("type = ?", f.Type)
 	}
 	if id, ok := ActorMember(f.Actor); ok {
-		// member 1 is also the old "admin"
 		cond, a := (&Own{Actors: MemberActors(id)}).Where("actor")
-		where = append(where, cond)
-		args = append(args, a...)
+		add(cond, a...)
 	} else if f.Actor != "" {
 		add("actor = ?", f.Actor)
 	}
@@ -93,29 +92,11 @@ func List(ctx context.Context, q sqlx.QueryerContext, f Filter) ([]Event, error)
 	}
 	if f.Own != nil {
 		cond, a := f.Own.Where("actor")
-		where = append(where, cond)
-		args = append(args, a...)
+		add(cond, a...)
 	}
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	query := `SELECT id, time, module, type, subject_type, subject_id, actor, payload FROM events`
+	query := `SELECT ` + eventCols + ` FROM events`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY id DESC LIMIT ?"
-	var rows []row
-	if err := sqlx.SelectContext(ctx, q, &rows, query, append(args, limit)...); err != nil {
-		return nil, fmt.Errorf("events: list: %w", err)
-	}
-	out := make([]Event, 0, len(rows))
-	for _, r := range rows {
-		e, err := r.event()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, nil
+	return selectEvents(ctx, q, "list", query+" ORDER BY id DESC LIMIT ?", append(args, cmp.Or(f.Limit, 50))...)
 }

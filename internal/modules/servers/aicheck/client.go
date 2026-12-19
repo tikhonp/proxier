@@ -27,7 +27,7 @@ const (
 	FreshAge       = 48 * time.Hour
 )
 
-// Reputation keeps absent flags unknown. Only the numeric score is required.
+// Reputation keeps absent flags unknown; only the numeric score is required.
 type Reputation struct {
 	IP          string   `json:"ip"`
 	CIDR        string   `json:"cidr,omitempty"`
@@ -43,6 +43,14 @@ type Reputation struct {
 	Mobile      *bool    `json:"is_mobile"`
 }
 
+var nonPublic = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2001:2::/48"),
+}
+
 func publicIP(v string) (netip.Addr, error) {
 	ip, err := netip.ParseAddr(v)
 	if err != nil || ip.Zone() != "" {
@@ -52,20 +60,12 @@ func publicIP(v string) (netip.Addr, error) {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 		return netip.Addr{}, errors.New("invalid public IP")
 	}
-	for _, prefix := range nonPublic {
-		if prefix.Contains(ip) {
+	for _, p := range nonPublic {
+		if p.Contains(ip) {
 			return netip.Addr{}, errors.New("invalid public IP")
 		}
 	}
 	return ip, nil
-}
-
-var nonPublic = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2001:2::/48"),
 }
 
 func readBody(resp *http.Response, limit int64) ([]byte, error) {
@@ -104,8 +104,7 @@ func observe(ctx context.Context, hc *http.Client, address string) (ip netip.Add
 			return netip.Addr{}, status, errors.New("duplicate trace IP")
 		}
 		found = true
-		ip, err = publicIP(strings.TrimSpace(value))
-		if err != nil {
+		if ip, err = publicIP(strings.TrimSpace(value)); err != nil {
 			return netip.Addr{}, status, err
 		}
 	}
@@ -115,9 +114,7 @@ func observe(ctx context.Context, hc *http.Client, address string) (ip netip.Add
 	return ip, status, nil
 }
 
-// Eligibility follows the country override on Net.Coffee's AI pages. Passing
-// this list does not establish a provider's supported-country status.
-// Source: ip.net.coffee/{claude,gpt}/*-page.js, checked 2026-11-15.
+// Eligibility follows Net.Coffee's country override list.
 func Eligibility(code string) string {
 	if !country.Valid(code) {
 		return "unknown"
@@ -140,10 +137,9 @@ func retryAfter(value string, now time.Time) time.Time {
 	return now.Add(time.Hour)
 }
 
-// lookup retries transient failures once. A rate limit instead sets a durable
-// cooldown shared by all endpoints, without tying up a worker for Retry-After.
 func lookup(ctx context.Context, hc *http.Client, base string, ip netip.Addr, now func() time.Time) (Reputation, time.Time, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	u := strings.TrimRight(base, "/") + "/api/iprisk/" + ip.String()
+	for attempt := range 2 {
 		if attempt > 0 {
 			t := time.NewTimer(250 * time.Millisecond)
 			select {
@@ -153,7 +149,7 @@ func lookup(ctx context.Context, hc *http.Client, base string, ip netip.Addr, no
 			case <-t.C:
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/iprisk/"+ip.String(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return Reputation{}, time.Time{}, errors.New("invalid reputation address")
 		}
@@ -187,8 +183,6 @@ func lookup(ctx context.Context, hc *http.Client, base string, ip netip.Addr, no
 		if err != nil {
 			return Reputation{}, time.Time{}, errors.New("reputation IP mismatch")
 		}
-		// Net.Coffee caches by CIDR, so ip can identify another address in
-		// that range. Keep our observed exit as the exact-IP cache key.
 		if r.CIDR != "" {
 			prefix, err := netip.ParsePrefix(r.CIDR)
 			if err != nil || prefix.Bits() == 0 || prefix != prefix.Masked() || !prefix.Contains(ip) || !prefix.Contains(returned) {

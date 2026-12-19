@@ -1,11 +1,12 @@
 package pages
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/labstack/echo/v5"
@@ -14,152 +15,265 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/provision"
 	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
-	"github.com/tikhonp/proxier/internal/platform/access"
-	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-// UsageReader names the subscriptions and links that serve a server. The
-// subscriptions module implements it; without it the pages show "—".
-type UsageReader interface {
-	Usage(ctx context.Context, serverID int64) (subscriptions []string, links int, err error)
+// ---- new server -------------------------------------------------------------
+
+type paramField struct {
+	Name, Label, Type, Help string
+	Required, Secret        bool
+	Options                 []string
+	Value, Err              string
 }
 
-func (h *handler) registerServers(r web.Routes) {
-	srv := r.Area(access.Servers)
-	srv.View.GET("/servers", h.serversList)
-	srv.Manage.GET("/servers/new", h.newServer)
-	srv.Manage.POST("/servers/new/summary", h.newSummary)
-	srv.Manage.POST("/servers", h.createServer)
-	srv.Manage.POST("/servers/bulk/checks", h.bulkChecks)
-	srv.Manage.POST("/servers/bulk/pause", h.bulkPause)
-	srv.Manage.GET("/servers/:id", h.serverPage)
-	srv.Manage.GET("/servers/:id/retry", h.retryForm, h.operable)
-	srv.Manage.POST("/servers/:id/retry", h.retry, h.operable)
-	srv.Manage.POST("/servers/:id/activate", h.activate, h.operable)
-	srv.Manage.POST("/servers/:id/cancel", h.cancelProvisioning, h.operable)
-	srv.Manage.GET("/servers/:id/endpoints/:key/uri", h.endpointURI)
-	srv.Manage.GET("/servers/:id/endpoints/:key/qr", h.endpointQR)
-	srv.Manage.POST("/servers/:id/notes", h.saveNotes, h.operable)
+func (p paramField) inputType() string {
+	return pick(p.Secret, "password", pick(p.Type == "email", "email", "text"))
+}
+func (p paramField) inputMode() string { return pick(p.Type == "int", "numeric", "text") }
+
+type newView struct {
+	IP, Port, Notes, SSHIP, Hostname string
+	Access, SSHUser, Setup           string
+	SkipDNS, NoTemplates             bool
+	Addresses                        []provision.FormAddress
+	Errs                             map[string]string
+	Country, Auto, Hint, CreateLabel string
+	Countries                        []string
+	TemplateID                       int64
+	Version                          int
+	Templates, Versions              []ui.FilterOption
+	Params                           []paramField
+	ParamsFor                        string
+	Sum                              provision.Summary
+	SumErrors                        []string
 }
 
-func serverHref(id int64) string { return "/servers/" + i64(id) }
-
-func overviewBandKind(statusKind string) string {
-	switch statusKind {
-	case "broken":
-		return "love"
-	case "blocked":
-		return "iris"
-	case "look":
-		return "gold"
-	}
-	return "pine"
-}
-
-// stateKind maps a server to the marker kind and the word of its status: the
-// health for an active server, the lifecycle state otherwise.
-func stateKind(ctx context.Context, s store.Server) (kind, word string) {
-	if s.Retiring() {
-		return "running", i18n.T(ctx, "servers.state.retiring")
-	}
-	if s.State == "active" {
-		h := s.Health
-		if h == "" {
-			h = "unknown"
+func (v newView) hasAddresses() bool {
+	for _, a := range v.Addresses {
+		if strings.TrimSpace(a.IP) != "" || strings.TrimSpace(a.Hostname) != "" {
+			return true
 		}
-		kind = map[string]string{"healthy": "ok", "degraded": "look", "blocked": "blocked", "down": "broken", "unknown": "unknown", "paused": "paused"}[h]
-		return kind, i18n.T(ctx, "servers.health."+h)
 	}
-	kind = map[string]string{"provisioning": "running", "failed": "broken", "retired": "gone"}[s.State]
-	return kind, i18n.T(ctx, "servers.state."+s.State)
+	for k := range v.Errs {
+		if strings.HasPrefix(k, "addr_") {
+			return true
+		}
+	}
+	return false
 }
 
-// ------------------------------------------------------------ the server page
-
-type endpointView struct {
-	Key, Display, Type string
-	Address            string
-	URIHref, QRHref    string
+func formOf(c *echo.Context) provision.Form {
+	f := provision.Form{
+		IP: c.FormValue("ip"), SSHIP: c.FormValue("ssh_ip"), RootPassword: c.FormValue("root_password"),
+		SSHPort: int(web.FormID(c, "ssh_port")), AccessMode: c.FormValue("access"), SSHUser: c.FormValue("ssh_user"),
+		Setup: c.FormValue("setup"), Country: cmp.Or(country.Parse(c.FormValue("country")), strings.TrimSpace(c.FormValue("country"))),
+		TemplateID: web.FormID(c, "template"), Version: int(web.FormID(c, "version")),
+		Notes: c.FormValue("notes"), Hostname: c.FormValue("hostname"), Params: web.FormPrefixed(c, "param."),
+		CheckDNS: c.FormValue("check_dns") == "1", SkipDNS: c.FormValue("skip_dns") == "1",
+	}
+	if vals, err := c.FormValues(); err == nil {
+		ips, hosts := vals["add_ip"], vals["add_host"]
+		for i := range max(len(ips), len(hosts)) {
+			var row provision.FormAddress
+			if i < len(ips) {
+				row.IP = ips[i]
+			}
+			if i < len(hosts) {
+				row.Hostname = hosts[i]
+			}
+			f.Addresses = append(f.Addresses, row)
+		}
+	}
+	return f
 }
 
-type jobSide struct {
-	ID     int64
-	State  string
-	Steps  []ui.JobStep
-	Lines  []ui.LogLine
-	Stream string // set while the job runs
-	Reload bool
-	Href   string
-}
-
-type eventLine struct{ Time, Text string }
-
-// rollbackBand is the notice that the latest change failed and can be rolled back.
-type rollbackBand struct {
-	Kind, Error, JobHref string
-}
-
-type serverView struct {
-	S                 store.Server
-	Flag              string
-	Kind, Word        string
-	Reason            string
-	Job               *jobSide
-	Endpoints         []endpointView
-	Events            []eventLine
-	Usage             string
-	Created, Active   string
-	CanRetry          bool
-	CanActivateAnyway bool
-	CanCancel         bool
-	Saved             bool
-	Err               string
-	// The change in progress (or the one the page was opened for), the
-	// actions, the roll back notice and the default version when newer.
-	Change   *jobSide
-	Actions  []ui.Action
-	Rollback *rollbackBand
-	UpdateTo int
-	// Retirement: Retiring is out of service while the job runs (and
-	// after it failed); Retired is read-only history.
-	Retiring     bool
-	Retired      bool
-	RetiredOn    string
-	RetireJob    *jobSide
-	RetireFailed bool
-	RetireStep   string
-	RetireErr    string
-	// Previous are the IPs the server used before, still tested.
-	Previous []store.PreviousIP
-	// Addresses are the server's additional addresses.
-	Addresses []store.Address
-}
-
-func (h *handler) serverID(c *echo.Context) (int64, error) { return h.id(c) }
-
-func (h *handler) loadServer(c *echo.Context) (store.Server, error) {
-	id, err := h.serverID(c)
+func (h *handler) newViewOf(ctx context.Context, f *provision.Form, auto string) (newView, error) {
+	lang := string(i18n.From(ctx).Lang)
+	if f.AccessMode == "" || f.Setup == "" {
+		acc, set := h.Provision.Defaults(ctx)
+		f.AccessMode, f.Setup = cmp.Or(f.AccessMode, acc), cmp.Or(f.Setup, set)
+	}
+	f.SSHUser = cmp.Or(f.SSHUser, "root")
+	v := newView{
+		IP: f.IP, Notes: f.Notes, Hostname: f.Hostname, Auto: auto, Version: f.Version,
+		TemplateID: f.TemplateID, SkipDNS: f.SkipDNS, Access: f.AccessMode, Setup: f.Setup,
+		SSHUser: f.SSHUser, SSHIP: f.SSHIP, Addresses: f.Addresses,
+		Country: pick(country.Valid(f.Country), country.Label(f.Country, lang), f.Country),
+		Port:    pick(f.SSHPort != 0, itoa(f.SSHPort), ""),
+	}
+	if len(v.Addresses) == 0 {
+		v.Addresses = []provision.FormAddress{{}}
+	}
+	for _, e := range country.List(lang) {
+		v.Countries = append(v.Countries, country.Label(e.Code, lang))
+	}
+	tpls, err := h.Templates.List(ctx, false)
 	if err != nil {
-		return store.Server{}, err
+		return v, err
 	}
-	s, err := store.GetServer(c.Request().Context(), h.Store.DB.R, id)
-	if errors.Is(err, store.ErrNotFound) {
-		return store.Server{}, echo.ErrNotFound
+	for _, t := range tpls {
+		if t.DefaultVersion == 0 {
+			continue
+		}
+		if v.TemplateID == 0 {
+			v.TemplateID = t.ID
+		}
+		v.Templates = append(v.Templates, ui.FilterOption{Value: i64(t.ID), Label: t.Name})
 	}
-	return s, err
+	if len(v.Templates) == 0 {
+		v.NoTemplates = true
+		return v, nil
+	}
+	vers, err := h.Templates.Versions(ctx, v.TemplateID)
+	if err != nil {
+		return v, err
+	}
+	known, defVer := false, 0
+	for _, ver := range vers {
+		if ver.Number == v.Version {
+			known = true
+		}
+		if ver.Default {
+			defVer = ver.Number
+		}
+	}
+	if !known {
+		v.Version = defVer
+	}
+	f.TemplateID, f.Version = v.TemplateID, v.Version
+	v.Versions, v.ParamsFor = versionOptions(ctx, vers, 0), i64(v.TemplateID)+":"+itoa(v.Version)
+	if m, err := h.loadManifest(ctx, v.TemplateID, v.Version); err == nil && m != nil {
+		for _, p := range m.Parameters {
+			pf := paramFieldFrom("param."+p.Key, p)
+			if !p.Secret {
+				pf.Value = f.Params[p.Key]
+				if pf.Value == "" && p.Default != nil && len(f.Params) == 0 {
+					pf.Value = *p.Default
+				}
+			}
+			v.Params = append(v.Params, pf)
+		}
+	}
+	return v, nil
 }
 
-func (h *handler) serverPage(c *echo.Context) error {
-	s, err := h.loadServer(c)
+func (h *handler) setSummary(ctx context.Context, v *newView, sum provision.Summary) {
+	v.Sum, v.CreateLabel = sum, pick(sum.Name != "", i18n.T(ctx, "servers.new.create_named", i18n.Args{"name": sum.Name}), i18n.T(ctx, "servers.new.create"))
+	keys := make([]string, 0, len(sum.Errors))
+	for k := range sum.Errors {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	v.SumErrors = nil
+	for _, k := range keys {
+		m := sum.Errors[k]
+		if !strings.HasSuffix(m.Key, "_required") && m.Key != "servers.err.no_version" && m.Key != "servers.err.country_unknown" {
+			v.SumErrors = append(v.SumErrors, i18n.T(ctx, m.Key, m.Args))
+		}
+	}
+}
+
+func (h *handler) renderNewServer(c *echo.Context, status int, f *provision.Form, auto string, errs map[string]string) error {
+	ctx := c.Request().Context()
+	v, err := h.newViewOf(ctx, f, auto)
 	if err != nil {
 		return err
 	}
-	job, _ := strconv.ParseInt(c.QueryParam("job"), 10, 64)
-	v, err := h.buildServer(c.Request().Context(), s, job)
+	v.Errs = errs
+	if !v.NoTemplates {
+		h.setSummary(ctx, &v, h.Provision.Summarize(ctx, *f, false))
+	} else {
+		v.CreateLabel = i18n.T(ctx, "servers.new.create")
+	}
+	return web.Render(c, status, newServerPage(h.shell(c, i18n.T(ctx, "servers.new.title"), "/servers"), v))
+}
+
+func (h *handler) newServer(c *echo.Context) error {
+	f := provision.Form{TemplateID: web.QueryID(c, "template"), Params: map[string]string{}}
+	return h.renderNewServer(c, http.StatusOK, &f, "", nil)
+}
+
+func (h *handler) newSummary(c *echo.Context) error {
+	ctx, f := c.Request().Context(), formOf(c)
+	f.RootPassword = ""
+	text, auto := strings.TrimSpace(c.FormValue("country")), country.Parse(c.FormValue("country_auto"))
+	untouched := text == "" && auto == "" || text != "" && auto != "" && f.Country == auto
+	if prev, _, ok := strings.Cut(c.FormValue("params_for"), ":"); ok && prev != i64(f.TemplateID) {
+		f.Version, f.Params = 0, map[string]string{}
+	}
+	v, err := h.newViewOf(ctx, &f, auto)
+	if err != nil {
+		return err
+	}
+	sum, swap := h.Provision.Summarize(ctx, f, untouched), false
+	if untouched && sum.Suggested != "" && sum.Suggested != auto {
+		f.Country, auto, swap = sum.Suggested, sum.Suggested, true
+		v.Auto, v.Country = auto, country.Label(auto, string(i18n.From(ctx).Lang))
+		sum = h.Provision.Summarize(ctx, f, false)
+	}
+	if !country.Valid(f.Country) {
+		v.Country = c.FormValue("country")
+	}
+	if untouched && auto != "" {
+		v.Hint = i18n.T(ctx, "servers.new.suggested", i18n.Args{"country": auto})
+	}
+	h.setSummary(ctx, &v, sum)
+	return web.Render(c, http.StatusOK, summaryFragment(v, c.FormValue("params_for") != v.ParamsFor, swap))
+}
+
+func (h *handler) createServer(c *echo.Context) error {
+	ctx, f := c.Request().Context(), formOf(c)
+	id, err := h.Provision.Create(ctx, f, web.ActorOf(c))
+	var fe provision.FieldErrors
+	if errors.As(err, &fe) {
+		return h.renderNewServer(c, http.StatusUnprocessableEntity, &f, country.Parse(c.FormValue("country_auto")), translateMsgs(ctx, fe))
+	}
+	if err != nil {
+		return err
+	}
+	return web.Redirect(c, serverHref(id))
+}
+
+// ---- server overview --------------------------------------------------------
+
+type endpointView struct {
+	Key, Display, Type, Address, URIHref, QRHref string
+}
+
+type jobSide struct {
+	ID          int64
+	State, Href string
+	Steps       []ui.JobStep
+	Lines       []ui.LogLine
+	Stream      string
+	Reload      bool
+}
+
+type rollbackBand struct{ Kind, Error, JobHref string }
+
+type serverView struct {
+	S                                             store.Server
+	Flag, Kind, Word, Reason, Usage, Err          string
+	Created, Active, RetiredOn                    string
+	Job, Change, RetireJob                        *jobSide
+	Endpoints                                     []endpointView
+	Events                                        []ui.EventLine
+	CanRetry, CanActivateAnyway, CanCancel, Saved bool
+	Retiring, Retired, RetireFailed               bool
+	RetireStep, RetireErr                         string
+	Actions                                       []ui.Action
+	Rollback                                      *rollbackBand
+	UpdateTo                                      int
+	Previous                                      []store.PreviousIP
+	Addresses                                     []store.Address
+}
+
+func (h *handler) serverPage(c *echo.Context, s store.Server) error {
+	v, err := h.buildServer(c.Request().Context(), s, web.QueryID(c, "job"))
 	if err != nil {
 		return err
 	}
@@ -168,244 +282,150 @@ func (h *handler) serverPage(c *echo.Context) error {
 }
 
 func (h *handler) renderServer(c *echo.Context, status int, v serverView) error {
-	ctx := c.Request().Context()
-	return web.Render(c, status, serverOverviewPage(h.shell(c, v.S.Name+" · "+i18n.T(ctx, "servers.title"), "/servers"), v))
+	return web.Render(c, status, serverOverviewPage(h.shell(c, v.S.Name+" · "+i18n.T(c.Request().Context(), "servers.title"), "/servers"), v))
 }
 
-// headView is what the title block of every tab of a server needs.
 func (h *handler) headView(ctx context.Context, s store.Server) serverView {
 	loc := i18n.From(ctx)
-	v := serverView{S: s, Flag: country.Flag(s.Country), Usage: "—", Created: loc.Time(s.CreatedAt.Time)}
+	v := serverView{S: s, Flag: country.Flag(s.Country), Usage: "—", Created: loc.Time(s.CreatedAt.Time), Reason: reasonText(ctx, s.HealthReason), Retiring: s.Retiring(), Retired: s.State == "retired"}
 	v.Kind, v.Word = stateKind(ctx, s)
 	if !s.ActivatedAt.IsZero() {
 		v.Active = loc.Time(s.ActivatedAt.Time)
 	}
-	v.Reason = reasonText(ctx, s.HealthReason)
-	v.Retiring, v.Retired = s.Retiring(), s.State == "retired"
 	if v.Retired && !s.RetiredAt.IsZero() {
 		v.RetiredOn = loc.Time(s.RetiredAt.Time)
 	}
 	live := !v.Retiring && !v.Retired
-	v.CanRetry = s.State == "failed" && live
-	v.CanActivateAnyway = s.State == "failed" && s.FailedStep == provision.StepSmokeTest && live
-	v.CanCancel = s.State == "provisioning" && s.ProvisionJobID.Valid && live
+	v.CanRetry, v.CanActivateAnyway, v.CanCancel = s.State == "failed" && live, s.State == "failed" && s.FailedStep == provision.StepSmokeTest && live, s.State == "provisioning" && s.ProvisionJobID.Valid && live
 	return v
 }
 
 func (h *handler) buildServer(ctx context.Context, s store.Server, jobParam int64) (serverView, error) {
-	loc := i18n.From(ctx)
 	v := h.headView(ctx, s)
-
-	if h.Usage != nil {
-		if u := h.Usage(); u != nil {
-			subs, links, err := u.Usage(ctx, s.ID)
-			switch {
-			case err != nil:
-			case len(subs) == 0:
-				v.Usage = i18n.T(ctx, "servers.usage.none")
-			default:
-				v.Usage = i18n.T(ctx, "servers.usage", i18n.Args{"subs": strings.Join(subs, ", "), "links": links})
-			}
-		}
+	if subs, links, ok, err := h.usage(ctx, s.ID); ok && err == nil {
+		v.Usage = pick(len(subs) == 0, i18n.T(ctx, "servers.usage.none"), i18n.T(ctx, "servers.usage", i18n.Args{"subs": strings.Join(subs, ", "), "links": links}))
 	}
-
 	if v.Retiring && h.Jobs != nil {
-		job, err := h.jobSide(ctx, s.RetireJobID.Int64)
+		job, j, err := h.jobSide(ctx, s.RetireJobID.Int64)
 		if err != nil {
 			return v, err
 		}
 		v.RetireJob = job
-		if job.State == string(jobs.Failed) || job.State == string(jobs.Cancelled) {
-			j, err := h.Jobs.Job(ctx, s.RetireJobID.Int64)
-			if err != nil {
-				return v, err
-			}
-			v.RetireFailed, v.RetireErr = true, j.Error
-			if j.State == jobs.Cancelled {
-				v.RetireErr = i18n.T(ctx, "servers.retire.cancelled")
-			}
+		if j.State == jobs.Failed || j.State == jobs.Cancelled {
+			v.RetireFailed, v.RetireErr = true, pick(j.State == jobs.Cancelled, i18n.T(ctx, "servers.retire.cancelled"), j.Error)
 			if j.ErrorStep != "" {
 				v.RetireStep = i18n.T(ctx, "job.servers.retire.step."+j.ErrorStep)
 			}
 		}
 	} else if (s.State == "provisioning" || s.State == "failed") && s.ProvisionJobID.Valid && h.Jobs != nil && !v.Retired {
-		job, err := h.jobSide(ctx, s.ProvisionJobID.Int64)
-		if err != nil {
+		var err error
+		if v.Job, _, err = h.jobSide(ctx, s.ProvisionJobID.Int64); err != nil {
 			return v, err
 		}
-		v.Job = job
 	}
-
 	if err := h.changeView(ctx, s, jobParam, &v); err != nil {
 		return v, err
 	}
-
-	addrs, err := h.Deploy.Addresses(ctx, s.ID)
-	if err != nil {
+	var err error
+	if v.Addresses, err = h.Deploy.Addresses(ctx, s.ID); err != nil {
 		return v, err
 	}
-	v.Addresses = addrs
-
 	rows, err := store.Endpoints(ctx, h.Store.DB.R, s.ID)
 	if err != nil {
 		return v, err
 	}
 	for _, r := range rows {
-		v.Endpoints = append(v.Endpoints, endpointView{
-			Key: r.Key, Display: r.DisplayName, Type: r.Type, Address: fmt.Sprintf("%s:%d", r.Host, r.Port),
-			URIHref: serverHref(s.ID) + "/endpoints/" + r.Key + "/uri", QRHref: serverHref(s.ID) + "/endpoints/" + r.Key + "/qr",
-		})
+		base := serverHref(s.ID) + "/endpoints/" + r.Key
+		v.Endpoints = append(v.Endpoints, endpointView{r.Key, r.DisplayName, r.Type, fmt.Sprintf("%s:%d", r.Host, r.Port), base + "/uri", base + "/qr"})
 	}
-
 	if v.Previous, err = store.PreviousIPs(ctx, h.Store.DB.R, s.ID); err != nil {
 		return v, err
 	}
-
-	list, err := events.List(ctx, h.Store.DB.R, events.Filter{Subject: store.ServerSubject(s.ID), Limit: 8})
-	if err != nil {
-		return v, err
-	}
-	for _, e := range list {
-		args := i18n.Args{"subject": s.Name, "actor": e.Actor}
-		for k, val := range e.Payload {
-			args[k] = val
-		}
-		text := e.Type
-		if key := "event." + e.Type; loc.Has(key) {
-			text = loc.T(key, args)
-		}
-		v.Events = append(v.Events, eventLine{Time: loc.Ago(e.Time.Time), Text: text})
-	}
-	return v, nil
+	v.Events, err = web.RecentActivity(ctx, h.Store.DB.R, store.ServerSubject(s.ID), s.Name, 8, nil)
+	return v, err
 }
 
-// jobSide is the steps and the log of a server's provisioning job, in the
-// shape the job page's live stream updates.
-func (h *handler) jobSide(ctx context.Context, id int64) (*jobSide, error) {
+func (h *handler) jobSide(ctx context.Context, id int64) (*jobSide, jobs.Job, error) {
 	j, err := h.Jobs.Job(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, j, err
 	}
-	loc := i18n.From(ctx)
 	steps, err := h.Jobs.Steps(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, j, err
 	}
-	out := &jobSide{ID: id, State: string(j.State), Href: "/jobs/" + i64(id)}
+	lines, err := h.Jobs.LogTail(ctx, id, 200)
+	if err != nil {
+		return nil, j, err
+	}
+	loc, out := i18n.From(ctx), &jobSide{ID: id, State: string(j.State), Href: "/jobs/" + i64(id)}
 	for _, st := range steps {
-		sv := ui.JobStep{Name: i18n.T(ctx, "job."+j.Type+".step."+st.Name), State: string(st.State), Kind: stepKind(string(st.State))}
+		sv := ui.JobStep{Name: i18n.T(ctx, "job."+j.Type+".step."+st.Name), State: string(st.State), Kind: ui.JobStepKind(string(st.State))}
 		if !st.FinishedAt.IsZero() && !st.StartedAt.IsZero() {
 			sv.Time = loc.Duration(st.FinishedAt.Sub(st.StartedAt.Time))
 		}
 		out.Steps = append(out.Steps, sv)
 	}
-	lines, err := h.Jobs.LogTail(ctx, id, 200)
-	if err != nil {
-		return nil, err
-	}
 	var last int64
 	for _, l := range lines {
-		out.Lines = append(out.Lines, ui.LogLine{ID: l.ID, Time: loc.Clock(l.Time.Time), Level: l.Level, Text: l.Text})
-		last = l.ID
+		out.Lines, last = append(out.Lines, ui.LogLine{ID: l.ID, Time: loc.Clock(l.Time.Time), Level: l.Level, Text: l.Text}), l.ID
 	}
 	if j.State == jobs.Queued || j.State == jobs.Running || j.State == jobs.Interrupted {
-		out.Stream = "/jobs/" + i64(id) + "/stream?after=" + i64(last)
-		out.Reload = true
+		out.Stream, out.Reload = "/jobs/"+i64(id)+"/stream?after="+i64(last), true
 	}
-	return out, nil
+	return out, j, nil
 }
 
-func stepKind(state string) string {
-	switch state {
-	case "succeeded":
-		return "ok"
-	case "running":
-		return "running"
-	case "failed":
-		return "broken"
-	case "cancelled":
-		return "off"
-	}
-	return "unknown"
-}
+// ---- endpoints & actions ----------------------------------------------------
 
-// -------------------------------------------------------------- endpoints
-
-func (h *handler) loadEndpoint(c *echo.Context) (store.Server, endpoint.Endpoint, error) {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return s, endpoint.Endpoint{}, err
-	}
+func (h *handler) endpointAndURI(c *echo.Context, s store.Server) (endpoint.Endpoint, string, error) {
 	rows, err := store.Endpoints(c.Request().Context(), h.Store.DB.R, s.ID)
 	if err != nil {
-		return s, endpoint.Endpoint{}, err
+		return endpoint.Endpoint{}, "", err
 	}
 	for _, r := range rows {
 		if r.Key == c.Param("key") {
 			e, err := sealed.OpenEndpoint(h.Vault, r)
-			return s, e, err
+			if err != nil {
+				return e, "", err
+			}
+			t, ok := endpoint.Lookup(e.Type)
+			if !ok {
+				return e, "", fmt.Errorf("unknown endpoint type %q", e.Type)
+			}
+			return e, t.URI(e), nil
 		}
 	}
-	return s, endpoint.Endpoint{}, echo.ErrNotFound
+	return endpoint.Endpoint{}, "", echo.ErrNotFound
 }
 
-func (h *handler) uriOf(e endpoint.Endpoint) (string, error) {
-	t, ok := endpoint.Lookup(e.Type)
-	if !ok {
-		return "", fmt.Errorf("unknown endpoint type %q", e.Type)
-	}
-	return t.URI(e), nil
-}
-
-type uriView struct {
-	Key, URI string
-	QRHref   string
-}
-
-// endpointURI answers the Reveal button: the URI in a fragment that is never
-// cached. It records nothing: showing a secret on a signed-in page is not a change.
-func (h *handler) endpointURI(c *echo.Context) error {
-	s, e, err := h.loadEndpoint(c)
+func (h *handler) endpointURI(c *echo.Context, s store.Server) error {
+	e, uri, err := h.endpointAndURI(c, s)
 	if err != nil {
 		return err
 	}
-	uri, err := h.uriOf(e)
-	if err != nil {
-		return err
-	}
-	c.Response().Header().Set("Cache-Control", "no-store")
-	return web.Render(c, http.StatusOK, uriRevealed(uriView{Key: e.Key, URI: uri, QRHref: serverHref(s.ID) + "/endpoints/" + e.Key + "/qr"}))
+	web.NoStore(c)
+	return web.Render(c, http.StatusOK, uriRevealed(e.Key, uri, serverHref(s.ID)+"/endpoints/"+e.Key+"/qr"))
 }
 
-func (h *handler) endpointQR(c *echo.Context) error {
-	_, e, err := h.loadEndpoint(c)
+func (h *handler) endpointQR(c *echo.Context, s store.Server) error {
+	e, uri, err := h.endpointAndURI(c, s)
 	if err != nil {
 		return err
 	}
-	uri, err := h.uriOf(e)
-	if err != nil {
-		return err
-	}
-	c.Response().Header().Set("Cache-Control", "no-store")
+	web.NoStore(c)
 	return web.Render(c, http.StatusOK, qrDialog(e.DisplayName, uri))
 }
 
-// ----------------------------------------------------------------- actions
-
-func (h *handler) saveNotes(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) saveNotes(c *echo.Context, s store.Server) error {
 	ctx := c.Request().Context()
-	err = h.Store.SetServerNotes(ctx, s.ID, strings.ReplaceAll(c.FormValue("notes"), "\r\n", "\n"), web.Actor(ctx))
-	if errs, ok := fieldErrors(c, err); ok {
+	err := h.Store.SetServerNotes(ctx, s.ID, strings.ReplaceAll(c.FormValue("notes"), "\r\n", "\n"), web.ActorOf(c))
+	if errs, ok := storeFieldErrors(c, err); ok {
 		v, berr := h.buildServer(ctx, s, 0)
 		if berr != nil {
 			return berr
 		}
-		v.S.Notes = c.FormValue("notes")
-		v.Err = errs["notes"]
+		v.S.Notes, v.Err = c.FormValue("notes"), errs["notes"]
 		return h.renderServer(c, http.StatusUnprocessableEntity, v)
 	}
 	if err != nil {
@@ -414,116 +434,50 @@ func (h *handler) saveNotes(c *echo.Context) error {
 	return web.Redirect(c, serverHref(s.ID)+"?saved=notes")
 }
 
-func (h *handler) activate(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
-	err = h.Provision.ActivateAnyway(c.Request().Context(), s.ID, web.Actor(c.Request().Context()))
-	if errors.Is(err, provision.ErrNotAllowed) {
-		return echo.NewHTTPError(http.StatusConflict, "activate anyway is for a server that failed only at the smoke test")
-	}
-	if err != nil {
-		return err
+func (h *handler) activate(c *echo.Context, s store.Server) error {
+	if err := h.Provision.ActivateAnyway(c.Request().Context(), s.ID, web.ActorOf(c)); err != nil {
+		return web.StatusError(err, http.StatusConflict, provision.ErrNotAllowed)
 	}
 	return web.Redirect(c, serverHref(s.ID))
 }
 
-func (h *handler) cancelProvisioning(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) cancelProvisioning(c *echo.Context, s store.Server) error {
 	if s.State != "provisioning" || !s.ProvisionJobID.Valid {
 		return echo.NewHTTPError(http.StatusConflict, "nothing is being provisioned")
 	}
-	if err := h.Jobs.Cancel(c.Request().Context(), s.ProvisionJobID.Int64, web.Actor(c.Request().Context())); err != nil && !errors.Is(err, jobs.ErrNotActive) {
+	if err := h.Jobs.Cancel(c.Request().Context(), s.ProvisionJobID.Int64, web.ActorOf(c)); err != nil && !errors.Is(err, jobs.ErrNotActive) {
 		return err
 	}
 	return web.Redirect(c, serverHref(s.ID))
 }
 
-// ------------------------------------------------------------------- retry
-
 type retryView struct {
-	S             store.Server
-	NeedsPassword bool
-	Conflict      bool
-	Errs          map[string]string
+	S                       store.Server
+	NeedsPassword, Conflict bool
+	Errs                    map[string]string
 }
 
-func (h *handler) retryForm(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) renderRetry(c *echo.Context, status int, s store.Server, errs map[string]string) error {
+	v := retryView{s, provision.NeedsPassword(s), s.FailedStep == provision.StepDNS && strings.Contains(s.FailedError, "already points to"), errs}
+	return web.Render(c, status, retryPage(h.shell(c, i18n.T(c.Request().Context(), "servers.retry.title", i18n.Args{"name": s.Name}), "/servers"), v))
+}
+
+func (h *handler) retryForm(c *echo.Context, s store.Server) error {
 	if s.State != "failed" {
 		return web.Redirect(c, serverHref(s.ID))
 	}
 	return h.renderRetry(c, http.StatusOK, s, nil)
 }
 
-func (h *handler) renderRetry(c *echo.Context, status int, s store.Server, errs map[string]string) error {
+func (h *handler) retry(c *echo.Context, s store.Server) error {
 	ctx := c.Request().Context()
-	v := retryView{S: s, NeedsPassword: provision.NeedsPassword(s), Errs: errs,
-		Conflict: s.FailedStep == provision.StepDNS && strings.Contains(s.FailedError, "already points to")}
-	return web.Render(c, status, retryPage(h.shell(c, i18n.T(ctx, "servers.retry.title", i18n.Args{"name": s.Name}), "/servers"), v))
-}
-
-func (h *handler) retry(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
-	_, err = h.Provision.Retry(c.Request().Context(), s.ID, c.FormValue("root_password"), c.FormValue("overwrite_dns") == "1", web.Actor(c.Request().Context()))
+	_, err := h.Provision.Retry(ctx, s.ID, c.FormValue("root_password"), c.FormValue("overwrite_dns") == "1", web.ActorOf(c))
 	var fe provision.FieldErrors
-	switch {
-	case errors.As(err, &fe):
-		return h.renderRetry(c, http.StatusUnprocessableEntity, s, translate(c, fe))
-	case errors.Is(err, provision.ErrNotAllowed):
-		return web.Redirect(c, serverHref(s.ID))
-	case err != nil:
+	if errors.As(err, &fe) {
+		return h.renderRetry(c, http.StatusUnprocessableEntity, s, translateMsgs(ctx, fe))
+	}
+	if err != nil && !errors.Is(err, provision.ErrNotAllowed) {
 		return err
 	}
 	return web.Redirect(c, serverHref(s.ID))
-}
-
-// translate turns provision.FieldErrors into the texts a page shows.
-func translate(c *echo.Context, fe provision.FieldErrors) map[string]string {
-	ctx := c.Request().Context()
-	out := make(map[string]string, len(fe))
-	for k, m := range fe {
-		out[k] = i18n.T(ctx, m.Key, m.Args)
-	}
-	return out
-}
-
-// ------------------------------------------------------------- retired servers
-
-// operable refuses an action on a server that is retired or being retired:
-// 409, as the page shows no actions for it.
-func (h *handler) operable(next echo.HandlerFunc) echo.HandlerFunc { return h.guard(next, true) }
-
-// notRetired refuses what would show a retired server's old files: the values
-// that masked them are erased, so neither content nor diff can be shown safely.
-func (h *handler) notRetired(next echo.HandlerFunc) echo.HandlerFunc { return h.guard(next, false) }
-
-func (h *handler) guard(next echo.HandlerFunc, retiring bool) echo.HandlerFunc {
-	return func(c *echo.Context) error {
-		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-		if err != nil {
-			return next(c)
-		}
-		s, err := store.GetServer(c.Request().Context(), h.Store.DB.R, id)
-		if errors.Is(err, store.ErrNotFound) {
-			return next(c)
-		}
-		if err != nil {
-			return err
-		}
-		if s.State == "retired" || retiring && s.Retiring() {
-			return echo.NewHTTPError(http.StatusConflict, "the server is retired or being retired")
-		}
-		return next(c)
-	}
 }

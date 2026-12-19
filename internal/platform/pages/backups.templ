@@ -7,17 +7,8 @@ import (
 
 templ backupsPage(s ui.Shell, pages []ui.SettingsPage, v backupsView) {
 	@ui.SettingsLayout(s, pages, "backups") {
-		<div class="set-head">
-			<h2>{ i18n.T(ctx, "settings.backups") }</h2>
-			<p>{ i18n.T(ctx, "settings.backups.note") }</p>
-		</div>
-		if v.Saved {
-			<div class="form">
-				@ui.Alert("pine", "status") {
-					{ i18n.T(ctx, "ui.saved") }
-				}
-			</div>
-		}
+		@setHead(i18n.T(ctx, "settings.backups"), i18n.T(ctx, "settings.backups.note"))
+		@savedAlert(v.Saved, "ui.saved")
 		@ui.SettingsForm(v.Section, v.Values, v.Errs, "/settings/backups")
 		<section class="set-section" aria-labelledby="bk-h">
 			<div class="pc-title">

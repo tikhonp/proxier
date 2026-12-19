@@ -1,67 +1,45 @@
 package pages
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/labstack/echo/v5"
+	"github.com/tikhonp/proxier/internal/modules/servers/country"
 	"github.com/tikhonp/proxier/internal/modules/servers/deploy"
-	"github.com/tikhonp/proxier/internal/modules/servers/finding"
 	"github.com/tikhonp/proxier/internal/modules/servers/manifest"
 	"github.com/tikhonp/proxier/internal/modules/servers/provision"
 	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
-	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-// jobPrefix starts the names of the module's job types.
 const jobPrefix = "servers" + "."
 
-func (h *handler) registerDeploy(r web.Routes) {
-	srv := r.Area(access.Servers)
-	srv.Manage.GET("/servers/:id/redeploy", h.redeployPlan, h.operable)
-	srv.Manage.GET("/servers/:id/upgrade", h.upgradePlan, h.operable)
-	srv.Manage.GET("/servers/:id/params", h.paramsPlan, h.operable)
-	srv.Manage.POST("/servers/:id/plan", h.planPost, h.operable)
-	srv.Manage.POST("/servers/:id/apply", h.applyPost, h.operable)
-	srv.Manage.GET("/servers/:id/rollback", h.rollbackPlan, h.operable)
-	srv.Manage.POST("/servers/:id/restart", h.opRestart, h.operable)
-	srv.Manage.POST("/servers/:id/images", h.opImages, h.operable)
-	srv.Manage.POST("/servers/:id/reboot", h.opReboot, h.operable)
-	srv.Manage.POST("/servers/:id/logs", h.opLogs, h.operable)
-	srv.Manage.GET("/servers/:id/rotate", h.rotatePage, h.operable)
-	srv.Manage.POST("/servers/:id/rotate", h.rotatePost, h.operable)
-	h.registerStack(r)
-	h.registerRollout(r)
-}
+// ---- server page changes & actions ------------------------------------------
 
-// ----------------------------------------------------------- the server page
-
-// changeView fills what the server page shows about changes to a running
-// server: the actions, "update available", the roll back notice and the job of
-// a change in progress (or the one the page was opened for).
 func (h *handler) changeView(ctx context.Context, s store.Server, jobParam int64, v *serverView) error {
 	if h.Deploy == nil || s.Retiring() || s.State == "retired" {
 		return nil
 	}
-	switch s.State {
-	case "active":
-	case "failed":
+	if s.State == "failed" {
 		if ok, err := store.HasUploadedDeployment(ctx, h.Store.DB.R, s.ID); err != nil {
 			return err
 		} else if ok {
-			v.Actions = []ui.Action{h.logsAction(ctx, s)}
+			v.Actions = []ui.Action{{ID: "server.logs", Label: "servers.act.logs", Method: "POST", Href: serverHref(s.ID) + "/logs"}}
 		}
 		return nil
-	default:
+	}
+	if s.State != "active" {
 		return nil
 	}
 	info, err := h.Templates.Get(ctx, s.TemplateID)
@@ -77,18 +55,12 @@ func (h *handler) changeView(ctx context.Context, s store.Server, jobParam int64
 		if d, ok, err := store.LatestDeployment(ctx, h.Store.DB.R, s.ID); err != nil {
 			return err
 		} else if ok {
-			v.Rollback = &rollbackBand{Kind: d.Kind, Error: d.Error}
-			if d.JobID.Valid {
-				v.Rollback.JobHref = "/jobs/" + i64(d.JobID.Int64)
-			}
+			v.Rollback = &rollbackBand{d.Kind, d.Error, pick(d.JobID.Valid, "/jobs/"+i64(d.JobID.Int64), "")}
 		}
 	}
-
 	id := jobParam
 	if id == 0 {
-		list, err := h.Jobs.List(ctx, jobs.Filter{
-			Subject: store.ServerSubject(s.ID), States: []jobs.State{jobs.Queued, jobs.Running, jobs.Interrupted}, Limit: 5,
-		})
+		list, err := h.Jobs.List(ctx, jobs.Filter{Subject: store.ServerSubject(s.ID), States: []jobs.State{jobs.Queued, jobs.Running, jobs.Interrupted}, Limit: 5})
 		if err != nil {
 			return err
 		}
@@ -102,16 +74,11 @@ func (h *handler) changeView(ctx context.Context, s store.Server, jobParam int64
 	if id == 0 {
 		return nil
 	}
-	j, err := h.Jobs.Job(ctx, id)
-	if err != nil || j.Subject != store.ServerSubject(s.ID) || j.Type == provision.JobType || !strings.HasPrefix(j.Type, jobPrefix) {
-		return nil // a stale or foreign id: the page just does not show it
+	if j, err := h.Jobs.Job(ctx, id); err != nil || j.Subject != store.ServerSubject(s.ID) || j.Type == provision.JobType || !strings.HasPrefix(j.Type, jobPrefix) {
+		return nil
 	}
-	v.Change, err = h.jobSide(ctx, id)
+	v.Change, _, err = h.jobSide(ctx, id)
 	return err
-}
-
-func (h *handler) logsAction(ctx context.Context, s store.Server) ui.Action {
-	return ui.Action{ID: "server.logs", Label: "servers.act.logs", Method: "POST", Href: serverHref(s.ID) + "/logs"}
 }
 
 func (h *handler) serverActions(ctx context.Context, s store.Server, canRoll, otherVersions bool, updateTo int) []ui.Action {
@@ -121,38 +88,26 @@ func (h *handler) serverActions(ctx context.Context, s store.Server, canRoll, ot
 		acts = append(acts, ui.Action{ID: "server.rollback", Label: "servers.act.rollback", Method: "GET", Href: href + "/rollback", Kind: ui.Primary})
 	}
 	if otherVersions {
-		label := "servers.act.upgrade"
-		if updateTo > 0 {
-			label = "servers.act.upgrade_available"
-		}
-		acts = append(acts, ui.Action{ID: "server.upgrade", Label: label, Method: "GET", Href: href + "/upgrade"})
+		acts = append(acts, ui.Action{ID: "server.upgrade", Label: pick(updateTo > 0, "servers.act.upgrade_available", "servers.act.upgrade"), Method: "GET", Href: href + "/upgrade"})
 	}
-	acts = append(acts,
-		ui.Action{ID: "server.params", Label: "servers.act.params", Method: "GET", Href: href + "/params"},
-		ui.Action{ID: "server.rotate", Label: "servers.act.rotate", Method: "GET", Href: href + "/rotate"},
-		ui.Action{ID: "server.ip", Label: "servers.act.ip", Method: "GET", Href: href + "/ip"},
-		ui.Action{ID: "server.addresses", Label: "servers.act.addresses", Method: "GET", Href: href + "/addresses"},
-		ui.Action{
-			ID: "server.restart", Label: "servers.act.restart", Method: "POST", Href: href + "/restart",
-			Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "servers.act.restart"), Body: i18n.T(ctx, "servers.restart.body", i18n.Args{"name": s.Name})},
-		},
-		ui.Action{
-			ID: "server.images", Label: "servers.act.images", Method: "POST", Href: href + "/images",
-			Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "servers.act.images"), Body: i18n.T(ctx, "servers.images.body", i18n.Args{"name": s.Name})},
-		},
-		ui.Action{
-			ID: "server.reboot", Label: "servers.act.reboot", Method: "POST", Href: href + "/reboot",
-			Confirm: &ui.Confirm{
-				Strength: 2, Title: i18n.T(ctx, "servers.reboot.title", i18n.Args{"name": s.Name}), Body: i18n.T(ctx, "servers.reboot.body"),
-				Consequences: []string{i18n.T(ctx, "servers.reboot.c1"), i18n.T(ctx, "servers.reboot.c2")},
-			},
-		},
-		h.logsAction(ctx, s),
+	for _, a := range [][2]string{{"params", "servers.act.params"}, {"rotate", "servers.act.rotate"}, {"ip", "servers.act.ip"}, {"addresses", "servers.act.addresses"}} {
+		acts = append(acts, ui.Action{ID: "server." + a[0], Label: a[1], Method: "GET", Href: href + "/" + a[0]})
+	}
+	c1 := func(tk, bk string) *ui.Confirm {
+		return &ui.Confirm{Strength: 1, Title: i18n.T(ctx, tk), Body: i18n.T(ctx, bk, i18n.Args{"name": s.Name})}
+	}
+	return append(acts,
+		ui.Action{ID: "server.restart", Label: "servers.act.restart", Method: "POST", Href: href + "/restart", Confirm: c1("servers.act.restart", "servers.restart.body")},
+		ui.Action{ID: "server.images", Label: "servers.act.images", Method: "POST", Href: href + "/images", Confirm: c1("servers.act.images", "servers.images.body")},
+		ui.Action{ID: "server.reboot", Label: "servers.act.reboot", Method: "POST", Href: href + "/reboot", Confirm: &ui.Confirm{
+			Strength: 2, Title: i18n.T(ctx, "servers.reboot.title", i18n.Args{"name": s.Name}), Body: i18n.T(ctx, "servers.reboot.body"),
+			Consequences: []string{i18n.T(ctx, "servers.reboot.c1"), i18n.T(ctx, "servers.reboot.c2")},
+		}},
+		ui.Action{ID: "server.logs", Label: "servers.act.logs", Method: "POST", Href: href + "/logs"},
 	)
-	return acts
 }
 
-// ------------------------------------------------------------------- plans
+// ---- plans ------------------------------------------------------------------
 
 type endpointChangeView struct {
 	Key, Text string
@@ -160,87 +115,27 @@ type endpointChangeView struct {
 }
 
 type planView struct {
-	S    store.Server
-	Flag string
-	Kind string // redeploy upgrade params rollback
-	// Title and Note head the page.
-	Title, Note string
-	Plan        *deploy.Plan
-	Err         string // translated: the target does not render
-	Summary     []string
-	Diff        ui.DiffView
-	// The target form of an upgrade or a parameter edit.
-	Form     bool
-	Versions []verOption
-	Fields   []paramField
-	Version  int
-	// What the plan found, translated.
-	ParamsAdded, ParamsRemoved, ParamsChanged []string
-	NewGenerated                              []string
-	Endpoints                                 []endpointChangeView
-	Warnings                                  []string
-	Steps                                     []string
-	Missing                                   bool
-	// Apply and Force are the buttons; the plan is applied by the hash it showed.
-	Apply, Force *ui.Action
-	At           string
+	S                        store.Server
+	Kind, Title, Note, Err   string
+	Plan                     *deploy.Plan
+	Summary, Warnings, Steps []string
+	Diff                     ui.DiffView
+	Form, Missing            bool
+	Versions                 []ui.FilterOption
+	Fields                   []paramField
+	Version                  int
+	Endpoints                []endpointChangeView
+	Apply, Force             *ui.Action
 }
 
-// parseTarget reads the target a plan form or an apply posts.
 func parseTarget(c *echo.Context, kind string) deploy.Target {
-	t := deploy.Target{Kind: kind, Params: map[string]string{}}
-	t.Version, _ = strconv.Atoi(c.FormValue("version"))
-	t.Force = c.FormValue("force") == "1"
-	if form, err := c.FormValues(); err == nil {
-		for k, vs := range form {
-			if key, ok := strings.CutPrefix(k, "param."); ok && len(vs) > 0 {
-				t.Params[key] = vs[0]
-			}
-		}
-	}
-	return t
+	return deploy.Target{Kind: pick(kind == "rollback", deploy.KindRedeploy, kind), Version: int(web.FormID(c, "version")), Force: c.FormValue("force") == "1", Params: web.FormPrefixed(c, "param.")}
 }
 
-// activeServer loads a server for a change; anything not active is sent back
-// to its page.
-func (h *handler) activeServer(c *echo.Context) (store.Server, error) {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return s, err
-	}
-	if s.State != "active" || s.Retiring() {
-		return s, echo.NewHTTPError(http.StatusConflict, "the server is not active")
-	}
-	return s, nil
-}
-
-func (h *handler) redeployPlan(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
-	t := deploy.Target{Kind: deploy.KindRedeploy, Force: c.QueryParam("force") == "1"}
-	return h.renderPlan(c, http.StatusOK, s, "redeploy", t, nil)
-}
-
-func (h *handler) paramsPlan(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
-	return h.renderPlan(c, http.StatusOK, s, "params", deploy.Target{Kind: deploy.KindParams}, nil)
-}
-
-func (h *handler) upgradePlan(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
-	ctx := c.Request().Context()
-	t := deploy.Target{Kind: deploy.KindUpgrade}
-	t.Version, _ = strconv.Atoi(c.QueryParam("version"))
+func (h *handler) upgradePlan(c *echo.Context, s store.Server) error {
+	t := deploy.Target{Kind: deploy.KindUpgrade, Version: web.QueryInt(c, "version")}
 	if t.Version == 0 {
-		info, err := h.Templates.Get(ctx, s.TemplateID)
+		info, err := h.Templates.Get(c.Request().Context(), s.TemplateID)
 		if err != nil {
 			return err
 		}
@@ -249,11 +144,7 @@ func (h *handler) upgradePlan(c *echo.Context) error {
 	return h.renderPlan(c, http.StatusOK, s, "upgrade", t, nil)
 }
 
-func (h *handler) rollbackPlan(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) rollbackPlan(c *echo.Context, s store.Server) error {
 	t, err := h.Deploy.RollBack(c.Request().Context(), s.ID)
 	if errors.Is(err, deploy.ErrNoRollBack) {
 		return web.Redirect(c, serverHref(s.ID))
@@ -264,35 +155,20 @@ func (h *handler) rollbackPlan(c *echo.Context) error {
 	return h.renderPlan(c, http.StatusOK, s, "rollback", t, nil)
 }
 
-func (h *handler) planPost(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) planPost(c *echo.Context, s store.Server) error {
 	kind := c.FormValue("kind")
 	if kind != "upgrade" && kind != "params" && kind != "redeploy" && kind != "rollback" {
 		kind = "redeploy"
 	}
-	return h.renderPlan(c, http.StatusOK, s, kind, parseTarget(c, formKind(kind)), nil)
+	return h.renderPlan(c, http.StatusOK, s, kind, parseTarget(c, kind), nil)
 }
 
-// formKind is the deploy kind of a page kind (a roll back is a redeploy).
-func formKind(kind string) string {
-	if kind == "rollback" {
-		return deploy.KindRedeploy
-	}
-	return kind
-}
-
-func (h *handler) applyPost(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) applyPost(c *echo.Context, s store.Server) error {
 	kind := c.FormValue("kind")
-	t := parseTarget(c, formKind(kind))
-	job, err := h.Deploy.Apply(c.Request().Context(), s.ID, t, c.FormValue("hash"), web.Actor(c.Request().Context()))
+	t := parseTarget(c, kind)
+	job, err := h.Deploy.Apply(c.Request().Context(), s.ID, t, c.FormValue("hash"), web.ActorOf(c))
 	var fe deploy.FieldErrors
+	var re *deploy.RenderError
 	switch {
 	case errors.As(err, &fe):
 		return h.renderPlan(c, http.StatusUnprocessableEntity, s, kind, t, fe)
@@ -300,67 +176,38 @@ func (h *handler) applyPost(c *echo.Context) error {
 		return h.renderPlan(c, http.StatusOK, s, kind, t, nil)
 	case errors.Is(err, deploy.ErrNotActive):
 		return web.Redirect(c, serverHref(s.ID))
+	case errors.As(err, &re):
+		return h.renderPlan(c, http.StatusUnprocessableEntity, s, kind, t, nil)
 	case err != nil:
-		var re *deploy.RenderError
-		if errors.As(err, &re) {
-			return h.renderPlan(c, http.StatusUnprocessableEntity, s, kind, t, nil)
-		}
 		return err
 	}
 	return web.Redirect(c, serverHref(s.ID)+"?job="+i64(job))
 }
 
-// renderPlan computes the plan of the target and draws the plan screen.
 func (h *handler) renderPlan(c *echo.Context, status int, s store.Server, kind string, t deploy.Target, refused deploy.FieldErrors) error {
 	ctx := c.Request().Context()
-	loc := i18n.From(ctx)
-	h.noStore(c)
-	v := planView{S: s, Flag: flagOf(s), Kind: kind, At: loc.Clock(h.Deploy.Now())}
-	v.Form = kind == "upgrade" || kind == "params"
-
+	web.NoStore(c)
+	v := planView{S: s, Kind: kind, Form: kind == "upgrade" || kind == "params", Version: cmp.Or(t.Version, s.TemplateVersion)}
 	plan, err := h.Deploy.Plan(ctx, s.ID, t)
 	var re *deploy.RenderError
 	switch {
 	case errors.Is(err, deploy.ErrNotActive):
 		return web.Redirect(c, serverHref(s.ID))
 	case errors.As(err, &re):
-		v.Err = i18n.T(ctx, "servers.plan.render_error", i18n.Args{"error": re.Message})
-		status = http.StatusUnprocessableEntity
+		v.Err, status = i18n.T(ctx, "servers.plan.render_error", i18n.Args{"error": re.Message}), http.StatusUnprocessableEntity
 	case err != nil:
 		return notFound(err)
 	default:
-		v.Plan = &plan
+		v.Plan, v.Version = &plan, plan.ToVersion
 	}
-	version := t.Version
-	if version == 0 {
-		version = s.TemplateVersion
-	}
-	v.Version = version
-	if v.Plan != nil {
-		version = plan.ToVersion
-		v.Version = version
-	}
-	vn := vlabel(version)
-	switch kind {
-	case "upgrade":
-		v.Title = i18n.T(ctx, "servers.plan.upgrade.title", i18n.Args{"name": s.Name, "from": vlabel(s.TemplateVersion), "to": vn})
-	case "params":
-		v.Title = i18n.T(ctx, "servers.plan.params.title", i18n.Args{"name": s.Name})
-	case "rollback":
-		v.Title = i18n.T(ctx, "servers.plan.rollback.title", i18n.Args{"name": s.Name, "to": vn})
-	default:
-		v.Title = i18n.T(ctx, "servers.plan.redeploy.title", i18n.Args{"name": s.Name})
-	}
-	v.Note = i18n.T(ctx, "servers.plan.note", i18n.Args{"name": s.Name, "time": v.At})
-
-	var errs map[string]deploy.Msg
-	if v.Plan != nil {
-		errs = v.Plan.Problems
-	}
-	if refused != nil {
-		errs = refused
-	}
+	tk := cmp.Or(map[string]string{"upgrade": "servers.plan.upgrade.title", "params": "servers.plan.params.title", "rollback": "servers.plan.rollback.title"}[kind], "servers.plan.redeploy.title")
+	v.Title = i18n.T(ctx, tk, i18n.Args{"name": s.Name, "from": vlabel(s.TemplateVersion), "to": vlabel(v.Version)})
+	v.Note = i18n.T(ctx, "servers.plan.note", i18n.Args{"name": s.Name, "time": i18n.From(ctx).Clock(h.Deploy.Now())})
 	if v.Form {
+		errs := refused
+		if errs == nil && v.Plan != nil {
+			errs = v.Plan.Problems
+		}
 		if err := h.planForm(ctx, &v, t, errs); err != nil {
 			return err
 		}
@@ -371,9 +218,6 @@ func (h *handler) renderPlan(c *echo.Context, status int, s store.Server, kind s
 	return web.Render(c, status, planPage(h.shell(c, v.Title, "/servers"), v))
 }
 
-func flagOf(s store.Server) string { return countryFlag(s.Country) }
-
-// planForm builds the version picker and the parameter fields of the target.
 func (h *handler) planForm(ctx context.Context, v *planView, t deploy.Target, errs map[string]deploy.Msg) error {
 	s := v.S
 	if v.Kind == "upgrade" {
@@ -381,36 +225,21 @@ func (h *handler) planForm(ctx context.Context, v *planView, t deploy.Target, er
 		if err != nil {
 			return err
 		}
-		for _, ver := range vers {
-			label := vlabel(ver.Number)
-			if ver.Default {
-				label += " · " + i18n.T(ctx, "servers.new.default")
-			}
-			if ver.Number == s.TemplateVersion {
-				label += " · " + i18n.T(ctx, "servers.plan.current")
-			}
-			v.Versions = append(v.Versions, verOption{Number: ver.Number, Label: label, Selected: ver.Number == v.Version})
-		}
+		v.Versions = versionOptions(ctx, vers, s.TemplateVersion)
 	}
-	ver, err := h.Templates.Version(ctx, s.TemplateID, v.Version)
-	if err != nil {
-		return notFound(err)
+	m, err := h.loadManifest(ctx, s.TemplateID, v.Version)
+	if err != nil || m == nil {
+		return err
 	}
-	m, fs := manifest.Parse(ver.Files[manifest.Name])
-	if m == nil || !(finding.Report{Findings: fs}).OK() {
-		return nil
-	}
-	stored := store.ParseParams(s.Params)
-	secret, err := sealed.OpenParams(h.Vault, s.ID, s.ParamsSecret)
-	if err != nil {
+	stored, secret, err := store.ParseParams(s.Params), map[string]string(nil), error(nil)
+	if secret, err = sealed.OpenParams(h.Vault, s.ID, s.ParamsSecret); err != nil {
 		return err
 	}
 	for _, p := range m.Parameters {
-		pf := paramField{Name: "param." + p.Key, Label: p.Label, Type: p.Type, Help: p.Help, Required: p.Required, Secret: p.Secret, Options: p.Options}
+		pf := paramFieldFrom("param."+p.Key, p)
 		given, wasGiven := t.Params[p.Key]
 		switch {
 		case p.Secret:
-			// A secret is never sent back to the page; blank keeps it.
 			if _, has := secret[p.Key]; has {
 				pf.Help = i18n.T(ctx, "servers.plan.secret_kept")
 			}
@@ -429,215 +258,498 @@ func (h *handler) planForm(ctx context.Context, v *planView, t deploy.Target, er
 	return nil
 }
 
-// fillPlan translates a plan into what the screen lists.
 func (h *handler) fillPlan(ctx context.Context, v *planView, t deploy.Target) {
-	p := v.Plan
-	loc := i18n.From(ctx)
-	var added, changed, removed int
-	v.Diff = ui.DiffView{}
+	p, loc := v.Plan, i18n.From(ctx)
+	var added, removed int
 	for _, f := range p.Files {
-		switch f.Change {
-		case "added":
-			added++
-		case "changed":
-			changed++
-		case "removed":
-			removed++
-		}
+		added, removed = added+pick(f.Change == "added", 1, 0), removed+pick(f.Change == "removed", 1, 0)
 		df := ui.DiffFile{Path: f.Path, Change: f.Change, Hunks: ui.ParseUnified(f.Diff)}
-		switch {
-		case f.SecretOnly:
+		if f.SecretOnly {
 			df.Note = i18n.T(ctx, "servers.plan.secret_only")
-		case f.Change == "changed" && f.ModeFrom != f.ModeTo:
+		} else if f.Change == "changed" && f.ModeFrom != f.ModeTo {
 			df.Note = i18n.T(ctx, "servers.plan.mode", i18n.Args{"from": fmt.Sprintf("%04o", f.ModeFrom), "to": fmt.Sprintf("%04o", f.ModeTo)})
 		}
 		v.Diff.Files = append(v.Diff.Files, df)
 	}
-	if n := len(p.Files); n > 0 {
-		v.Summary = append(v.Summary, loc.N("servers.plan.sum.files", int64(n)))
-	}
-	if added > 0 {
-		v.Summary = append(v.Summary, loc.N("servers.plan.sum.added", int64(added)))
-	}
-	if removed > 0 {
-		v.Summary = append(v.Summary, loc.N("servers.plan.sum.removed", int64(removed)))
-	}
-	if n := len(p.NewGenerated); n > 0 {
-		v.Summary = append(v.Summary, loc.N("servers.plan.sum.generated", int64(n)))
-	}
-	for _, e := range p.Endpoints {
-		if e.URIChanged {
-			v.Summary = append(v.Summary, i18n.T(ctx, "servers.plan.sum.uri"))
-			break
+	for _, s := range []struct {
+		k string
+		n int
+	}{{"servers.plan.sum.files", len(p.Files)}, {"servers.plan.sum.added", added}, {"servers.plan.sum.removed", removed}, {"servers.plan.sum.generated", len(p.NewGenerated)}} {
+		if s.n > 0 {
+			v.Summary = append(v.Summary, loc.N(s.k, int64(s.n)))
 		}
+	}
+	uriChanged := false
+	for _, e := range p.Endpoints {
+		key, warn := "servers.plan.ep.changed", false
+		switch {
+		case e.Change == "removed":
+			key, warn = "servers.plan.ep.removed", true
+		case e.Change == "added":
+			key = "servers.plan.ep.added"
+		case e.URIChanged:
+			key, warn = "servers.plan.ep.uri", true
+		}
+		uriChanged = uriChanged || e.URIChanged
+		v.Endpoints = append(v.Endpoints, endpointChangeView{e.Key, i18n.T(ctx, key, i18n.Args{"key": e.Key}), warn})
+	}
+	if uriChanged {
+		v.Summary = append(v.Summary, i18n.T(ctx, "servers.plan.sum.uri"))
 	}
 	if p.Force && p.UploadCount > 0 {
 		v.Summary = append(v.Summary, loc.N("servers.plan.sum.forced", int64(p.UploadCount)))
-	}
-	_ = changed
-
-	v.ParamsAdded, v.ParamsRemoved, v.ParamsChanged = p.ParamsAdded, p.ParamsRemoved, p.ParamsChanged
-	v.NewGenerated = p.NewGenerated
-	for _, e := range p.Endpoints {
-		ev := endpointChangeView{Key: e.Key}
-		switch {
-		case e.Change == "removed":
-			ev.Text, ev.Warn = i18n.T(ctx, "servers.plan.ep.removed", i18n.Args{"key": e.Key}), true
-		case e.Change == "added":
-			ev.Text = i18n.T(ctx, "servers.plan.ep.added", i18n.Args{"key": e.Key})
-		case e.URIChanged:
-			ev.Text, ev.Warn = i18n.T(ctx, "servers.plan.ep.uri", i18n.Args{"key": e.Key}), true
-		default:
-			ev.Text = i18n.T(ctx, "servers.plan.ep.changed", i18n.Args{"key": e.Key})
-		}
-		v.Endpoints = append(v.Endpoints, ev)
 	}
 	for _, w := range p.Warnings {
 		v.Warnings = append(v.Warnings, i18n.T(ctx, w.Key, w.Args))
 	}
 	for _, st := range p.Steps {
-		text := i18n.T(ctx, "job.servers.deploy.step."+st)
-		if st == "upload-files" {
-			text = loc.N("servers.plan.step.upload", int64(p.UploadCount))
-		}
-		v.Steps = append(v.Steps, text)
+		v.Steps = append(v.Steps, pick(st == "upload-files", loc.N("servers.plan.step.upload", int64(p.UploadCount)), i18n.T(ctx, "job.servers.deploy.step."+st)))
 	}
-	v.Missing = len(p.MissingParams) > 0 || len(p.Problems) > 0
-
-	fields := map[string]string{
-		"kind": v.Kind, "version": strconv.Itoa(p.ToVersion), "hash": p.Hash,
+	if v.Missing = len(p.MissingParams) > 0 || len(p.Problems) > 0; v.Missing {
+		return
 	}
+	fields, href := map[string]string{"kind": v.Kind, "version": itoa(p.ToVersion), "hash": p.Hash}, serverHref(v.S.ID)+"/apply"
 	for k, val := range t.Params {
 		fields["param."+k] = val
 	}
-	href := serverHref(v.S.ID) + "/apply"
-	switch {
-	case v.Missing:
-		// The form above asks first.
-	case p.Empty:
-		forced := map[string]string{}
-		for k, val := range fields {
-			forced[k] = val
-		}
-		forced["force"] = "1"
-		forced["hash"] = ""
+	if p.Empty {
+		fields["force"], fields["hash"] = "1", ""
 		v.Force = &ui.Action{
-			ID: "server.force", Label: "servers.plan.force", Method: "POST", Href: href, Fields: forced,
+			ID: "server.force", Label: "servers.plan.force", Method: "POST", Href: href, Fields: fields,
 			Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "servers.plan.force"), Body: i18n.T(ctx, "servers.plan.force.body", i18n.Args{"name": v.S.Name})},
 		}
-	default:
-		if p.Force {
-			fields["force"] = "1"
+		return
+	}
+	if p.Force {
+		fields["force"] = "1"
+	}
+	v.Apply = &ui.Action{ID: "server.apply", Label: "servers.plan.apply." + v.Kind, Method: "POST", Href: href, Fields: fields, Kind: ui.Primary, Key: "a"}
+}
+
+// ---- operations & rotation --------------------------------------------------
+
+func (h *handler) opHandler(run func(context.Context, int64, string) (int64, error)) func(*echo.Context, store.Server) error {
+	return func(c *echo.Context, s store.Server) error {
+		job, err := run(c.Request().Context(), s.ID, web.ActorOf(c))
+		if err != nil {
+			return notFound(web.StatusError(err, http.StatusConflict, deploy.ErrNotActive, deploy.ErrNotAllowed))
 		}
-		v.Apply = &ui.Action{ID: "server.apply", Label: "servers.plan.apply." + v.Kind, Method: "POST", Href: href, Fields: fields, Kind: ui.Primary, Key: "a"}
+		return web.Redirect(c, serverHref(s.ID)+"?job="+i64(job))
 	}
 }
 
-// noStore keeps a page that may carry secret values out of caches.
-func (h *handler) noStore(c *echo.Context) {
-	c.Response().Header().Set("Cache-Control", "no-store")
-}
-
-// -------------------------------------------------------------- operations
-
-func (h *handler) op(c *echo.Context, run func(ctx context.Context, id int64) (int64, error)) error {
-	s, err := h.loadServer(c)
+func (h *handler) opLogs(c *echo.Context, s store.Server) error {
+	job, err := h.Deploy.ContainerLogs(c.Request().Context(), s.ID, web.ActorOf(c))
 	if err != nil {
-		return err
-	}
-	job, err := run(c.Request().Context(), s.ID)
-	switch {
-	case errors.Is(err, deploy.ErrNotActive), errors.Is(err, deploy.ErrNotAllowed):
-		return echo.NewHTTPError(http.StatusConflict, err.Error())
-	case err != nil:
-		return notFound(err)
-	}
-	return web.Redirect(c, serverHref(s.ID)+"?job="+i64(job))
-}
-
-func (h *handler) opRestart(c *echo.Context) error {
-	return h.op(c, func(ctx context.Context, id int64) (int64, error) { return h.Deploy.Restart(ctx, id, web.Actor(ctx)) })
-}
-
-func (h *handler) opImages(c *echo.Context) error {
-	return h.op(c, func(ctx context.Context, id int64) (int64, error) {
-		return h.Deploy.UpdateImages(ctx, id, web.Actor(ctx))
-	})
-}
-
-func (h *handler) opReboot(c *echo.Context) error {
-	return h.op(c, func(ctx context.Context, id int64) (int64, error) { return h.Deploy.Reboot(ctx, id, web.Actor(ctx)) })
-}
-
-// opLogs opens the job page: the logs are the job's log.
-func (h *handler) opLogs(c *echo.Context) error {
-	s, err := h.loadServer(c)
-	if err != nil {
-		return err
-	}
-	job, err := h.Deploy.ContainerLogs(c.Request().Context(), s.ID, web.Actor(c.Request().Context()))
-	switch {
-	case errors.Is(err, deploy.ErrNotAllowed):
-		return echo.NewHTTPError(http.StatusConflict, "the server has no stack")
-	case err != nil:
-		return notFound(err)
+		return notFound(web.StatusError(err, http.StatusConflict, deploy.ErrNotAllowed))
 	}
 	return web.Redirect(c, "/jobs/"+i64(job))
 }
 
-// ---------------------------------------------------------------- rotation
-
 type rotateView struct {
-	S        store.Server
-	Flag     string
-	Keys     []string
-	Usage    string
-	Warning  string
-	Rotate   ui.Action
-	Disabled bool
+	S              store.Server
+	Keys           []string
+	Usage, Warning string
+	Rotate         ui.Action
+	Disabled       bool
 }
 
-func (h *handler) rotatePage(c *echo.Context) error {
-	s, err := h.activeServer(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) rotatePage(c *echo.Context, s store.Server) error {
 	ctx := c.Request().Context()
 	keys, err := h.Deploy.RotatableKeys(ctx, s.ID)
 	if err != nil {
 		return err
 	}
-	v := rotateView{S: s, Flag: flagOf(s), Keys: keys, Disabled: len(keys) == 0}
-	v.Usage = i18n.T(ctx, "servers.rotate.usage_none")
-	if h.Usage != nil {
-		if u := h.Usage(); u != nil {
-			subs, links, err := u.Usage(ctx, s.ID)
-			if err != nil {
-				return err
-			}
-			if links > 0 || len(subs) > 0 {
-				v.Usage = i18n.T(ctx, "servers.rotate.usage", i18n.Args{"links": links, "subs": len(subs)})
-			}
-		}
+	v := rotateView{
+		S: s, Keys: keys, Disabled: len(keys) == 0,
+		Usage: i18n.T(ctx, "servers.rotate.usage_none"), Warning: i18n.T(ctx, "servers.rotate.warning"),
+		Rotate: ui.Action{ID: "server.rotate.start", Label: "servers.rotate.start", Method: "POST", Href: serverHref(s.ID) + "/rotate", Kind: ui.Primary},
 	}
-	v.Warning = i18n.T(ctx, "servers.rotate.warning")
-	v.Rotate = ui.Action{ID: "server.rotate.start", Label: "servers.rotate.start", Method: "POST", Href: serverHref(s.ID) + "/rotate", Kind: ui.Primary}
+	if subs, links, ok, err := h.usage(ctx, s.ID); err != nil {
+		return err
+	} else if ok && (links > 0 || len(subs) > 0) {
+		v.Usage = i18n.T(ctx, "servers.rotate.usage", i18n.Args{"links": links, "subs": len(subs)})
+	}
 	return web.Render(c, http.StatusOK, rotatePageView(h.shell(c, i18n.T(ctx, "servers.rotate.title", i18n.Args{"name": s.Name}), "/servers"), v))
 }
 
-func (h *handler) rotatePost(c *echo.Context) error {
-	s, err := h.activeServer(c)
+func (h *handler) rotatePost(c *echo.Context, s store.Server) error {
+	job, err := h.Deploy.Rotate(c.Request().Context(), s.ID, web.ActorOf(c))
 	if err != nil {
-		return err
+		return notFound(web.StatusError(err, http.StatusConflict, deploy.ErrNothingToRotate, deploy.ErrNotActive))
 	}
-	job, err := h.Deploy.Rotate(c.Request().Context(), s.ID, web.Actor(c.Request().Context()))
+	return web.Redirect(c, serverHref(s.ID)+"?job="+i64(job))
+}
+
+// ---- rollout ----------------------------------------------------------------
+
+type rolloutPlanItem struct {
+	ID                                         int64
+	Name, Flag, From, To, Files, Skip, Problem string
+	Fields                                     []paramField
+}
+
+type rolloutPlanView struct {
+	Items     []rolloutPlanItem
+	ServerIDs []int64
+	To        int
+	CanStart  bool
+	Err       string
+}
+
+func rolloutParams(c *echo.Context) map[int64]map[string]string {
+	out := map[int64]map[string]string{}
+	for rest, val := range web.FormPrefixed(c, "param.") {
+		idStr, key, ok := strings.Cut(rest, ".")
+		if id, err := strconv.ParseInt(idStr, 10, 64); ok && err == nil {
+			if out[id] == nil {
+				out[id] = map[string]string{}
+			}
+			out[id][key] = val
+		}
+	}
+	return out
+}
+
+func (h *handler) renderRolloutPlan(c *echo.Context, status int, refused deploy.FieldErrors) error {
+	ctx := c.Request().Context()
+	web.NoStore(c)
+	ids, params := web.FormIDs(c, "server"), rolloutParams(c)
+	items, err := h.Deploy.PlanRolloutWith(ctx, ids, params)
+	v := rolloutPlanView{ServerIDs: ids}
 	switch {
-	case errors.Is(err, deploy.ErrNothingToRotate):
-		return echo.NewHTTPError(http.StatusConflict, "the template has no rotatable value")
-	case errors.Is(err, deploy.ErrNotActive):
-		return echo.NewHTTPError(http.StatusConflict, err.Error())
+	case errors.Is(err, deploy.ErrMixedTemplates):
+		v.Err = i18n.T(ctx, "servers.rollout.err.mixed")
+	case errors.Is(err, deploy.ErrNothingToRoll):
+		v.Err = i18n.T(ctx, "servers.rollout.err.none")
 	case err != nil:
 		return notFound(err)
 	}
-	return web.Redirect(c, serverHref(s.ID)+"?job="+i64(job))
+	byID, err := h.serverMap(ctx)
+	if err != nil {
+		return err
+	}
+	pDefs := map[string]manifest.Parameter{}
+	if len(items) > 0 {
+		v.To = items[0].To
+		if man, _ := h.loadManifest(ctx, byID[items[0].ServerID].TemplateID, items[0].To); man != nil {
+			for _, p := range man.Parameters {
+				pDefs[p.Key] = p
+			}
+		}
+	}
+	v.CanStart = len(items) > 0
+	runnable := 0
+	for _, it := range items {
+		row := rolloutPlanItem{ID: it.ServerID, Name: it.Name, Flag: country.Flag(byID[it.ServerID].Country), From: vlabel(it.From), To: vlabel(it.To), Problem: it.Problem}
+		switch {
+		case it.Skip != "":
+			row.Skip = i18n.T(ctx, it.Skip)
+		case it.Problem != "":
+			v.CanStart = false
+		default:
+			runnable++
+			row.Files = i18n.From(ctx).N("servers.plan.sum.files", int64(it.FilesChanged))
+			for _, key := range it.MissingParams {
+				name := "param." + i64(it.ServerID) + "." + key
+				pf := paramField{Name: name, Label: key}
+				if p, ok := pDefs[key]; ok {
+					pf = paramFieldFrom(name, p)
+				}
+				if !pf.Secret {
+					pf.Value = params[it.ServerID][key]
+				}
+				if msg, ok := refused["server."+i64(it.ServerID)+".param."+key]; ok {
+					pf.Err = i18n.T(ctx, msg.Key, msg.Args)
+				}
+				row.Fields = append(row.Fields, pf)
+			}
+			v.CanStart = v.CanStart && len(it.MissingParams) == 0
+		}
+		v.Items = append(v.Items, row)
+	}
+	v.CanStart = v.CanStart && runnable > 0
+	return web.Render(c, status, rolloutPlanPage(h.shell(c, i18n.T(ctx, "servers.rollout.plan.title", i18n.Args{"n": len(items), "to": vlabel(v.To)}), "/servers"), v))
+}
+
+func (h *handler) rolloutStart(c *echo.Context) error {
+	id, err := h.Deploy.StartRollout(c.Request().Context(), web.FormIDs(c, "server"), rolloutParams(c), web.ActorOf(c))
+	var fe deploy.FieldErrors
+	switch {
+	case errors.As(err, &fe):
+		return h.renderRolloutPlan(c, http.StatusUnprocessableEntity, fe)
+	case errors.Is(err, deploy.ErrMixedTemplates), errors.Is(err, deploy.ErrNothingToRoll), errors.Is(err, deploy.ErrRolloutProblem):
+		return h.renderRolloutPlan(c, http.StatusUnprocessableEntity, nil)
+	case err != nil:
+		return notFound(err)
+	}
+	return web.Redirect(c, "/servers/rollouts/"+i64(id))
+}
+
+type rolloutRow struct {
+	Position                                             int
+	Name, Flag, Href, JobHref, Kind, Word, Version, Step string
+	Current, Error                                       bool
+}
+
+type rolloutView struct {
+	ID                                               int64
+	Title, Note, Kind, Word, PollHref, Summary, Done string
+	Rows                                             []rolloutRow
+	Stop                                             *ui.Action
+}
+
+var (
+	rolloutKinds     = map[string]string{"running": "running", "done": "ok", "stopped": "broken", "cancelled": "off"}
+	rolloutItemKinds = map[string]string{"waiting": "unknown", "running": "running", "done": "ok", "failed": "broken", "skipped": "off"}
+)
+
+func (h *handler) rolloutPage(c *echo.Context) error {
+	id, err := web.ParamID(c, "id")
+	if err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	ro, err := store.GetRollout(ctx, h.Store.DB.R, id)
+	if err != nil {
+		return notFound(err)
+	}
+	items, err := store.RolloutItems(ctx, h.Store.DB.R, id)
+	if err != nil {
+		return err
+	}
+	byID, err := h.serverMap(ctx)
+	if err != nil {
+		return err
+	}
+	v := rolloutView{
+		ID: id, Title: i18n.T(ctx, "servers.rollout.title", i18n.Args{"to": vlabel(ro.ToVersion)}),
+		Word: i18n.T(ctx, "servers.rollout.state."+ro.State), Kind: rolloutKinds[ro.State], Note: i18n.T(ctx, "servers.rollout.note"),
+		PollHref: pick(ro.State == "running" || ro.FinishedAt.IsZero(), "/servers/rollouts/"+i64(id), ""),
+	}
+	counts, prevName := map[string]int{}, ""
+	for _, it := range items {
+		counts[it.State]++
+		srv, ok := byID[it.ServerID]
+		if !ok {
+			return echo.ErrNotFound
+		}
+		row := rolloutRow{
+			Position: it.Position, Name: srv.Name, Flag: country.Flag(srv.Country), Href: serverHref(srv.ID),
+			JobHref: pick(it.JobID.Valid, "/jobs/"+i64(it.JobID.Int64), ""),
+			Kind:    rolloutItemKinds[it.State], Word: i18n.T(ctx, "servers.rollout.item."+it.State),
+			Version: vlabel(it.FromVersion) + " → " + vlabel(ro.ToVersion), Current: it.State == "running", Error: it.State == "failed",
+		}
+		switch it.State {
+		case "waiting":
+			row.Step = pick(ro.State == "running" && prevName != "", i18n.T(ctx, "servers.rollout.waits", i18n.Args{"name": prevName}), i18n.T(ctx, "servers.rollout.not_started"))
+		case "skipped":
+			row.Step = i18n.T(ctx, it.Error)
+		case "failed":
+			row.Step = it.Error
+		case "done":
+			row.Step = i18n.T(ctx, "servers.rollout.done_step")
+		case "running":
+			if it.JobID.Valid {
+				if steps, err := h.Jobs.Steps(ctx, it.JobID.Int64); err == nil {
+					for _, st := range steps {
+						if st.State == string(jobs.Running) {
+							row.Step = i18n.T(ctx, "job.servers.deploy.step."+st.Name)
+						}
+					}
+				}
+			}
+		}
+		prevName, v.Rows = srv.Name, append(v.Rows, row)
+	}
+	sort.SliceStable(v.Rows, func(i, j int) bool { return v.Rows[i].Position < v.Rows[j].Position })
+	v.Summary = i18n.T(ctx, "servers.rollout.summary", i18n.Args{"done": counts["done"], "failed": counts["failed"], "waiting": counts["waiting"], "skipped": counts["skipped"]})
+	if !ro.FinishedAt.IsZero() {
+		v.Done = i18n.T(ctx, "servers.rollout.finished_at", i18n.Args{"time": i18n.From(ctx).Time(ro.FinishedAt.Time)})
+	}
+	if ro.State == "running" {
+		v.Stop = &ui.Action{
+			ID: "rollout.stop", Label: "servers.rollout.stop", Method: "POST", Href: "/servers/rollouts/" + i64(id) + "/stop",
+			Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "servers.rollout.stop"), Body: i18n.T(ctx, "servers.rollout.stop.body")},
+		}
+	}
+	return web.Render(c, http.StatusOK, rolloutProgressPage(h.shell(c, v.Title, "/servers"), v))
+}
+
+func (h *handler) rolloutStop(c *echo.Context) error {
+	id, err := web.ParamID(c, "id")
+	if err != nil {
+		return err
+	}
+	if err := h.Deploy.StopRollout(c.Request().Context(), id, web.ActorOf(c)); err != nil && !errors.Is(err, deploy.ErrNotAllowed) {
+		return notFound(err)
+	}
+	return web.Redirect(c, "/servers/rollouts/"+i64(id))
+}
+
+// ---- stack tab & diff -------------------------------------------------------
+
+type stackDeployment struct {
+	Time, Kind, Result, Version, State, JobHref, DiffHref, Error string
+	Current                                                      bool
+}
+
+type stackView struct {
+	serverView
+	Dep                           *store.Deployment
+	DepNote, Selected, RevealHref string
+	Files                         []ui.TreeRow
+	Secrets                       map[string]bool
+	Code                          []ui.CodeLine
+	Masked, CanRoll               bool
+	History                       []stackDeployment
+}
+
+func (h *handler) openDeployedFiles(ctx context.Context, depID int64, mask *deploy.Masker) (map[string][]byte, error) {
+	rows, err := store.DeployedFiles(ctx, h.Store.DB.R, depID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]byte, len(rows))
+	for _, f := range rows {
+		b, err := sealed.OpenFile(h.Vault, depID, f.Path, f.Content)
+		if err != nil {
+			return nil, err
+		}
+		if mask != nil {
+			b = mask.Apply(b)
+		}
+		out[f.Path] = b
+	}
+	return out, nil
+}
+
+func (h *handler) loadDeployment(c *echo.Context, s store.Server) (store.Deployment, error) {
+	depID, err := web.ParamID(c, "deployment")
+	if err != nil {
+		return store.Deployment{}, err
+	}
+	dep, err := store.GetDeployment(c.Request().Context(), h.Store.DB.R, depID)
+	if err != nil || dep.ServerID != s.ID {
+		return store.Deployment{}, echo.ErrNotFound
+	}
+	return dep, nil
+}
+
+func (h *handler) stackTab(c *echo.Context, s store.Server) error {
+	if s.State == "provisioning" {
+		return web.Redirect(c, serverHref(s.ID))
+	}
+	ctx := c.Request().Context()
+	loc := i18n.From(ctx)
+	web.NoStore(c)
+	v := stackView{serverView: h.headView(ctx, s), Secrets: map[string]bool{}}
+	cur, ok, err := store.CurrentDeployment(ctx, h.Store.DB.R, s.ID)
+	if err != nil {
+		return err
+	}
+	if ok && s.State != "retired" {
+		v.Dep = &cur
+		v.DepNote = i18n.T(ctx, "servers.stack.deployed", i18n.Args{"time": loc.Time(cur.StartedAt.Time), "version": vlabel(cur.TemplateVersion), "kind": i18n.T(ctx, "servers.dep.kind."+cur.Kind)})
+		secrets, err := h.Deploy.StoredSecrets(ctx, s, &cur)
+		if err != nil {
+			return err
+		}
+		mask := deploy.Mask(secrets)
+		contents, err := h.openDeployedFiles(ctx, cur.ID, nil)
+		if err != nil {
+			return err
+		}
+		paths := make([]string, 0, len(contents))
+		for p, b := range contents {
+			v.Secrets[p], paths = string(mask.Apply(b)) != string(b), append(paths, p)
+		}
+		v.Files, v.Selected = ui.TreeRows(paths), c.QueryParam("file")
+		if _, exists := contents[v.Selected]; !exists {
+			v.Selected = firstFile(v.Files)
+		}
+		if v.Selected != "" {
+			v.Code, v.Masked = ui.Highlight(v.Selected, mask.Apply(contents[v.Selected])), v.Secrets[v.Selected]
+			v.RevealHref = pick(v.Masked, serverHref(s.ID)+"/stack/files/"+i64(cur.ID)+"/"+v.Selected, "")
+		}
+	}
+	deps, err := store.Deployments(ctx, h.Store.DB.R, s.ID)
+	if err != nil {
+		return err
+	}
+	v.CanRoll = h.Deploy != nil && s.State == "active" && !s.Retiring() && h.Deploy.CanRollBack(ctx, s.ID)
+	for _, d := range deps {
+		stateKey := cmp.Or(map[string]string{"succeeded": "servers.dep.state.succeeded", "failed": "servers.dep.state.failed"}[d.State], "servers.dep.state.running")
+		row := stackDeployment{
+			Time: loc.Time(d.StartedAt.Time), Kind: i18n.T(ctx, "servers.dep.kind."+d.Kind),
+			Result: i18n.T(ctx, stateKey), Version: vlabel(d.TemplateVersion), State: d.State,
+			Current: ok && d.ID == cur.ID, Error: d.Error, JobHref: pick(d.JobID.Valid, "/jobs/"+i64(d.JobID.Int64), ""),
+		}
+		if d.Uploaded {
+			row.Result += " · " + loc.N("servers.dep.files", int64(d.FilesChanged))
+			if _, has, err := store.PreviousUploading(ctx, h.Store.DB.R, s.ID, d.ID); err != nil {
+				return err
+			} else if has && d.State == "succeeded" && s.State != "retired" {
+				row.DiffHref = serverHref(s.ID) + "/stack/diff/" + i64(d.ID)
+			}
+		}
+		v.History = append(v.History, row)
+	}
+	return web.Render(c, http.StatusOK, stackPage(h.shell(c, i18n.T(ctx, "servers.stack.title", i18n.Args{"name": s.Name}), "/servers"), v))
+}
+
+func (h *handler) stackFile(c *echo.Context, s store.Server) error {
+	dep, err := h.loadDeployment(c, s)
+	if err != nil {
+		return err
+	}
+	p := strings.TrimPrefix(c.Param("*"), "/")
+	files, err := h.openDeployedFiles(c.Request().Context(), dep.ID, nil)
+	if err != nil {
+		return err
+	}
+	b, ok := files[p]
+	if !ok {
+		return echo.ErrNotFound
+	}
+	web.NoStore(c)
+	return web.Render(c, http.StatusOK, stackCode(p, ui.Highlight(p, b), false, ""))
+}
+
+type stackDiffView struct {
+	serverView
+	Dep, Prev store.Deployment
+	From, To  string
+	Diff      ui.DiffView
+}
+
+func (h *handler) stackDiff(c *echo.Context, s store.Server) error {
+	dep, err := h.loadDeployment(c, s)
+	if err != nil || !dep.Uploaded {
+		return cmp.Or[error](err, echo.ErrNotFound)
+	}
+	ctx := c.Request().Context()
+	prev, ok, err := store.PreviousUploading(ctx, h.Store.DB.R, s.ID, dep.ID)
+	if err != nil || !ok {
+		return cmp.Or[error](err, echo.ErrNotFound)
+	}
+	web.NoStore(c)
+	oldMask, newMask, err := h.Deploy.DiffMaskers(ctx, s, prev, dep)
+	if err != nil {
+		return err
+	}
+	a, err := h.openDeployedFiles(ctx, prev.ID, &oldMask)
+	if err != nil {
+		return err
+	}
+	b, err := h.openDeployedFiles(ctx, dep.ID, &newMask)
+	if err != nil {
+		return err
+	}
+	dv, _ := buildDiffView(ctx, a, b, c.QueryParam("view") == "split")
+	label := func(d store.Deployment) string {
+		return i18n.T(ctx, "servers.dep.kind."+d.Kind) + " " + vlabel(d.TemplateVersion)
+	}
+	v := stackDiffView{h.headView(ctx, s), dep, prev, label(prev), label(dep), dv}
+	return web.Render(c, http.StatusOK, stackDiffPage(h.shell(c, i18n.T(ctx, "servers.stack.diff.title", i18n.Args{"name": s.Name}), "/servers"), v))
 }

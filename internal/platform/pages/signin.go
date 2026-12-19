@@ -15,12 +15,8 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-// maxPasskeyBody bounds a passkey answer read into memory; a real one is a
-// few kilobytes.
 const maxPasskeyBody = 64 << 10
 
-// passkeysOffered: the sign-in page loads the passkey script only once a
-// passkey exists, so nothing changes for members who never added one.
 func (h *handler) passkeysOffered(ctx context.Context) (bool, error) {
 	if !h.Auth.PasskeysOn() {
 		return false, nil
@@ -52,10 +48,8 @@ func (h *handler) loginPage(c *echo.Context) error {
 func lockedMinutes(l *auth.LockedError) int { return max(int(math.Ceil(l.For.Minutes())), 1) }
 
 func (h *handler) login(c *echo.Context) error {
-	username, password := c.FormValue("username"), c.FormValue("password")
-	next := web.SafeNext(c.FormValue("next"))
+	username, password, next := c.FormValue("username"), c.FormValue("password"), web.SafeNext(c.FormValue("next"))
 	res, err := h.Auth.SignIn(c.Request().Context(), username, password, c.RealIP(), c.Request().UserAgent())
-
 	var locked *auth.LockedError
 	switch {
 	case errors.As(err, &locked):
@@ -67,14 +61,13 @@ func (h *handler) login(c *echo.Context) error {
 	case res.Pending != "":
 		return web.Render(c, http.StatusOK, ui.SignInCode(ui.SignInView{Next: next, Pending: res.Pending}))
 	}
-	web.SetSessionCookie(c, h.cookieSecure(), res.Session)
+	web.SetSessionCookie(c, h.secure, res.Session)
 	return web.Redirect(c, next)
 }
 
 func (h *handler) loginCode(c *echo.Context) error {
 	pending, next := c.FormValue("pending"), web.SafeNext(c.FormValue("next"))
 	res, err := h.Auth.SignInCode(c.Request().Context(), pending, c.FormValue("code"), c.RealIP(), c.Request().UserAgent())
-
 	var locked *auth.LockedError
 	switch {
 	case errors.As(err, &locked):
@@ -86,28 +79,22 @@ func (h *handler) loginCode(c *echo.Context) error {
 	case err != nil:
 		return err
 	}
-	web.SetSessionCookie(c, h.cookieSecure(), res.Session)
+	web.SetSessionCookie(c, h.secure, res.Session)
 	return web.Redirect(c, next)
 }
 
-// passkeyError is the JSON answer of a refused passkey request; the script
-// shows Error.
 func passkeyError(c *echo.Context, status int, key string, args ...i18n.Args) error {
 	return c.JSON(status, map[string]string{"error": i18n.T(c.Request().Context(), key, args...)})
 }
 
 func (h *handler) loginPasskeyOptions(c *echo.Context) error {
 	opts, token, err := h.Auth.BeginPasskeySignIn()
-	if errors.Is(err, auth.ErrPasskeysOff) {
-		return echo.ErrNotFound
-	}
 	if err != nil {
-		return err
+		return web.NotFound(err, auth.ErrPasskeysOff)
 	}
 	return c.JSON(http.StatusOK, map[string]any{"token": token, "options": json.RawMessage(opts)})
 }
 
-// passkeyAnswer is what the script posts back after the browser's prompt.
 type passkeyAnswer struct {
 	Token      string          `json:"token"`
 	Next       string          `json:"next"`
@@ -134,21 +121,20 @@ func (h *handler) loginPasskey(c *echo.Context) error {
 		return passkeyError(c, http.StatusConflict, "auth.passkey.expired")
 	case errors.Is(err, auth.ErrPasskeyRejected):
 		return passkeyError(c, http.StatusUnauthorized, "auth.passkey.rejected")
-	case errors.Is(err, auth.ErrPasskeysOff):
-		return echo.ErrNotFound
 	case err != nil:
-		return err
+		return web.NotFound(err, auth.ErrPasskeysOff)
 	}
-	web.SetSessionCookie(c, h.cookieSecure(), res.Session)
+	web.SetSessionCookie(c, h.secure, res.Session)
 	return c.JSON(http.StatusOK, map[string]string{"redirect": web.SafeNext(a.Next)})
 }
 
 func (h *handler) logout(c *echo.Context) error {
-	if s := web.FromContext(c.Request().Context()).Session; s != nil {
-		if err := h.Auth.SignOut(c.Request().Context(), s.MemberID, s.ID, "self"); err != nil {
+	ctx := c.Request().Context()
+	if s := web.FromContext(ctx).Session; s != nil {
+		if err := h.Auth.SignOut(ctx, s.MemberID, s.ID, "self"); err != nil {
 			return err
 		}
 	}
-	web.ClearSessionCookie(c, h.cookieSecure())
+	web.ClearSessionCookie(c, h.secure)
 	return web.Redirect(c, "/login")
 }

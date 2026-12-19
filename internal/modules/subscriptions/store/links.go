@@ -1,3 +1,4 @@
+// Package store holds the SQL queries for the subscriptions module.
 package store
 
 import (
@@ -9,19 +10,24 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/db"
 )
 
-// Link is a row of subs_links without its token.
+type FieldErrors = db.FieldErrors
+
+var ErrNotFound = db.ErrNotFound
+
+func Unique(err error, column string) bool { return db.Unique(err, column) }
+
 type Link struct {
 	ID               int64          `db:"id"`
 	OwnerID          int64          `db:"owner_id"`
-	SubscriptionID   sql.NullInt64  `db:"subscription_id"`
+	SubscriptionID   db.NullInt64   `db:"subscription_id"`
 	Name             string         `db:"name"`
 	Note             string         `db:"note"`
 	State            string         `db:"state"`
 	ExpiresAt        db.Time        `db:"expires_at"`
 	Language         string         `db:"language"`
 	Format           sql.NullString `db:"format"`
-	AlertNetworks    sql.NullInt64  `db:"alert_networks"`
-	AlertApps        sql.NullInt64  `db:"alert_apps"`
+	AlertNetworks    db.NullInt64   `db:"alert_networks"`
+	AlertApps        db.NullInt64   `db:"alert_apps"`
 	AlertsMuted      bool           `db:"alerts_muted"`
 	AlertedAt        db.Time        `db:"alerted_at"`
 	ExpiryWarnedAt   db.Time        `db:"expiry_warned_at"`
@@ -34,168 +40,143 @@ type Link struct {
 	LastFetchNetwork string         `db:"last_fetch_network"`
 }
 
-const linkCols = `id, owner_id, subscription_id, name, note, state, expires_at, language, format, alert_networks, alert_apps,
-	alerts_muted, alerted_at, expiry_warned_at, expired_at, created_at, disabled_at, deleted_at, last_fetch_at,
-	last_fetch_app, last_fetch_network`
+const linkCols = `id, owner_id, subscription_id, name, note, state, expires_at, language, format, alert_networks, alert_apps, alerts_muted, alerted_at, expiry_warned_at, expired_at, created_at, disabled_at, deleted_at, last_fetch_at, last_fetch_app, last_fetch_network`
 
-// InsertLink adds an active link with an empty token blob and its lookup; the
-// caller seals the token with the new id (SetToken) in the same transaction.
 func InsertLink(ctx context.Context, x sqlx.ExtContext, l Link, lookup []byte) (int64, error) {
-	res, err := x.ExecContext(ctx, `INSERT INTO subs_links (owner_id, subscription_id, name, note, token, token_lookup, state, expires_at,
-		language, created_at) VALUES (?, ?, ?, ?, X'', ?, 'active', ?, ?, ?)`,
+	return db.Insert(ctx, x, `INSERT INTO subs_links (owner_id, subscription_id, name, note, token, token_lookup, state, expires_at, language, created_at) VALUES (?, ?, ?, ?, X'', ?, 'active', ?, ?, ?)`,
 		l.OwnerID, l.SubscriptionID, l.Name, l.Note, lookup, l.ExpiresAt, l.Language, l.CreatedAt)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
 }
-
-// SetToken stores a sealed token and its lookup.
 func SetToken(ctx context.Context, x sqlx.ExtContext, id int64, sealed, lookup []byte) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET token = ?, token_lookup = ? WHERE id = ?`, sealed, lookup, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET token = ?, token_lookup = ? WHERE id = ?`, sealed, lookup, id)
 }
-
-// Token reads a link's sealed token; nil once erased.
 func Token(ctx context.Context, q sqlx.QueryerContext, id int64) ([]byte, error) {
-	var b []byte
-	err := sqlx.GetContext(ctx, q, &b, `SELECT token FROM subs_links WHERE id = ?`, id)
-	return b, notFound(err)
+	return db.Get[[]byte](ctx, q, `SELECT token FROM subs_links WHERE id = ?`, id)
 }
-
-// GetLink reads one by id within scope.
 func GetLink(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (Link, error) {
-	var l Link
-	err := sqlx.GetContext(ctx, q, &l, `SELECT `+linkCols+` FROM subs_links WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
-	return l, notFound(err)
+	return db.Get[Link](ctx, q, `SELECT `+linkCols+` FROM subs_links WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
 }
-
-// LinkByLookup finds the link holding a token by its lookup.
 func LinkByLookup(ctx context.Context, q sqlx.QueryerContext, lookup []byte) (Link, error) {
-	var l Link
-	err := sqlx.GetContext(ctx, q, &l, `SELECT `+linkCols+` FROM subs_links WHERE token_lookup = ?`, lookup)
-	return l, notFound(err)
+	return db.Get[Link](ctx, q, `SELECT `+linkCols+` FROM subs_links WHERE token_lookup = ?`, lookup)
 }
-
-// ListLinks reads every link within scope, by id.
 func ListLinks(ctx context.Context, q sqlx.QueryerContext, scope access.Scope) ([]Link, error) {
-	var out []Link
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT `+linkCols+` FROM subs_links WHERE ? IN (0, owner_id) ORDER BY id`, scope)
-	return out, err
+	return db.Select[Link](ctx, q, `SELECT `+linkCols+` FROM subs_links WHERE ? IN (0, owner_id) ORDER BY id`, scope)
 }
-
-// LinksOfSubscription reads the links of a subscription within scope,
-// deleted ones included, by name.
 func LinksOfSubscription(ctx context.Context, q sqlx.QueryerContext, subID int64, scope access.Scope) ([]Link, error) {
-	var out []Link
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT `+linkCols+` FROM subs_links WHERE subscription_id = ? AND ? IN (0, owner_id)
-		ORDER BY name, id`, subID, scope)
-	return out, err
+	return db.Select[Link](ctx, q, `SELECT `+linkCols+` FROM subs_links WHERE subscription_id = ? AND ? IN (0, owner_id) ORDER BY name, id`, subID, scope)
 }
 
-// LinkNameTaken reports whether a live link other than except has the name.
+type LinkSummary struct {
+	ID           int64   `db:"id"`
+	Name         string  `db:"name"`
+	Subscription string  `db:"sub_name"`
+	State        string  `db:"state"`
+	ExpiresAt    db.Time `db:"expires_at"`
+}
+
+func LiveLinkSummaries(ctx context.Context, q sqlx.QueryerContext, scope access.Scope) ([]LinkSummary, error) {
+	return db.Select[LinkSummary](ctx, q, `SELECT l.id, l.name, coalesce(s.name, '') AS sub_name, l.state, l.expires_at FROM subs_links l LEFT JOIN subs_subscriptions s ON s.id = l.subscription_id WHERE l.state <> 'deleted' AND ? IN (0, l.owner_id) ORDER BY l.name, l.id`, scope)
+}
 func LinkNameTaken(ctx context.Context, q sqlx.QueryerContext, name string, except int64) (bool, error) {
-	var n int
-	err := sqlx.GetContext(ctx, q, &n, `SELECT count(*) FROM subs_links WHERE name = ? AND state <> 'deleted' AND id <> ?`, name, except)
-	return n > 0, err
+	return db.Exists(ctx, q, `SELECT count(*) FROM subs_links WHERE name = ? AND state <> 'deleted' AND id <> ?`, name, except)
 }
-
-// SetLinkState writes the state and its times.
 func SetLinkState(ctx context.Context, x sqlx.ExtContext, id int64, state string, disabledAt, deletedAt db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET state = ?, disabled_at = ?, deleted_at = ? WHERE id = ?`,
-		state, disabledAt, deletedAt, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET state = ?, disabled_at = ?, deleted_at = ? WHERE id = ?`, state, disabledAt, deletedAt, id)
 }
-
-// SetLinkSubscription points a link at another subscription.
 func SetLinkSubscription(ctx context.Context, x sqlx.ExtContext, id, subID int64) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET subscription_id = ? WHERE id = ?`, subID, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET subscription_id = ? WHERE id = ?`, subID, id)
 }
-
-// SetLinkExpiry writes the expiry and re-arms the warning and the expired
-// notification for it.
 func SetLinkExpiry(ctx context.Context, x sqlx.ExtContext, id int64, expires db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET expires_at = ?, expiry_warned_at = NULL, expired_at = NULL WHERE id = ?`, expires, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET expires_at = ?, expiry_warned_at = NULL, expired_at = NULL WHERE id = ?`, expires, id)
 }
-
-// EditLink writes the plain fields.
 func EditLink(ctx context.Context, x sqlx.ExtContext, id int64, name, note, language string, format sql.NullString) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET name = ?, note = ?, language = ?, format = ? WHERE id = ?`,
-		name, note, language, format, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET name = ?, note = ?, language = ?, format = ? WHERE id = ?`, name, note, language, format, id)
 }
-
-// SetLastFetch records a link's last fetch.
 func SetLastFetch(ctx context.Context, x sqlx.ExtContext, id int64, at db.Time, app, network string) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET last_fetch_at = ?, last_fetch_app = ?, last_fetch_network = ? WHERE id = ?`,
-		at, app, network, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET last_fetch_at = ?, last_fetch_app = ?, last_fetch_network = ? WHERE id = ?`, at, app, network, id)
 }
-
-// SetAllUnhealthy marks when subscription.all_unhealthy was last raised.
 func SetAllUnhealthy(ctx context.Context, x sqlx.ExtContext, subID int64, at db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_subscriptions SET all_unhealthy_at = ? WHERE id = ?`, at, subID)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_subscriptions SET all_unhealthy_at = ? WHERE id = ?`, at, subID)
 }
 
-// Due is a link the expiry scan acts on.
 type Due struct {
 	ID        int64   `db:"id"`
 	ExpiresAt db.Time `db:"expires_at"`
 }
 
-// ExpiredUnmarked are active links whose expiry is at or before now and that
-// aren't marked expired.
 func ExpiredUnmarked(ctx context.Context, q sqlx.QueryerContext, now db.Time) ([]Due, error) {
-	var out []Due
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT id, expires_at FROM subs_links
-		WHERE state = 'active' AND expires_at IS NOT NULL AND expires_at <= ? AND expired_at IS NULL ORDER BY id`, now)
-	return out, err
+	return db.Select[Due](ctx, q, `SELECT id, expires_at FROM subs_links WHERE state = 'active' AND expires_at IS NOT NULL AND expires_at <= ? AND expired_at IS NULL ORDER BY id`, now)
 }
-
-// ExpiringUnwarned are active links expiring in (now, until] that haven't
-// been warned.
 func ExpiringUnwarned(ctx context.Context, q sqlx.QueryerContext, now, until db.Time) ([]Due, error) {
-	var out []Due
-	err := sqlx.SelectContext(ctx, q, &out, `SELECT id, expires_at FROM subs_links
-		WHERE state = 'active' AND expires_at > ? AND expires_at <= ? AND expiry_warned_at IS NULL ORDER BY id`, now, until)
-	return out, err
+	return db.Select[Due](ctx, q, `SELECT id, expires_at FROM subs_links WHERE state = 'active' AND expires_at > ? AND expires_at <= ? AND expiry_warned_at IS NULL ORDER BY id`, now, until)
 }
-
-// MarkExpired records that link.expired was sent for the current expiry.
 func MarkExpired(ctx context.Context, x sqlx.ExtContext, id int64, at db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET expired_at = ? WHERE id = ?`, at, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET expired_at = ? WHERE id = ?`, at, id)
 }
-
-// MarkWarned records that link.expiring_soon was sent for the current expiry.
 func MarkWarned(ctx context.Context, x sqlx.ExtContext, id int64, at db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET expiry_warned_at = ? WHERE id = ?`, at, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET expiry_warned_at = ? WHERE id = ?`, at, id)
 }
-
-// EraseTombstones drops the token of deleted links deleted at or before
-// before; their rows stay.
 func EraseTombstones(ctx context.Context, x sqlx.ExtContext, before db.Time) (int64, error) {
-	res, err := x.ExecContext(ctx, `UPDATE subs_links SET token = NULL, token_lookup = NULL
-		WHERE state = 'deleted' AND deleted_at <= ? AND token IS NOT NULL`, before)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return db.ExecAffected(ctx, x, `UPDATE subs_links SET token = NULL, token_lookup = NULL WHERE state = 'deleted' AND deleted_at <= ? AND token IS NOT NULL`, before)
 }
-
-// SetAlertedAt records the last link.shared_suspected.
 func SetAlertedAt(ctx context.Context, x sqlx.ExtContext, id int64, at db.Time) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET alerted_at = ? WHERE id = ?`, at, id)
-	return err
+	return db.Exec(ctx, x, `UPDATE subs_links SET alerted_at = ? WHERE id = ?`, at, id)
+}
+func SetAlertLimits(ctx context.Context, x sqlx.ExtContext, id int64, networks, apps db.NullInt64, muted bool) error {
+	return db.Exec(ctx, x, `UPDATE subs_links SET alert_networks = ?, alert_apps = ?, alerts_muted = ? WHERE id = ?`, networks, apps, muted, id)
 }
 
-// SetAlertLimits writes a link's overrides (NULL = the setting) and mute.
-func SetAlertLimits(ctx context.Context, x sqlx.ExtContext, id int64, networks, apps sql.NullInt64, muted bool) error {
-	_, err := x.ExecContext(ctx, `UPDATE subs_links SET alert_networks = ?, alert_apps = ?, alerts_muted = ? WHERE id = ?`,
-		networks, apps, muted, id)
-	return err
+type CutOff struct {
+	ID        int64   `db:"id"`
+	LinkID    int64   `db:"link_id"`
+	CreatedAt db.Time `db:"created_at"`
+	CreatedBy string  `db:"created_by"`
+}
+
+type CutOffItem struct {
+	CutOffID   int64        `db:"cutoff_id"`
+	Position   int          `db:"position"`
+	ServerID   int64        `db:"server_id"`
+	ServerName string       `db:"server_name"`
+	State      string       `db:"state"`
+	JobID      db.NullInt64 `db:"job_id"`
+	Error      string       `db:"error"`
+}
+
+const cutOffItemCols = `cutoff_id, position, server_id, server_name, state, job_id, error`
+
+func InsertCutOff(ctx context.Context, x sqlx.ExtContext, linkID int64, at db.Time, by string) (int64, error) {
+	return db.Insert(ctx, x, `INSERT INTO subs_cutoffs (link_id, created_at, created_by) VALUES (?, ?, ?)`, linkID, at, by)
+}
+func InsertCutOffItem(ctx context.Context, x sqlx.ExtContext, it CutOffItem) error {
+	return db.Exec(ctx, x, `INSERT INTO subs_cutoff_items (cutoff_id, position, server_id, server_name, state, error) VALUES (?, ?, ?, ?, ?, ?)`,
+		it.CutOffID, it.Position, it.ServerID, it.ServerName, it.State, it.Error)
+}
+func LatestCutOff(ctx context.Context, q sqlx.QueryerContext, linkID int64) (CutOff, error) {
+	return db.Get[CutOff](ctx, q, `SELECT id, link_id, created_at, created_by FROM subs_cutoffs WHERE link_id = ? ORDER BY id DESC LIMIT 1`, linkID)
+}
+func CutOffItems(ctx context.Context, q sqlx.QueryerContext, cutoffID int64) ([]CutOffItem, error) {
+	return db.Select[CutOffItem](ctx, q, `SELECT `+cutOffItemCols+` FROM subs_cutoff_items WHERE cutoff_id = ? ORDER BY position`, cutoffID)
+}
+func RunningCutOffItem(ctx context.Context, q sqlx.QueryerContext, jobID int64) (CutOffItem, error) {
+	return db.Get[CutOffItem](ctx, q, `SELECT `+cutOffItemCols+` FROM subs_cutoff_items WHERE job_id = ? AND state = 'running' LIMIT 1`, jobID)
+}
+func SetCutOffItem(ctx context.Context, x sqlx.ExtContext, cutoffID int64, position int, state string, jobID int64, errText string) error {
+	return db.Exec(ctx, x, `UPDATE subs_cutoff_items SET state = ?, job_id = ?, error = ? WHERE cutoff_id = ? AND position = ?`,
+		state, db.NullInt64(jobID), errText, cutoffID, position)
+}
+func OtherActiveLinks(ctx context.Context, q sqlx.QueryerContext, serverIDs []int64, except int64, now db.Time) (int, int, error) {
+	if len(serverIDs) == 0 {
+		return 0, 0, nil
+	}
+	query, args, err := sqlx.In(`SELECT count(*) AS links, count(DISTINCT subscription_id) AS subs FROM subs_links
+		WHERE id <> ? AND state = 'active' AND (expires_at IS NULL OR expires_at > ?)
+		AND subscription_id IN (SELECT subscription_id FROM subs_subscription_servers WHERE server_id IN (?))`, except, now, serverIDs)
+	if err != nil {
+		return 0, 0, err
+	}
+	r, err := db.Get[struct {
+		Links int `db:"links"`
+		Subs  int `db:"subs"`
+	}](ctx, q, query, args...)
+	return r.Links, r.Subs, err
 }

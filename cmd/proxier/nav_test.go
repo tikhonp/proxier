@@ -2,7 +2,6 @@ package main
 
 import (
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
@@ -10,21 +9,15 @@ import (
 
 var sidebarLink = regexp.MustCompile(`<a href="([^"]+)" data-goto="([^"]*)"`)
 
-// TestEverySidebarPageHasItsOwnGoKey renders the sidebar of every module for
-// the owner, who sees every page: each page is reachable by g and a letter of
-// its own, and none takes g, which goes to the top of the list.
 func TestEverySidebarPageHasItsOwnGoKey(t *testing.T) {
 	s := sitetest.New(t, sitetest.Options{Modules: modules()})
-	body := s.SignIn("").Get("/").Body.String()
-	start := strings.Index(body, `<nav class="side pc-side"`)
-	if start < 0 {
+	side := sitetest.Between(s.SignIn("").MustGet("/"), `<nav class="side pc-side"`, "</nav>")
+	if side == "" {
 		t.Fatal("no sidebar on the dashboard")
 	}
-	side := body[start : start+strings.Index(body[start:], "</nav>")]
-
 	links := sidebarLink.FindAllStringSubmatch(side, -1)
 	if len(links) < 15 {
-		t.Fatalf("the sidebar has %d pages, want every module's 15", len(links))
+		t.Fatalf("the sidebar has %d pages, want >= 15", len(links))
 	}
 	taken := map[string]string{}
 	for _, l := range links {

@@ -1,7 +1,5 @@
 // Package agent hands a template draft to a coding agent
-// (docs/processes/servers/template-authoring.md, "handing the draft to an
-// agent"). Proxier never runs the agent: it gives the admin a prompt with a
-// short-lived token that reaches one draft through /agent/v1 and nothing else.
+// (docs/processes/servers/template-authoring.md).
 package agent
 
 import (
@@ -10,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,8 +25,8 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-// Limits of the context a session is given.
 const (
+	JobType          = "servers.agent_sessions"
 	maxLogLines      = 300
 	maxLogBytes      = 64 << 10
 	maxFailedOffered = 10
@@ -37,14 +35,13 @@ const (
 var (
 	ErrNoDraft   = templates.ErrNoDraft
 	ErrNotFound  = store.ErrNotFound
-	ErrNotOpen   = errors.New("the session is not open")
-	ErrNoProblem = errors.New("say what the agent should do")
-	ErrBadAgent  = errors.New("unknown agent")
+	ErrNotOpen   = agentapi.ErrNotOpen
+	ErrNoProblem = agentapi.ErrNoProblem
+	ErrBadAgent  = agentapi.ErrBadAgent
 	ErrBadJob    = errors.New("that job does not belong to a server of this template")
 	ErrBadServer = errors.New("that server is not an active server of this template")
 )
 
-// Deps is what the service is built from.
 type Deps struct {
 	DB        *db.DB
 	Events    *events.Catalog
@@ -52,52 +49,39 @@ type Deps struct {
 	Templates *templates.Service
 	Jobs      *jobs.System
 	Log       *slog.Logger
-	// BaseURL is Proxier's own address, as the prompt shows it.
-	BaseURL string
-	// Preview builds the render context of a real server for a draft, with
-	// every generated value and secret parameter masked (provision.Service's
-	// PreviewContext with reveal false).
-	Preview func(ctx context.Context, serverID int64) (func(m *manifest.Manifest, slug string) (render.Context, error), error)
+	BaseURL   string
+	Preview   func(ctx context.Context, serverID int64) (func(m *manifest.Manifest, slug string) (render.Context, error), error)
 }
 
-// Service keeps the sessions.
 type Service struct {
-	// Now is the clock; tests move it.
-	Now func() time.Time
-
 	Deps
+	*agentapi.Manager
 }
 
-// New returns the service.
-func New(d Deps) *Service { return &Service{Now: time.Now, Deps: d} }
-
-func (s *Service) now() db.Time { return db.At(s.Now()) }
-
-func subject(templateID int64) events.Subject {
-	return events.Subject{Type: "template", ID: fmt.Sprint(templateID)}
+func New(d Deps) *Service {
+	return &Service{
+		Deps: d,
+		Manager: agentapi.NewManager(agentapi.Spec{
+			Table: "servers_agent_sessions", TargetCol: "template_id", HasContext: true, HasValidations: true,
+			OpenedEvent: "template.agent_session_opened", ClosedEvent: "template.agent_session_closed",
+			JobType: JobType, CoalescingKey: "agent_sessions", MaxBody: maxBody,
+			Subject: func(id int64) events.Subject { return events.Subject{Type: "template", ID: fmt.Sprint(id)} },
+			DB:      d.DB, Events: d.Events, Vault: d.Vault, Log: d.Log, Now: time.Now,
+		}),
+	}
 }
 
-// Open is what the admin chose in the hand-off dialog.
 type Open struct {
-	TemplateID    int64
-	Problem       string
-	Agent         string // claude-code codex other
-	For           time.Duration
-	IncludeReport bool
-	JobID         int64   // 0 = none
-	ServerIDs     []int64 // previews allowed
-	IncludeDiff   bool
+	TemplateID                 int64
+	Problem, Agent             string
+	For                        time.Duration
+	IncludeReport, IncludeDiff bool
+	JobID                      int64
+	ServerIDs                  []int64
 }
 
-// Opened is the answer to opening a session. The token is shown once.
-type Opened struct {
-	SessionID int64
-	Token     string
-	Prompt    string
-	ExpiresAt time.Time
-}
+type Opened = agentapi.Opened
 
-// ReportSnapshot is the validation report as it was when the session opened.
 type ReportSnapshot struct {
 	At       time.Time         `json:"at"`
 	Errors   int               `json:"errors"`
@@ -105,7 +89,6 @@ type ReportSnapshot struct {
 	Findings []finding.Finding `json:"findings"`
 }
 
-// JobSnapshot is a failed job's stored (already redacted) log.
 type JobSnapshot struct {
 	ID        int64    `json:"id"`
 	Type      string   `json:"type"`
@@ -117,33 +100,39 @@ type JobSnapshot struct {
 	Log       []string `json:"log"`
 }
 
-// Context is what the admin chose to show the agent, fixed at opening.
 type Context struct {
 	Report  *ReportSnapshot   `json:"report,omitempty"`
 	Job     *JobSnapshot      `json:"job,omitempty"`
-	Servers []store.ServerRef `json:"servers,omitempty"` // previews allowed
+	Servers []store.ServerRef `json:"servers,omitempty"`
 	Diff    bool              `json:"diff,omitempty"`
 }
 
-func parseContext(raw string) Context {
-	var c Context
-	_ = json.Unmarshal([]byte(raw), &c)
+func ContextOf(sess agentapi.Session) (c Context) {
+	_ = json.Unmarshal([]byte(sess.Context), &c)
 	return c
 }
 
-// FailedJob is a failed job of a server built from the template, offered in
-// the dialog as context.
 type FailedJob struct {
-	ID         int64
-	Type       string
-	ServerName string
-	Step       string
-	Error      string
-	At         time.Time
+	ID                            int64
+	Type, ServerName, Step, Error string
+	At                            time.Time
 }
 
-// FailedJobs lists the latest failed jobs of servers built from a template,
-// newest first.
+func serverNames(svs []store.ServerRef) []string {
+	out := make([]string, len(svs))
+	for i, sv := range svs {
+		out[i] = sv.Name
+	}
+	return out
+}
+
+func nonNilFindings(fs []finding.Finding) []finding.Finding {
+	if fs == nil {
+		return []finding.Finding{}
+	}
+	return fs
+}
+
 func (s *Service) FailedJobs(ctx context.Context, templateID int64) ([]FailedJob, error) {
 	all, err := store.ListServers(ctx, s.DB.R)
 	if err != nil {
@@ -162,25 +151,18 @@ func (s *Service) FailedJobs(ctx context.Context, templateID int64) ([]FailedJob
 			out = append(out, FailedJob{ID: j.ID, Type: j.Type, ServerName: sv.Name, Step: j.ErrorStep, Error: j.Error, At: j.FinishedAt.Time})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	slices.SortFunc(out, func(a, b FailedJob) int { return b.At.Compare(a.At) })
 	if len(out) > maxFailedOffered {
 		out = out[:maxFailedOffered]
 	}
 	return out, nil
 }
 
-// OpenSession hands the template's draft to an agent. It closes the template's
-// open session (reason replaced) in the same transaction, and returns the
-// token and the prompt that holds it; neither is stored in a readable form.
 func (s *Service) OpenSession(ctx context.Context, o Open, actor string) (Opened, error) {
-	var ok bool
-	if o.Problem, ok = agentapi.Problem(o.Problem); !ok {
-		return Opened{}, ErrNoProblem
+	problem, dur, err := agentapi.ValidateOpen(o.Problem, o.Agent, o.For)
+	if err != nil {
+		return Opened{}, err
 	}
-	if !agentapi.KnownAgent(o.Agent) {
-		return Opened{}, ErrBadAgent
-	}
-	o.For = agentapi.Clamp(o.For)
 	t, err := store.GetTemplate(ctx, s.DB.R, o.TemplateID)
 	if err != nil {
 		return Opened{}, err
@@ -189,77 +171,38 @@ func (s *Service) OpenSession(ctx context.Context, o Open, actor string) (Opened
 	if err != nil {
 		return Opened{}, err
 	}
-	c, err := s.buildContext(ctx, o, draft)
+	c, err := s.buildContext(ctx, o)
 	if err != nil {
 		return Opened{}, err
 	}
 	raw, _ := json.Marshal(c)
-
-	token := agentapi.NewToken()
-	opened := s.now()
-	expires := db.At(opened.Add(o.For))
-	var id int64
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		// The partial unique index allows one open session per draft: end the
-		// old one first. One whose time already passed ended by expiry, not by us.
-		if old, err := store.OpenAgentSession(ctx, tx, o.TemplateID); err == nil {
-			reason := "replaced"
-			if !old.ExpiresAt.After(opened.Time) {
-				reason = "expired"
-			}
-			if err := s.close(ctx, tx, old, reason, actor); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		id, err = store.InsertAgentSession(ctx, tx, store.AgentSession{
-			TemplateID: o.TemplateID, TokenLookup: s.Vault.Lookup(token), Problem: o.Problem, Context: string(raw),
-			Agent: o.Agent, OpenedAt: opened, ExpiresAt: expires,
-		})
-		if err != nil {
-			return err
-		}
-		_, err = s.Events.Record(ctx, tx, events.Event{Type: "template.agent_session_opened", Subject: subject(o.TemplateID), Actor: actor,
-			Payload: map[string]any{"expires_at": expires.Format(db.TimeLayout), "agent": o.Agent, "context": c.summary()}})
-		return err
-	})
+	summary := map[string]any{"report": c.Report != nil, "diff": c.Diff, "servers": serverNames(c.Servers)}
+	if c.Job != nil {
+		summary["job"] = c.Job.ID
+	}
+	id, token, expires, err := s.Open(ctx, agentapi.OpenInput{
+		TargetID: o.TemplateID, Problem: problem, Agent: o.Agent, For: dur, ContextJSON: string(raw),
+		OpenedPayload: func(_ int64, exp db.Time) map[string]any {
+			return map[string]any{"expires_at": exp.Format(db.TimeLayout), "agent": o.Agent, "context": summary}
+		},
+	}, actor)
 	if err != nil {
 		return Opened{}, err
 	}
 	return Opened{
-		SessionID: id, Token: token, ExpiresAt: expires.Time,
-		Prompt: Prompt(PromptData{Agent: o.Agent, Template: t.Name, Problem: o.Problem, BaseURL: s.BaseURL, Token: token, Expires: expires.Time, Context: c, BasedOn: draft.BasedOn}),
+		SessionID: id, Token: token, ExpiresAt: expires,
+		Prompt: Prompt(PromptData{Agent: o.Agent, Template: t.Name, Problem: problem, BaseURL: s.BaseURL, Token: token, Expires: expires, Context: c, BasedOn: draft.BasedOn}),
 	}, nil
 }
 
-// summary is what the opened event says was included, without the content.
-func (c Context) summary() map[string]any {
-	names := make([]string, len(c.Servers))
-	for i, sv := range c.Servers {
-		names[i] = sv.Name
-	}
-	m := map[string]any{"report": c.Report != nil, "diff": c.Diff, "servers": names}
-	if c.Job != nil {
-		m["job"] = c.Job.ID
-	}
-	return m
-}
-
-// buildContext computes what the dialog's checkboxes asked for. It reads;
-// nothing is written.
-func (s *Service) buildContext(ctx context.Context, o Open, d templates.Draft) (Context, error) {
-	var c Context
+func (s *Service) buildContext(ctx context.Context, o Open) (Context, error) {
+	c := Context{Diff: o.IncludeDiff}
 	if o.IncludeReport {
 		r, err := s.Templates.Report(ctx, o.TemplateID)
 		if err != nil {
 			return c, err
 		}
-		fs := r.Findings
-		if fs == nil {
-			fs = []finding.Finding{}
-		}
-		c.Report = &ReportSnapshot{At: s.Now().UTC(), Errors: len(r.Errors()), Warnings: len(r.Warnings()), Findings: fs}
+		c.Report = &ReportSnapshot{At: s.Now().UTC(), Errors: len(r.Errors()), Warnings: len(r.Warnings()), Findings: nonNilFindings(r.Findings)}
 	}
 	if o.JobID > 0 {
 		j, err := s.jobSnapshot(ctx, o.TemplateID, o.JobID)
@@ -280,18 +223,15 @@ func (s *Service) buildContext(ctx context.Context, o Open, d templates.Draft) (
 		}
 		c.Servers = append(c.Servers, store.ServerRef{ID: sv.ID, Name: sv.Name})
 	}
-	c.Diff = o.IncludeDiff
 	return c, nil
 }
 
-// jobSnapshot reads a job of a server built from the template. The stored log
-// is already redacted by the job system.
 func (s *Service) jobSnapshot(ctx context.Context, templateID, jobID int64) (JobSnapshot, error) {
 	j, err := s.Jobs.Job(ctx, jobID)
+	var sid int64
 	if err != nil || j.Subject.Type != "server" {
 		return JobSnapshot{}, ErrBadJob
 	}
-	var sid int64
 	if _, err := fmt.Sscan(j.Subject.ID, &sid); err != nil {
 		return JobSnapshot{}, ErrBadJob
 	}
@@ -303,7 +243,7 @@ func (s *Service) jobSnapshot(ctx context.Context, templateID, jobID int64) (Job
 	if err != nil {
 		return JobSnapshot{}, err
 	}
-	snap := JobSnapshot{ID: j.ID, Type: j.Type, Server: sv.Name, State: string(j.State), ErrorStep: j.ErrorStep, Error: j.Error, Truncated: j.LogLines > len(lines)}
+	snap := JobSnapshot{ID: j.ID, Type: j.Type, Server: sv.Name, State: string(j.State), ErrorStep: j.ErrorStep, Error: j.Error, Truncated: j.LogLines > len(lines), Log: []string{}}
 	size := 0
 	for i := len(lines) - 1; i >= 0; i-- {
 		text := strings.TrimRight(lines[i].Text, "\n")
@@ -315,114 +255,92 @@ func (s *Service) jobSnapshot(ctx context.Context, templateID, jobID int64) (Job
 			snap.Truncated = true
 			break
 		}
-		snap.Log = append([]string{text}, snap.Log...)
+		snap.Log = append(snap.Log, text)
 	}
-	if snap.Log == nil {
-		snap.Log = []string{}
-	}
+	slices.Reverse(snap.Log)
 	return snap, nil
 }
 
-// close ends an open session in tx and records template.agent_session_closed.
-func (s *Service) close(ctx context.Context, tx *sqlx.Tx, sess store.AgentSession, reason, actor string) error {
-	ok, err := store.CloseAgentSession(ctx, tx, sess.ID, reason, s.now())
-	if err != nil || !ok {
-		return err
-	}
-	_, err = s.Events.Record(ctx, tx, events.Event{Type: "template.agent_session_closed", Subject: subject(sess.TemplateID), Actor: actor,
-		Payload: map[string]any{"reason": reason, "saves": sess.Saves, "session": sess.ID}})
-	return err
-}
-
-// Revoke ends a session at the admin's request. ErrNotOpen when it already ended.
 func (s *Service) Revoke(ctx context.Context, sessionID int64, actor string) error {
-	return s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		sess, err := store.AgentSessionByID(ctx, tx, sessionID)
-		if err != nil {
-			return err
-		}
-		if !sess.Open() {
-			return ErrNotOpen
-		}
-		return s.close(ctx, tx, sess, "revoked", actor)
-	})
-}
-
-// CloseForDraft ends the template's open session because its draft is gone
-// (reason published or discarded). It runs in the publishing transaction.
-func (s *Service) CloseForDraft(ctx context.Context, tx *sqlx.Tx, templateID int64, reason, actor string) error {
-	sess, err := store.OpenAgentSession(ctx, tx, templateID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	if err := s.Manager.Revoke(ctx, 0, sessionID, actor); errors.Is(err, agentapi.ErrNotFound) {
+		return store.ErrNotFound
+	} else {
 		return err
 	}
-	return s.close(ctx, tx, sess, reason, actor)
 }
 
-// Current returns the template's open session, ErrNotFound when none. A session
-// whose time has passed but that the schedule has not closed yet counts as ended.
-func (s *Service) Current(ctx context.Context, templateID int64) (store.AgentSession, error) {
-	sess, err := store.OpenAgentSession(ctx, s.DB.R, templateID)
-	if err != nil {
-		return sess, err
-	}
-	if !sess.ExpiresAt.After(s.Now()) {
-		return store.AgentSession{}, store.ErrNotFound
-	}
-	return sess, nil
+func (s *Service) CloseForDraft(ctx context.Context, tx *sqlx.Tx, templateID int64, reason, actor string) error {
+	return s.CloseForTarget(ctx, tx, templateID, reason, actor)
 }
 
-// ContextOf decodes a session's fixed context.
-func ContextOf(sess store.AgentSession) Context { return parseContext(sess.Context) }
-
-// JobType is the job the schedule runs to close expired sessions.
-const JobType = "servers.agent_sessions"
-
-// Expire closes every open session whose time has passed, recording
-// template.agent_session_closed{expired}. It returns how many it closed.
-func (s *Service) Expire(ctx context.Context, actor string) (int, error) {
-	list, err := store.ExpiredAgentSessions(ctx, s.DB.R, s.now())
-	if err != nil {
-		return 0, err
+func (s *Service) Current(ctx context.Context, templateID int64) (agentapi.Session, error) {
+	sess, err := s.Manager.Current(ctx, templateID)
+	if errors.Is(err, agentapi.ErrNotFound) {
+		return agentapi.Session{}, store.ErrNotFound
 	}
-	n := 0
-	for _, sess := range list {
-		err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-			cur, err := store.AgentSessionByID(ctx, tx, sess.ID)
-			if err != nil || !cur.Open() {
-				return err
-			}
-			n++
-			return s.close(ctx, tx, cur, "expired", actor)
-		})
-		if err != nil {
-			return n, err
-		}
-	}
-	return n, nil
+	return sess, err
 }
 
-// JobTypes: the expiry job.
-func (s *Service) JobTypes() []jobs.Type {
-	return []jobs.Type{{
-		Name: JobType, Queue: jobs.Maintenance, MaxAttempts: 1, Quiet: true,
-		Steps: []jobs.Step{{Name: "expire", Run: func(ctx context.Context, r *jobs.Run) error {
-			n, err := s.Expire(ctx, r.Info().Actor())
-			if n > 0 {
-				r.Log().Info("Closed %d expired agent sessions", n)
-			}
-			return err
-		}}},
-	}}
+// --- prompt
+
+type PromptData struct {
+	Agent, Template, Problem, BaseURL, Token string
+	Expires                                  time.Time
+	Context                                  Context
+	BasedOn                                  int
 }
 
-// Schedule closes expired sessions every five minutes. Expiry is enforced on
-// every request as well; this is what records it.
-func (s *Service) Schedule() jobs.Schedule {
-	return jobs.Schedule{Name: "servers.agent_sessions", Every: 5 * time.Minute,
-		Request: func(context.Context) (jobs.Request, error) {
-			return jobs.Request{Type: JobType, CoalescingKey: "agent_sessions"}, nil
-		}}
+const promptBody = `## API
+
+| Request | Does |
+|---|---|
+| ` + "`GET /context`" + ` | The problem, the context the owner chose, the template's name and base version, links. Start here. |
+| ` + "`GET /draft`" + ` | The manifest and the list of files with their ETags. |
+| ` + "`GET /draft/files/{path}`" + ` | One file, with its ` + "`ETag`" + `. |
+| ` + "`PUT /draft/files/{path}`" + ` | Write a file (the request body is the file). Send ` + "`If-Match: <the file's ETag>`" + ` to change a file, ` + "`If-None-Match: *`" + ` to create one. A stale ETag gets ` + "`412`" + `: read again and redo the edit. |
+| ` + "`DELETE /draft/files/{path}`" + ` | Delete a file (` + "`If-Match`" + ` as above). |
+| ` + "`POST /draft/validate`" + ` | Run every check on the saved draft and return the report. |
+| ` + "`POST /draft/preview?server={name}`" + ` | Render the saved draft for one of the servers listed in ` + "`/context`" + `, secrets masked. |
+| ` + "`GET /docs/manifest`" + ` | The manifest reference and the rendering rules. Read it before you edit ` + "`manifest.yaml`" + `. |
+
+Every save changes the draft's revision and with it every file's ETag; read a file again after any write. Files are at most 1 MiB, the draft at most 10 MiB, at most 60 requests a minute and 600 in all. A ` + "`401`" + ` with "session ended" means the access is over.
+
+## Rules
+
+- Work only through this API. You cannot publish, discard, import, deploy or touch anything else, and you must not try.
+- Secret values are never visible: generated values and secret parameters render as ` + "`•••`" + `, and job logs are redacted. Do not try to recover them.
+- Edit the smallest thing that fixes the problem. Keep what the owner did not ask you to change, endpoint keys especially.
+- Validate after your edits (` + "`POST /draft/validate`" + `) until the report has no errors, and preview if servers were offered.
+- Never publish. The owner reviews the draft and publishes it.
+- Finish by saying what you changed and why, file by file, and anything that still needs the owner's attention.
+`
+
+func Prompt(d PromptData) string {
+	var b strings.Builder
+	agentapi.WritePromptHeader(&b, agentapi.PromptHeader{
+		Agent: d.Agent, What: "the draft of one of its server templates to fix",
+		Task: fmt.Sprintf("fix the draft of the template %q", d.Template), Problem: d.Problem,
+		APIURL: strings.TrimRight(d.BaseURL, "/") + apiPrefix, Token: d.Token, Scope: "this one draft", Expires: d.Expires,
+	})
+	b.WriteString(promptBody)
+	if d.BasedOn > 0 {
+		fmt.Fprintf(&b, "\nThe draft is based on version %d of the template.\n", d.BasedOn)
+	}
+	var offered []string
+	if d.Context.Report != nil {
+		offered = append(offered, "the validation report as it was when you were given the draft")
+	}
+	if d.Context.Job != nil {
+		offered = append(offered, fmt.Sprintf("the log of the failed job #%d (redacted)", d.Context.Job.ID))
+	}
+	if len(d.Context.Servers) > 0 {
+		offered = append(offered, "a preview for "+strings.Join(serverNames(d.Context.Servers), ", "))
+	}
+	if d.Context.Diff {
+		offered = append(offered, "the diff against the base version")
+	}
+	if len(offered) > 0 {
+		fmt.Fprintf(&b, "\n`GET /context` also holds: %s.\n", strings.Join(offered, "; "))
+	}
+	return b.String()
 }

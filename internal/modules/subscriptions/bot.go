@@ -1,9 +1,10 @@
 package subscriptions
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,9 +17,6 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// BotCommands: /link makes a link from the member's own Telegram chat
-// (docs/processes/subscriptions/link-lifecycle.md#steps-from-telegram): a
-// name, then a subscription, then the URL.
 func (m *Module) BotCommands() []bot.Command {
 	return []bot.Command{{Name: "link", Area: access.Subscriptions, Level: access.LevelOwn, Help: "links.bot.help", Run: m.botLink}}
 }
@@ -29,18 +27,16 @@ func (m *Module) botLink(ctx context.Context, r bot.Request) (bot.Reply, error) 
 	}
 	rows, err := m.botSubscriptions(ctx, r.Who)
 	if err != nil || len(rows) == 0 {
-		return botNoSubscriptions(r.Loc), err
+		return bot.Reply{Text: r.Loc.T("links.bot.no_subs")}, err
 	}
 	return bot.Reply{Text: r.Loc.T("links.bot.ask_name"), Ask: m.botPick}, nil
 }
 
-// botPick takes the name and offers the subscriptions the member may
-// change. The name is checked when the link is made.
 func (m *Module) botPick(ctx context.Context, r bot.Request) (bot.Reply, error) {
 	name := r.Text
 	rows, err := m.botSubscriptions(ctx, r.Who)
 	if err != nil || len(rows) == 0 {
-		return botNoSubscriptions(r.Loc), err
+		return bot.Reply{Text: r.Loc.T("links.bot.no_subs")}, err
 	}
 	reply := bot.Reply{Text: r.Loc.T("links.bot.pick", i18n.Args{"name": name})}
 	for _, s := range rows {
@@ -54,17 +50,10 @@ func (m *Module) botPick(ctx context.Context, r bot.Request) (bot.Reply, error) 
 
 func (m *Module) botSubscriptions(ctx context.Context, w access.Who) ([]subs.Row, error) {
 	rows, err := m.Subs.List(ctx, w.Scope(access.Subscriptions).Writable())
-	sort.SliceStable(rows, func(a, b int) bool { return strings.ToLower(rows[a].Name) < strings.ToLower(rows[b].Name) })
+	slices.SortStableFunc(rows, func(a, b subs.Row) int { return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
 	return rows, err
 }
 
-func botNoSubscriptions(loc *i18n.Localizer) bot.Reply {
-	return bot.Reply{Text: loc.T("links.bot.no_subs")}
-}
-
-// botCreate makes the link and answers with its URL. A name the link can't
-// have asks for another, keeping the subscription; a subscription gone or
-// no longer the member's to use offers the choice again.
 func (m *Module) botCreate(name string, subID int64, subName string) bot.Handler {
 	return func(ctx context.Context, r bot.Request) (bot.Reply, error) {
 		var id int64

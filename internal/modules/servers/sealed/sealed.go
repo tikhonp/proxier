@@ -1,14 +1,11 @@
-// Package sealed is where the servers module's secrets are sealed and opened,
-// each under the AAD that names where it lives (docs/development.md,
-// "Secrets"): generated values, secret parameters, an endpoint's credential,
-// a deployment's secret parameters and deployed file content. Putting every
-// AAD here keeps a blob from being opened as another kind of secret.
+// Package sealed seals and opens servers secrets under domain-specific AADs.
 package sealed
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
@@ -17,158 +14,121 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-func genAAD(serverID int64, key string) string { return fmt.Sprintf("server:%d:gen:%s", serverID, key) }
-func paramsAAD(serverID int64) string          { return fmt.Sprintf("server:%d:params", serverID) }
-func endpointAAD(serverID int64, key string) string {
-	return fmt.Sprintf("server:%d:endpoint:%s", serverID, key)
-}
-func deploymentParamsAAD(id int64) string { return fmt.Sprintf("deployment:%d:params", id) }
-func fileAAD(id int64, path string) string {
-	return fmt.Sprintf("deployment:%d:file:%s", id, path)
-}
+func genAAD(id int64, key string) string      { return fmt.Sprintf("server:%d:gen:%s", id, key) }
+func paramsAAD(id int64) string               { return fmt.Sprintf("server:%d:params", id) }
+func endpointAAD(id int64, key string) string { return fmt.Sprintf("server:%d:endpoint:%s", id, key) }
+func depParamsAAD(id int64) string            { return fmt.Sprintf("deployment:%d:params", id) }
+func fileAAD(id int64, path string) string    { return fmt.Sprintf("deployment:%d:file:%s", id, path) }
+func rolloutAAD(id int64, pos int) string     { return fmt.Sprintf("rollout:%d:item:%d:params", id, pos) }
 
-// SealGen seals one generated value of a server.
-func SealGen(v *vault.Vault, serverID int64, key, value string) []byte {
-	return v.SealString(value, genAAD(serverID, key))
+func sealJSON(v *vault.Vault, aad string, val any) []byte {
+	b, _ := json.Marshal(val)
+	return v.Seal(b, aad)
 }
-
-// OpenGenerated opens a server's generated values by key. A pending rotation
-// value is not included: it is not in force until committed.
-func OpenGenerated(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
-	out := make(map[string]string, len(rows))
-	for _, r := range rows {
-		s, err := v.OpenString(r.Value, genAAD(serverID, r.Key))
-		if err != nil {
-			return nil, fmt.Errorf("open generated value %q of server %d: %w", r.Key, serverID, err)
-		}
-		out[r.Key] = s
-	}
-	return out, nil
-}
-
-// OpenPending opens the pending (not yet committed) values of a rotation by
-// key; keys without one are absent.
-func OpenPending(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
-	out := map[string]string{}
-	for _, r := range rows {
-		if len(r.Pending) == 0 {
-			continue
-		}
-		s, err := v.OpenString(r.Pending, genAAD(serverID, r.Key))
-		if err != nil {
-			return nil, fmt.Errorf("open pending value %q of server %d: %w", r.Key, serverID, err)
-		}
-		out[r.Key] = s
-	}
-	return out, nil
-}
-
-// SealParams seals a server's secret parameters as one JSON blob; nil for none.
-func SealParams(v *vault.Vault, serverID int64, secret map[string]string) []byte {
-	if len(secret) == 0 {
-		return nil
-	}
-	b, _ := json.Marshal(secret)
-	return v.Seal(b, paramsAAD(serverID))
-}
-
-// OpenParams opens a server's secret parameters; empty for none.
-func OpenParams(v *vault.Vault, serverID int64, blob []byte) (map[string]string, error) {
-	out := map[string]string{}
-	if len(blob) == 0 {
-		return out, nil
-	}
-	b, err := v.Open(blob, paramsAAD(serverID))
+func openJSON[T any](v *vault.Vault, aad, what string, blob []byte) (out T, err error) {
+	b, err := v.Open(blob, aad)
 	if err != nil {
-		return nil, fmt.Errorf("open parameters of server %d: %w", serverID, err)
+		return out, fmt.Errorf("open %s: %w", what, err)
 	}
 	return out, json.Unmarshal(b, &out)
 }
-
-// DeploymentSecrets are the secrets a deployment's files were rendered with:
-// its secret parameters and the generated values in force then. Keeping them
-// lets the Stack tab mask an old deployment's files after a rotation or a
-// parameter change replaced the values.
-type DeploymentSecrets struct {
-	Params, Gen map[string]string
+func sealMap(v *vault.Vault, aad string, m map[string]string) []byte {
+	if len(m) == 0 {
+		return nil
+	}
+	return sealJSON(v, aad, m)
+}
+func openMap(v *vault.Vault, aad, what string, blob []byte) (map[string]string, error) {
+	if len(blob) == 0 {
+		return map[string]string{}, nil
+	}
+	out, err := openJSON[map[string]string](v, aad, what, blob)
+	if err == nil && out == nil {
+		out = map[string]string{}
+	}
+	return out, err
 }
 
-type deploymentSecretsJSON struct {
+func openGenRows(v *vault.Vault, serverID int64, rows []store.GeneratedValue, kind string, pending bool) (map[string]string, error) {
+	out := make(map[string]string, len(rows))
+	for _, r := range rows {
+		b := r.Value
+		if pending {
+			b = r.Pending
+			if len(b) == 0 {
+				continue
+			}
+		}
+		s, err := v.OpenString(b, genAAD(serverID, r.Key))
+		if err != nil {
+			return nil, fmt.Errorf("open %s value %q of server %d: %w", kind, r.Key, serverID, err)
+		}
+		out[r.Key] = s
+	}
+	return out, nil
+}
+
+func SealGen(v *vault.Vault, serverID int64, key, value string) []byte {
+	return v.SealString(value, genAAD(serverID, key))
+}
+func OpenGenerated(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
+	return openGenRows(v, serverID, rows, "generated", false)
+}
+func OpenPending(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
+	return openGenRows(v, serverID, rows, "pending", true)
+}
+func SealParams(v *vault.Vault, serverID int64, secret map[string]string) []byte {
+	return sealMap(v, paramsAAD(serverID), secret)
+}
+func OpenParams(v *vault.Vault, serverID int64, blob []byte) (map[string]string, error) {
+	return openMap(v, paramsAAD(serverID), fmt.Sprintf("parameters of server %d", serverID), blob)
+}
+func SealRolloutParams(v *vault.Vault, rolloutID int64, pos int, secret map[string]string) []byte {
+	return sealMap(v, rolloutAAD(rolloutID, pos), secret)
+}
+func OpenRolloutParams(v *vault.Vault, rolloutID int64, pos int, blob []byte) (map[string]string, error) {
+	return openMap(v, rolloutAAD(rolloutID, pos), fmt.Sprintf("parameters of rollout %d item %d", rolloutID, pos), blob)
+}
+func SealFile(v *vault.Vault, depID int64, path string, content []byte) []byte {
+	return v.Seal(content, fileAAD(depID, path))
+}
+func OpenFile(v *vault.Vault, depID int64, path string, blob []byte) ([]byte, error) {
+	b, err := v.Open(blob, fileAAD(depID, path))
+	if err != nil {
+		return nil, fmt.Errorf("open file %s of deployment %d: %w", path, depID, err)
+	}
+	return b, nil
+}
+
+type DeploymentSecrets struct{ Params, Gen map[string]string }
+type depSecretsPayload struct {
 	V      int               `json:"v"`
 	Params map[string]string `json:"params,omitempty"`
 	Gen    map[string]string `json:"gen,omitempty"`
 }
 
-// SealDeploymentSecrets seals a deployment's secrets as one blob; nil for none.
-func SealDeploymentSecrets(v *vault.Vault, deploymentID int64, s DeploymentSecrets) []byte {
+func SealDeploymentSecrets(v *vault.Vault, depID int64, s DeploymentSecrets) []byte {
 	if len(s.Params) == 0 && len(s.Gen) == 0 {
 		return nil
 	}
-	b, _ := json.Marshal(deploymentSecretsJSON{V: 2, Params: s.Params, Gen: s.Gen})
-	return v.Seal(b, deploymentParamsAAD(deploymentID))
+	return sealJSON(v, depParamsAAD(depID), depSecretsPayload{V: 2, Params: s.Params, Gen: s.Gen})
 }
-
-// OpenDeploymentSecrets opens them; empty for none. A blob of the first
-// format (a flat map of secret parameters) opens as Params.
-func OpenDeploymentSecrets(v *vault.Vault, deploymentID int64, blob []byte) (DeploymentSecrets, error) {
+func OpenDeploymentSecrets(v *vault.Vault, depID int64, blob []byte) (DeploymentSecrets, error) {
 	out := DeploymentSecrets{Params: map[string]string{}, Gen: map[string]string{}}
 	if len(blob) == 0 {
 		return out, nil
 	}
-	b, err := v.Open(blob, deploymentParamsAAD(deploymentID))
+	b, err := v.Open(blob, depParamsAAD(depID))
 	if err != nil {
-		return out, fmt.Errorf("open parameters of deployment %d: %w", deploymentID, err)
+		return out, fmt.Errorf("open parameters of deployment %d: %w", depID, err)
 	}
-	var cur deploymentSecretsJSON
+	var cur depSecretsPayload
 	if err := json.Unmarshal(b, &cur); err == nil && cur.V == 2 {
-		for k, val := range cur.Params {
-			out.Params[k] = val
-		}
-		for k, val := range cur.Gen {
-			out.Gen[k] = val
-		}
+		maps.Copy(out.Params, cur.Params)
+		maps.Copy(out.Gen, cur.Gen)
 		return out, nil
 	}
 	return out, json.Unmarshal(b, &out.Params)
-}
-
-func rolloutParamsAAD(rolloutID int64, position int) string {
-	return fmt.Sprintf("rollout:%d:item:%d:params", rolloutID, position)
-}
-
-// SealRolloutParams and OpenRolloutParams do the same for the secret
-// parameters asked before a rollout started, one blob per item.
-func SealRolloutParams(v *vault.Vault, rolloutID int64, position int, secret map[string]string) []byte {
-	if len(secret) == 0 {
-		return nil
-	}
-	b, _ := json.Marshal(secret)
-	return v.Seal(b, rolloutParamsAAD(rolloutID, position))
-}
-
-func OpenRolloutParams(v *vault.Vault, rolloutID int64, position int, blob []byte) (map[string]string, error) {
-	out := map[string]string{}
-	if len(blob) == 0 {
-		return out, nil
-	}
-	b, err := v.Open(blob, rolloutParamsAAD(rolloutID, position))
-	if err != nil {
-		return nil, fmt.Errorf("open parameters of rollout %d item %d: %w", rolloutID, position, err)
-	}
-	return out, json.Unmarshal(b, &out)
-}
-
-// SealFile and OpenFile seal the content of a deployed file.
-func SealFile(v *vault.Vault, deploymentID int64, path string, content []byte) []byte {
-	return v.Seal(content, fileAAD(deploymentID, path))
-}
-
-func OpenFile(v *vault.Vault, deploymentID int64, path string, blob []byte) ([]byte, error) {
-	b, err := v.Open(blob, fileAAD(deploymentID, path))
-	if err != nil {
-		return nil, fmt.Errorf("open file %s of deployment %d: %w", path, deploymentID, err)
-	}
-	return b, nil
 }
 
 type endpointSecret struct {
@@ -176,33 +136,20 @@ type endpointSecret struct {
 	Params     map[string]string `json:"params"`
 }
 
-// SealEndpoint seals an endpoint's credential and type-specific parameters.
-func SealEndpoint(v *vault.Vault, serverID int64, key, credential string, params map[string]string) []byte {
-	b, _ := json.Marshal(endpointSecret{Credential: credential, Params: params})
-	return v.Seal(b, endpointAAD(serverID, key))
+func SealEndpoint(v *vault.Vault, serverID int64, key, cred string, params map[string]string) []byte {
+	return sealJSON(v, endpointAAD(serverID, key), endpointSecret{cred, params})
 }
-
-// OpenEndpoint opens a stored endpoint into one with its credential. Callers
-// must not log it.
 func OpenEndpoint(v *vault.Vault, r store.EndpointRow) (endpoint.Endpoint, error) {
-	b, err := v.Open(r.Secret, endpointAAD(r.ServerID, r.Key))
+	s, err := openJSON[endpointSecret](v, endpointAAD(r.ServerID, r.Key), fmt.Sprintf("endpoint %q of server %d", r.Key, r.ServerID), r.Secret)
 	if err != nil {
-		return endpoint.Endpoint{}, fmt.Errorf("open endpoint %q of server %d: %w", r.Key, r.ServerID, err)
-	}
-	var s endpointSecret
-	if err := json.Unmarshal(b, &s); err != nil {
 		return endpoint.Endpoint{}, err
 	}
 	return endpoint.Endpoint{Key: r.Key, Type: r.Type, Host: r.Host, Port: r.Port, Credential: s.Credential, Params: s.Params, DisplayName: r.DisplayName}, nil
 }
-
-// Endpoints checks the rendered endpoints of a version and gives them the
-// display names apps show: flag, countryName and number make the name.
 func Endpoints(rendered []render.RenderedEndpoint, flag, countryName string, number int) ([]endpoint.Endpoint, error) {
 	if len(rendered) == 0 {
 		return nil, errors.New("the template declares no endpoint")
 	}
-	many := len(rendered) > 1
 	out := make([]endpoint.Endpoint, len(rendered))
 	for i, e := range rendered {
 		t, ok := endpoint.Lookup(e.Type)
@@ -214,25 +161,19 @@ func Endpoints(rendered []render.RenderedEndpoint, flag, countryName string, num
 		}
 		out[i] = endpoint.Endpoint{
 			Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Credential: e.Credential, Params: e.Params,
-			DisplayName: endpoint.DisplayName(flag, countryName, number, e.Key, many),
+			DisplayName: endpoint.DisplayName(flag, countryName, number, e.Key, len(rendered) > 1),
 		}
 	}
 	return out, nil
 }
-
-// SealEndpoints seals endpoints into the rows a server stores, in order.
 func SealEndpoints(v *vault.Vault, serverID int64, eps []endpoint.Endpoint) []store.EndpointRow {
 	rows := make([]store.EndpointRow, len(eps))
 	for i, e := range eps {
-		rows[i] = store.EndpointRow{
-			ServerID: serverID, Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Position: i, DisplayName: e.DisplayName,
-			Secret: SealEndpoint(v, serverID, e.Key, e.Credential, e.Params),
-		}
+		rows[i] = store.EndpointRow{ServerID: serverID, Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Position: i, DisplayName: e.DisplayName,
+			Secret: SealEndpoint(v, serverID, e.Key, e.Credential, e.Params)}
 	}
 	return rows
 }
-
-// EndpointRows is Endpoints followed by SealEndpoints.
 func EndpointRows(v *vault.Vault, serverID int64, rendered []render.RenderedEndpoint, flag, countryName string, number int) ([]store.EndpointRow, error) {
 	eps, err := Endpoints(rendered, flag, countryName, number)
 	if err != nil {
@@ -240,16 +181,14 @@ func EndpointRows(v *vault.Vault, serverID int64, rendered []render.RenderedEndp
 	}
 	return SealEndpoints(v, serverID, eps), nil
 }
-
-// OpenEndpoints opens all of a server's endpoints.
 func OpenEndpoints(v *vault.Vault, rows []store.EndpointRow) ([]endpoint.Endpoint, error) {
-	out := make([]endpoint.Endpoint, 0, len(rows))
-	for _, r := range rows {
+	out := make([]endpoint.Endpoint, len(rows))
+	for i, r := range rows {
 		e, err := OpenEndpoint(v, r)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, e)
+		out[i] = e
 	}
 	return out, nil
 }
