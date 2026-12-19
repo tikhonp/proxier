@@ -67,7 +67,7 @@ func (r jobRow) info() Info {
 	return Info{
 		ID: r.ID, Type: r.Type, Queue: Queue(r.Queue), Attempt: r.Attempt, MaxAttempts: r.MaxAttempts,
 		ResourceKey: r.ResourceKey, Subject: events.Subject{Type: r.SubjectType, ID: r.SubjectID},
-		CreatedBy: r.CreatedBy, RetryOf: r.RetryOf.Int64,
+		CreatedBy: r.CreatedBy, RetryOf: r.RetryOf.Int64, RawPayload: json.RawMessage(r.Payload),
 	}
 }
 

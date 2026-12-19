@@ -55,8 +55,25 @@ func (r *Run) SavePayload(ctx context.Context, v any) error {
 	}
 	r.mu.Lock()
 	r.payload = b
+	r.info.RawPayload = b
 	r.mu.Unlock()
 	return nil
+}
+
+// Context returns a child of ctx that cancels when the job's cancel signal
+// fires. Callers must call the returned stop function.
+func (r *Run) Context(ctx context.Context) (context.Context, context.CancelFunc) {
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-r.Cancelling():
+			cancel()
+		case <-cctx.Done():
+		case <-done:
+		}
+	}()
+	return cctx, func() { close(done); cancel() }
 }
 
 // Secret returns a secret of the request by name.

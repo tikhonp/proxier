@@ -442,6 +442,7 @@ func (s *System) finishFailed(ctx context.Context, run *Run, t *Type, step strin
 
 // failTx marks job j failed and records its failure event inside tx.
 func (s *System) failTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, step string, cause error) error {
+	j.Step = step
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE jobs SET state = 'failed', finished_at = ?, lease_until = NULL, error = ?, error_step = ? WHERE id = ?`,
 		s.now(), cut(cause.Error(), maxErrorChars), step, j.ID); err != nil {
@@ -454,11 +455,7 @@ func (s *System) failTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, step 
 			s.log.Error("jobs: OnFailed", "id", j.ID, "type", j.Type, "error", err)
 		}
 	}
-	_, err := s.ev.Record(ctx, tx, events.Event{
-		Type: "job.failed", Actor: j.Actor(), Subject: events.Subject{Type: "job", ID: fmt.Sprint(j.ID)},
-		Payload: map[string]any{"type": j.Type, "step": step, "error": cut(cause.Error(), 500)},
-	})
-	return err
+	return RecordFailed(ctx, tx, s.ev, j, cause)
 }
 
 func (s *System) finishCancelled(ctx context.Context, run *Run, t *Type, by string) {
@@ -487,6 +484,9 @@ func (s *System) cancelTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, by,
 		return err
 	}
 	if t != nil && t.OnCancelled != nil {
+		var step string
+		_ = sqlx.GetContext(ctx, tx, &step, `SELECT name FROM job_steps WHERE job_id = ? AND state = 'cancelled' ORDER BY idx LIMIT 1`, j.ID)
+		j.Step = step
 		if err := t.OnCancelled(ctx, tx, j, by); err != nil {
 			return err
 		}

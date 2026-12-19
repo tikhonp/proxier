@@ -71,16 +71,7 @@ type Section struct {
 
 // FieldErrors maps a key to why its value was refused. A Set that returns
 // FieldErrors wrote nothing.
-type FieldErrors map[string]string
-
-func (fe FieldErrors) Error() string {
-	keys := slices.Sorted(maps.Keys(fe))
-	parts := make([]string, len(keys))
-	for i, k := range keys {
-		parts[i] = k + ": " + fe[k]
-	}
-	return "invalid settings: " + strings.Join(parts, "; ")
-}
+type FieldErrors = db.FieldErrors
 
 // ErrUnknownKey is returned for a key no section declared.
 var ErrUnknownKey = errors.New("settings: unknown key")
@@ -235,6 +226,22 @@ func (s *Store) GetDuration(ctx context.Context, key string) (time.Duration, err
 		return 0, err
 	}
 	return time.ParseDuration(v)
+}
+
+// Location returns the configured display time zone (general.time_zone), or
+// fallback when unset or invalid (time.UTC if fallback is nil).
+func (s *Store) Location(ctx context.Context, fallback *time.Location) *time.Location {
+	if s != nil {
+		if name, err := s.Get(ctx, "general.time_zone"); err == nil && name != "" {
+			if loc, err := time.LoadLocation(name); err == nil {
+				return loc
+			}
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return time.UTC
 }
 
 // Set saves values (key → text) of one section as actor. Keys not in values

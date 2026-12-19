@@ -7,6 +7,7 @@ package geoip
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,22 @@ import (
 	"strings"
 	"time"
 )
+
+// ValidateURL checks an optional IP-country lookup URL setting: empty turns
+// the lookup off; non-empty must be an http(s) URL with a host and "{ip}".
+func ValidateURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	if !strings.Contains(v, "{ip}") {
+		return errors.New("must contain {ip}")
+	}
+	u, err := url.Parse(strings.ReplaceAll(v, "{ip}", "1.1.1.1"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("must be an http or https URL")
+	}
+	return nil
+}
 
 // Timeout bounds the lookup: the form must not wait for a slow service. A
 // test shortens it.

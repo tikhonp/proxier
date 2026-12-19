@@ -9,7 +9,10 @@ import (
 	"testing"
 )
 
-var cancelLink = regexp.MustCompile(`<a [^>]*>\{ i18n\.T\(ctx, "ui\.cancel"\) \}</a>`)
+var (
+	cancelLink   = regexp.MustCompile(`<a [^>]*>\{ i18n\.T\(ctx, "ui\.cancel"\) \}</a>`)
+	sharedCancel = regexp.MustCompile(`@(?:ui\.)?(?:CancelLink|FormActions)\(`)
+)
 
 // TestEveryCancelLinkTakesEsc reads every page's source: a form's Cancel link
 // is what esc follows (proxier.js), so each one carries data-cancel, except
@@ -24,12 +27,14 @@ func TestEveryCancelLinkTakesEsc(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for _, a := range cancelLink.FindAllString(string(b), -1) {
+		src := string(b)
+		for _, a := range cancelLink.FindAllString(src, -1) {
 			seen++
 			if !strings.Contains(a, "data-cancel") && !strings.Contains(a, "data-dialog-close") {
 				t.Errorf("%s: a Cancel esc doesn't reach: %s", path, a)
 			}
 		}
+		seen += len(sharedCancel.FindAllString(src, -1))
 		return nil
 	})
 	if err != nil {

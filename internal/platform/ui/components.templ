@@ -112,6 +112,113 @@ templ Dialog(id, title string) {
 	</dialog>
 }
 
+// AutoDialog is a Dialog that opens immediately when swapped into the page.
+templ AutoDialog(id, title string) {
+	<dialog id={ id } class="pc-dialog" data-auto-open aria-labelledby={ id + "-h" }>
+		<div class="dlg-title">
+			<h2 id={ id + "-h" }>{ title }</h2>
+			<button type="button" class="pc-seg pc-close" data-dialog-close aria-label={ i18n.T(ctx, "ui.close") }>×</button>
+		</div>
+		{ children... }
+	</dialog>
+}
+
+// Crumbs draws a breadcrumb navigation trail.
+templ Crumbs(items ...Crumb) {
+	<nav class="crumbs" aria-label="Breadcrumb">
+		for i, c := range items {
+			if i > 0 {
+				<span aria-hidden="true">/</span>
+			}
+			if c.Href != "" {
+				<a href={ templ.SafeURL(c.Href) }>{ c.Label }</a>
+			} else {
+				<span>{ c.Label }</span>
+			}
+		}
+	</nav>
+}
+
+// PageHead draws a standard .titleblock with .head (optional crumbs, h1, optional
+// subtitle) and any right-side actions or trailing children.
+templ PageHead(v PageHeadView) {
+	<div class="titleblock">
+		<div class="head">
+			if len(v.Crumbs) > 0 {
+				@Crumbs(v.Crumbs...)
+			}
+			<h1>{ v.Title }</h1>
+			if v.Note != "" {
+				<p class="subtle">{ v.Note }</p>
+			}
+		</div>
+		{ children... }
+	</div>
+}
+
+// ActionRow draws one row inside an .act-rows Actions area.
+templ ActionRow(a Action, what string) {
+	<div class="row act">
+		@ActionButton(a)
+		<span class="subtle">{ what }</span>
+	</div>
+}
+
+// CSRFInput emits the hidden CSRF token field for a POST form.
+templ CSRFInput() {
+	<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+}
+
+// PostForm draws a POST form with the hidden CSRF token already included.
+templ PostForm(action, class string) {
+	<form method="post" action={ templ.SafeURL(action) } class={ class }>
+		<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+		{ children... }
+	</form>
+}
+
+// FieldErr draws an inline field validation error when msg is non-empty.
+templ FieldErr(msg string) {
+	if msg != "" {
+		<p class="err" role="alert">{ msg }</p>
+	}
+}
+
+// CancelLink draws a form's Cancel link wired to Escape via data-cancel.
+templ CancelLink(href string) {
+	<a href={ templ.SafeURL(href) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+}
+
+// FormActions draws a standard submit button + CancelLink action bar.
+templ FormActions(submitLabel, submitAction, cancelHref string, kind ActionKind) {
+	<div class="form-actions">
+		<button type="submit" class={ actionClass(Action{Kind: kind}) } data-action={ submitAction }>{ submitLabel }</button>
+		if cancelHref != "" {
+			@CancelLink(cancelHref)
+		}
+	</div>
+}
+
+// Poll draws an htmx self-replacing polling container.
+templ Poll(id, href, every string) {
+	<div id={ id } hx-get={ href } hx-trigger={ "every " + every } hx-select={ "#" + id } hx-target={ "#" + id } hx-swap="outerHTML">
+		{ children... }
+	</div>
+}
+
+// PWConfirm draws an inline password-confirmation disclosure form.
+templ PWConfirm(action, summaryLabel, pwLabel, confirmLabel, id string, danger bool) {
+	<details class="pw-confirm">
+		<summary class={ "pc-btn pc-sm", templ.KV("pc-dng", danger) }>{ summaryLabel }</summary>
+		<form method="post" action={ templ.SafeURL(action) } class="pw-confirm-form">
+			<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+			<label for={ id } class="lbl">{ pwLabel }</label>
+			<input id={ id } name="current_password" type="password" class="pc-inp" autocomplete="current-password" required/>
+			<button type="submit" class={ "pc-btn pc-sm", templ.KV("pc-dng", danger), templ.KV("pc-pri", !danger) }>{ confirmLabel }</button>
+		</form>
+	</details>
+}
+
 // Status is a marker with its word. kind: ok look blocked broken unknown off
 // paused running gone. For healthy states the word stays subtle.
 templ Status(kind, word string) {

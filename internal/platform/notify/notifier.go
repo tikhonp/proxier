@@ -188,6 +188,12 @@ func (s *Service) compose(ctx context.Context, e events.Event, t events.Type, lo
 		return Message{}, fmt.Errorf("no text %q", key)
 	}
 	m := Message{Title: loc.T(key, args)}
+	if t.Variant != nil {
+		if v := t.Variant(e.Payload); v != "" && loc.Has(key+".body_"+v) {
+			m.Body = loc.T(key+".body_"+v, args)
+			return m, nil
+		}
+	}
 	if loc.Has(key + ".body") {
 		m.Body = loc.T(key+".body", args)
 	}

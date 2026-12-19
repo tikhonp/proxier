@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,9 +25,18 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/config"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/db/dbtest"
+	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/module"
+	"github.com/tikhonp/proxier/internal/platform/testwait"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
+
+// Owner is member 1 with the full Owner preset grant.
+var Owner = access.Who{Member: 1, Grant: access.PresetOwner.Grant()}
+
+// HX is the htmx request header.
+var HX = http.Header{"Hx-Request": {"true"}}
 
 const (
 	Username = "admin"
@@ -53,6 +64,10 @@ type Site struct {
 	App     *platform.App
 	Handler http.Handler
 	Now     time.Time // the clock of auth; move it with Advance
+
+	clockMu sync.Mutex
+	stopJob func()
+	stopDis func()
 }
 
 // New opens, migrates and (unless NoMember) creates the first member.
@@ -93,7 +108,7 @@ func New(t *testing.T, o Options) *Site {
 	}
 	s := &Site{T: t, App: app, Now: time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)}
 	app.Auth.Params = auth.Params{Memory: 1024, Time: 1, Threads: 1}
-	app.Auth.Now = func() time.Time { return s.Now }
+	app.Auth.Now = s.Clock
 	app.Auth.Sleep = func(context.Context, time.Duration) {}
 	s.Handler = app.HTTP()
 	if !o.NoMember {
@@ -104,8 +119,190 @@ func New(t *testing.T, o Options) *Site {
 	return s
 }
 
+// Clock returns the site's current fake time safely for concurrent goroutines.
+func (s *Site) Clock() time.Time {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	return s.Now
+}
+
+// SetNow sets the site's fake time safely for concurrent goroutines.
+func (s *Site) SetNow(t time.Time) {
+	s.clockMu.Lock()
+	s.Now = t
+	s.clockMu.Unlock()
+}
+
 // Advance moves the clock.
-func (s *Site) Advance(d time.Duration) { s.Now = s.Now.Add(d) }
+func (s *Site) Advance(d time.Duration) {
+	s.clockMu.Lock()
+	s.Now = s.Now.Add(d)
+	s.clockMu.Unlock()
+}
+
+// StartJobs starts the app's job pools with fast test poll intervals and stops
+// them automatically on test cleanup.
+func (s *Site) StartJobs() {
+	s.T.Helper()
+	if s.stopJob != nil {
+		return
+	}
+	s.App.Jobs.Poll = 5 * time.Millisecond
+	s.App.Jobs.SchedulerPoll = 20 * time.Millisecond
+	s.App.Jobs.Grace = 200 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := s.App.Jobs.Start(ctx); err != nil {
+			s.T.Errorf("jobs.Start: %v", err)
+		}
+	}()
+	var once sync.Once
+	s.stopJob = func() { once.Do(func() { cancel(); <-done; s.stopJob = nil }) }
+	s.T.Cleanup(s.stopJob)
+}
+
+// StopJobs stops running job pools if started.
+func (s *Site) StopJobs() {
+	if s.stopJob != nil {
+		s.stopJob()
+	}
+}
+
+// StartDispatcher starts the event dispatcher and stops it on cleanup.
+func (s *Site) StartDispatcher() {
+	s.T.Helper()
+	if s.stopDis != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.App.Dispatcher.Start(ctx)
+	}()
+	var once sync.Once
+	s.stopDis = func() { once.Do(func() { cancel(); <-done; s.stopDis = nil }) }
+	s.T.Cleanup(s.stopDis)
+}
+
+// StopDispatcher stops the event dispatcher if started.
+func (s *Site) StopDispatcher() {
+	if s.stopDis != nil {
+		s.stopDis()
+	}
+}
+
+// Drain waits until no jobs are running, interrupted, or due at the current clock.
+func (s *Site) Drain() {
+	s.T.Helper()
+	deadline := testwait.Deadline(60 * time.Second)
+	calm := 0
+	for time.Now().Before(deadline) {
+		var n int
+		if err := s.App.DB.R.Get(&n, `
+			SELECT count(*) FROM jobs
+			WHERE state IN ('running', 'interrupted') OR (state = 'queued' AND run_after <= ?)`, db.At(s.App.Jobs.Now())); err != nil {
+			s.T.Fatal(err)
+		}
+		if n == 0 {
+			if calm++; calm >= 3 {
+				return
+			}
+		} else {
+			calm = 0
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.T.Fatal("jobs did not become idle")
+}
+
+// RunSchedule enqueues the named schedule's job immediately and returns its ID.
+func (s *Site) RunSchedule(name string) int64 {
+	s.T.Helper()
+	ctx := context.Background()
+	for _, mod := range s.App.Modules {
+		jd, ok := mod.(module.JobDeclarer)
+		if !ok {
+			continue
+		}
+		for _, sc := range jd.Schedules() {
+			if sc.Name != name {
+				continue
+			}
+			req, err := sc.Request(ctx)
+			if err != nil {
+				s.T.Fatal(err)
+			}
+			req.CreatedBy = "schedule:" + name
+			e, err := s.App.Jobs.EnqueueNow(ctx, req)
+			if err != nil {
+				s.T.Fatal(err)
+			}
+			return e.ID
+		}
+	}
+	s.T.Fatalf("no schedule %s", name)
+	return 0
+}
+
+// Events returns recorded events of typ (or all when typ == ""), oldest first.
+func (s *Site) Events(typ string) []events.Event {
+	s.T.Helper()
+	list, err := events.List(context.Background(), s.App.DB.R, events.Filter{Type: typ, Limit: 200})
+	if err != nil {
+		s.T.Fatal(err)
+	}
+	slices.Reverse(list)
+	return list
+}
+
+// LastJob returns the newest job of typ.
+func (s *Site) LastJob(typ string) jobs.Job {
+	s.T.Helper()
+	list, err := s.App.Jobs.List(context.Background(), jobs.Filter{Type: typ, Limit: 1})
+	if err != nil {
+		s.T.Fatal(err)
+	}
+	if len(list) == 0 {
+		s.T.Fatalf("no job of type %s", typ)
+	}
+	return list[0]
+}
+
+// JobLog returns all log lines of job id joined with newlines.
+func (s *Site) JobLog(id int64) string {
+	s.T.Helper()
+	lines, err := s.App.Jobs.LogAfter(context.Background(), id, 0, 2000)
+	if err != nil {
+		s.T.Fatal(err)
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l.Text)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// Exec runs a SQL write statement on the site's database.
+func (s *Site) Exec(query string, args ...any) {
+	s.T.Helper()
+	dbtest.MustExec(s.T, s.App.DB, query, args...)
+}
+
+// Count runs a single-int SQL query on the site's database.
+func (s *Site) Count(query string, args ...any) int {
+	s.T.Helper()
+	return dbtest.Count(s.T, s.App.DB, query, args...)
+}
+
+// WaitFor polls cond up to 30 seconds (scaled by testwait).
+func (s *Site) WaitFor(what string, cond func() bool) {
+	s.T.Helper()
+	dbtest.WaitFor(s.T, 30*time.Second, what, cond)
+}
 
 // Req is one request.
 type Req struct {
@@ -221,14 +418,59 @@ func (l *Login) Get(path string, h ...http.Header) *httptest.ResponseRecorder {
 }
 
 // Post is a signed-in POST with the CSRF field filled in.
-func (l *Login) Post(path string, form url.Values) *httptest.ResponseRecorder {
+func (l *Login) Post(path string, form url.Values, h ...http.Header) *httptest.ResponseRecorder {
 	if form == nil {
 		form = url.Values{}
 	}
 	if form.Get("_csrf") == "" {
 		form.Set("_csrf", l.CSRF)
 	}
-	return l.Site.Do(Req{Method: http.MethodPost, Path: path, Form: form, Cookies: []*http.Cookie{l.Cookie}})
+	r := Req{Method: http.MethodPost, Path: path, Form: form, Cookies: []*http.Cookie{l.Cookie}}
+	if len(h) > 0 {
+		r.Header = h[0]
+	}
+	return l.Site.Do(r)
+}
+
+// MustGet performs a signed-in GET, asserting status 200 and returning the body.
+func (l *Login) MustGet(path string, h ...http.Header) string {
+	l.Site.T.Helper()
+	rec := l.Get(path, h...)
+	if rec.Code != http.StatusOK {
+		l.Site.T.Fatalf("GET %s = %d: %s", path, rec.Code, Excerpt(rec.Body.String()))
+	}
+	return rec.Body.String()
+}
+
+// MustPost performs a signed-in POST asserting wantCode and returning the body.
+func (l *Login) MustPost(path string, form url.Values, wantCode int, h ...http.Header) string {
+	l.Site.T.Helper()
+	rec := l.Post(path, form, h...)
+	if rec.Code != wantCode {
+		l.Site.T.Fatalf("POST %s = %d, want %d: %s", path, rec.Code, wantCode, Excerpt(rec.Body.String()))
+	}
+	return rec.Body.String()
+}
+
+// MustRedirect performs a signed-in POST asserting 303 and a Location matching wantLoc
+// (or prefix when wantLoc ends with "*").
+func (l *Login) MustRedirect(path string, form url.Values, wantLoc string) string {
+	l.Site.T.Helper()
+	rec := l.Post(path, form)
+	if rec.Code != http.StatusSeeOther {
+		l.Site.T.Fatalf("POST %s = %d, want 303: %s", path, rec.Code, Excerpt(rec.Body.String()))
+	}
+	loc := rec.Header().Get("Location")
+	if wantLoc != "" {
+		if p, ok := strings.CutSuffix(wantLoc, "*"); ok {
+			if !strings.HasPrefix(loc, p) {
+				l.Site.T.Fatalf("POST %s Location = %q, want prefix %q", path, loc, p)
+			}
+		} else if loc != wantLoc {
+			l.Site.T.Fatalf("POST %s Location = %q, want %q", path, loc, wantLoc)
+		}
+	}
+	return loc
 }
 
 // File is an uploaded file of PostMultipart.

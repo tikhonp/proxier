@@ -66,9 +66,9 @@ func Who(ctx context.Context) access.Who {
 }
 
 // OwnerNote is " · owner anna" for a thing of another member, shown on the
-// thing's page to whoever reads everyone's; "" for the member's own.
+// thing's page to whoever reads everyone's; "" for the member's own or shared (0).
 func OwnerNote(ctx context.Context, owner int64) string {
-	if owner == Who(ctx).Member {
+	if owner == 0 || owner == Who(ctx).Member {
 		return ""
 	}
 	name, ok := MemberName(ctx, owner)

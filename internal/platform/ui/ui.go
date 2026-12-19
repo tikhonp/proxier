@@ -10,11 +10,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"path"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/a-h/templ"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/settings"
 )
 
 //go:embed static
@@ -243,9 +247,14 @@ type SettingsGroup struct {
 // with a GET.
 type FilterForm struct {
 	Action  string
+	Search  *FilterInput
 	Selects []FilterSelect
 	Hidden  map[string]string // filters to keep
 	Apply   string            // already translated
+}
+
+type FilterInput struct {
+	Name, Value, Placeholder, Class string
 }
 
 type FilterSelect struct {
@@ -255,6 +264,174 @@ type FilterSelect struct {
 }
 
 type FilterOption struct{ Value, Label string }
+
+// Crumb is one breadcrumb item; Href == "" renders the current page span.
+type Crumb struct {
+	Label string
+	Href  string
+}
+
+// PageHeadView feeds PageHead.
+type PageHeadView struct {
+	Crumbs []Crumb
+	Title  string
+	Note   string
+}
+
+// EventLine is one compact activity row on an entity page.
+type EventLine struct {
+	Time string
+	Text string
+}
+
+// SecretURLView feeds SecretURL (.urlfield with masked/revealed toggle and copy).
+type SecretURLView struct {
+	ID           string
+	Target       string // defaults to "#" + ID when empty
+	Full         string
+	Masked       string
+	RevealHref   string
+	HideHref     string
+	RevealAction string
+	RevealLabel  string
+	HideLabel    string
+	CopyLabel    string
+	Revealed     bool
+}
+
+// QRSlotView feeds QRSlot (.qrslot toggle + SVG QR code).
+type QRSlotView struct {
+	ID         string
+	ShowHref   string
+	HideHref   string
+	ShowAction string
+	ShowLabel  string
+	HideLabel  string
+	Label      string
+	URL        string
+	Shown      bool
+}
+
+// SettingsSectionView feeds SettingsSectionPage.
+type SettingsSectionView struct {
+	Slug     string
+	TitleKey string
+	NoteKey  string
+	Action   string
+	Section  settings.Section
+	Groups   []SettingsGroup
+	Values   []settings.Value
+	Errors   settings.FieldErrors
+	Saved    bool
+	Alert    templ.Component
+}
+
+// AgentFormView feeds AgentFormPage. Children render inside the Context fieldset.
+type AgentFormView struct {
+	Crumbs       []Crumb
+	Title        string
+	Subtitle     string
+	Action       string
+	FormID       string
+	Problem      string
+	ProblemHelp  string
+	Agent        string
+	For          string
+	Error        string
+	Can          []string
+	Cant         []string
+	LiveAlert    string
+	SubmitAction string
+	CancelHref   string
+}
+
+// AgentResultLink is one navigation link at the right of AgentResultPage's actions.
+type AgentResultLink struct {
+	Href   string
+	Label  string
+	Action string
+}
+
+// AgentResultView feeds AgentResultPage.
+type AgentResultView struct {
+	Crumbs      []Crumb
+	Title       string
+	AgainHref   string
+	AgainAction string
+	Masked      string
+	Prompt      string
+	Size        string
+	ExpiresKey  string
+	RevokeKey   string
+	CopyAction  string
+	ExpiresAt   time.Time
+	Repeated    bool
+	Links       []AgentResultLink
+}
+
+// AgentBandView feeds AgentBand.
+type AgentBandView struct {
+	ID            int64
+	Agent         string
+	Problem       string
+	CountsText    string
+	ActivityHref  string
+	ChangesAction string
+	RevokeAction  string
+	RevokeHref    string
+	RevokeBody    string
+	ExpiresAt     time.Time
+	CanRevoke     bool
+}
+
+// JobStepKind maps a job step state string to a Status marker kind.
+func JobStepKind(state string) string {
+	switch state {
+	case "succeeded":
+		return "ok"
+	case "running":
+		return "running"
+	case "failed":
+		return "broken"
+	case "skipped", "cancelled":
+		return "off"
+	default:
+		return "unknown"
+	}
+}
+
+// TreeRow is one directory or file line in a sorted file tree.
+type TreeRow struct {
+	Path  string
+	Name  string
+	Depth int
+	Dir   bool
+}
+
+// TreeRows turns sorted relative file paths into indented TreeRows with directory headings.
+func TreeRows(paths []string) []TreeRow {
+	sorted := append([]string(nil), paths...)
+	sort.Strings(sorted)
+	var rows []TreeRow
+	var prev []string
+	for _, p := range sorted {
+		dir := path.Dir(p)
+		var dirs []string
+		if dir != "." {
+			dirs = strings.Split(dir, "/")
+		}
+		common := 0
+		for common < len(prev) && common < len(dirs) && prev[common] == dirs[common] {
+			common++
+		}
+		for i := common; i < len(dirs); i++ {
+			rows = append(rows, TreeRow{Path: strings.Join(dirs[:i+1], "/"), Name: dirs[i] + "/", Depth: i, Dir: true})
+		}
+		prev = dirs
+		rows = append(rows, TreeRow{Path: p, Name: path.Base(p), Depth: len(dirs)})
+	}
+	return rows
+}
 
 // JobsCellView feeds the header jobs cell.
 type JobsCellView struct {

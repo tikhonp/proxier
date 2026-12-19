@@ -920,10 +920,12 @@ func TestActionRowsShareAButtonColumn(t *testing.T) {
 		}
 		lines := strings.Split(string(b), "\n")
 		for i, l := range lines {
-			// an action row: a call of a page's actionRow, or one written out
-			// (actionRow's own body, right under its templ line, is neither)
-			call := strings.HasPrefix(strings.TrimSpace(l), "@actionRow(")
-			literal := strings.Contains(l, `<div class="row act">`) && !strings.HasPrefix(lines[max(i-1, 0)], "templ actionRow(")
+			// an action row: a call of actionRow / ui.ActionRow, or one written out
+			// (actionRow/ActionRow's own body, right under its templ line, is neither)
+			trim := strings.TrimSpace(l)
+			call := strings.HasPrefix(trim, "@actionRow(") || strings.HasPrefix(trim, "@ui.ActionRow(")
+			prev := lines[max(i-1, 0)]
+			literal := strings.Contains(l, `<div class="row act">`) && !strings.HasPrefix(prev, "templ actionRow(") && !strings.HasPrefix(prev, "templ ActionRow(")
 			if !call && !literal {
 				continue
 			}

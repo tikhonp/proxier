@@ -6,9 +6,11 @@ package i18n
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -34,8 +36,53 @@ type Message struct{ EN, RU string }
 // Messages is a module's catalog: key → message.
 type Messages map[string]Message
 
+// Merge combines several Messages maps into one.
+func Merge(sets ...Messages) Messages {
+	n := 0
+	for _, s := range sets {
+		n += len(s)
+	}
+	out := make(Messages, n)
+	for _, s := range sets {
+		maps.Copy(out, s)
+	}
+	return out
+}
+
 // Args fill {name} placeholders.
 type Args map[string]any
+
+// PlainArgs converts a JSON/event payload map into Args, formatting whole
+// numbers without thousands grouping so IDs and counts stay plain.
+func PlainArgs(m map[string]any) Args {
+	out := make(Args, len(m))
+	for k, v := range m {
+		switch x := v.(type) {
+		case float64:
+			if x == float64(int64(x)) {
+				out[k] = strconv.FormatInt(int64(x), 10)
+			} else {
+				out[k] = x
+			}
+		case int:
+			out[k] = strconv.Itoa(x)
+		case int64:
+			out[k] = strconv.FormatInt(x, 10)
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// Truncate cuts s to at most maxRunes runes, appending suffix when cut.
+func Truncate(s string, maxRunes int, suffix string) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + suffix
+}
 
 // Catalog holds every module's messages.
 type Catalog struct {

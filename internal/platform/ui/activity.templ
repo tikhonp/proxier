@@ -1,0 +1,17 @@
+package ui
+
+// ActivityArea draws a compact recent-activity section on an entity page.
+templ ActivityArea(title, emptyText, allHref, allLabel string, items []EventLine) {
+	@Area(title, "") {
+		if len(items) == 0 {
+			<p class="area-body subtle">{ emptyText }</p>
+		} else {
+			for _, e := range items {
+				<div class="row evt"><span class="t">{ e.Time }</span><span>{ e.Text }</span></div>
+			}
+		}
+		if allHref != "" {
+			<p class="foot"><a href={ templ.SafeURL(allHref) }>{ allLabel }</a></p>
+		}
+	}
+}

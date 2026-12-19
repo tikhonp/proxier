@@ -62,6 +62,16 @@ func MemberActors(id int64) []string {
 // JobActor is the actor of an event recorded by job id.
 func JobActor(id int64) string { return fmt.Sprintf("job:%d", id) }
 
+// JobID parses the job ID from a "job:<id>" actor string.
+func JobID(actor string) (int64, bool) {
+	rest, ok := strings.CutPrefix(actor, "job:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	return id, err == nil && id > 0
+}
+
 // AgentActor is the actor of an event recorded for an agent session: the
 // coding agent a member handed a draft or a base config to. Session IDs are
 // each module's own.
@@ -74,12 +84,55 @@ type Subject struct {
 	ID   string
 }
 
+// IntSubject builds a Subject with a decimal integer ID.
+func IntSubject(typ string, id int64) Subject {
+	return Subject{Type: typ, ID: strconv.FormatInt(id, 10)}
+}
+
+// Int64 parses the subject's decimal ID.
+func (s Subject) Int64() (int64, bool) {
+	id, err := strconv.ParseInt(s.ID, 10, 64)
+	return id, err == nil
+}
+
 // String renders "server:12", or "" for no subject.
 func (s Subject) String() string {
 	if s.Type == "" {
 		return ""
 	}
 	return s.Type + ":" + s.ID
+}
+
+// ForModule stamps Module onto every event type and returns the slice.
+func ForModule(mod string, types ...Type) []Type {
+	for i := range types {
+		types[i].Module = mod
+	}
+	return types
+}
+
+// NotCancelled is a NotifyIf predicate that suppresses notifications for
+// events carrying cancelled=true.
+func NotCancelled(p map[string]any) bool { return !Bool(p, "cancelled") }
+
+// Bool reads a boolean payload field.
+func Bool(p map[string]any, key string) bool {
+	b, _ := p[key].(bool)
+	return b
+}
+
+// Int reads a numeric payload field decoded from JSON or Go ints.
+func Int(p map[string]any, key string) int {
+	switch v := p[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	default:
+		return 0
+	}
 }
 
 // Event is one recorded fact.

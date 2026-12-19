@@ -1,0 +1,150 @@
+package ui
+
+import (
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/platform/agentapi"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+)
+
+// AgentFormPage draws the shared coding-agent hand-off form. Its children
+// render inside the Context <fieldset class="fs">.
+templ AgentFormPage(s Shell, v AgentFormView) {
+	@Layout(s) {
+		@PageHead(PageHeadView{Crumbs: v.Crumbs, Title: v.Title, Note: v.Subtitle})
+		if v.Error != "" {
+			@Alert("love", "alert") {
+				{ v.Error }
+			}
+		}
+		<form method="post" action={ templ.SafeURL(v.Action) } class="form agent-form">
+			<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+			<input type="hidden" name="form_id" value={ v.FormID }/>
+			<div class="field">
+				<label for="ag-problem">{ i18n.T(ctx, "agent.problem") }</label>
+				<textarea id="ag-problem" name="problem" class="pc-inp" rows="5" required maxlength={ strconv.Itoa(agentapi.MaxProblemRunes) } aria-invalid?={ v.Error != "" && v.Problem == "" }>{ v.Problem }</textarea>
+				<p class="help">{ v.ProblemHelp }</p>
+			</div>
+			<fieldset class="fs">
+				<legend>{ i18n.T(ctx, "agent.context") }</legend>
+				{ children... }
+			</fieldset>
+			<fieldset class="pause-opts">
+				<legend class="sm subtle">{ i18n.T(ctx, "agent.agent") }</legend>
+				for _, a := range agentapi.Agents {
+					<label class="pc-opt"><input type="radio" name="agent" value={ a } checked?={ v.Agent == a }/> { i18n.T(ctx, "agent.agent."+a) }</label>
+				}
+				<p class="help">{ i18n.T(ctx, "agent.agent.note") }</p>
+			</fieldset>
+			<fieldset class="pause-opts">
+				<legend class="sm subtle">{ i18n.T(ctx, "agent.for") }</legend>
+				for _, m := range agentapi.FormDurations {
+					<label class="pc-opt"><input type="radio" name="for" value={ m } checked?={ v.For == m }/> { i18n.T(ctx, "agent.for."+m) }</label>
+				}
+			</fieldset>
+			<div class="agent-scope">
+				<div>
+					<p class="pc-label">{ i18n.T(ctx, "agent.can") }</p>
+					<ul class="plain">
+						for _, line := range v.Can {
+							<li>{ line }</li>
+						}
+					</ul>
+				</div>
+				<div>
+					<p class="pc-label">{ i18n.T(ctx, "agent.cant") }</p>
+					<ul class="plain">
+						for _, line := range v.Cant {
+							<li>{ line }</li>
+						}
+					</ul>
+				</div>
+			</div>
+			if v.LiveAlert != "" {
+				@Alert("gold", "status") {
+					{ v.LiveAlert }
+				}
+			}
+			@FormActions(i18n.T(ctx, "agent.create"), v.SubmitAction, v.CancelHref, Primary)
+		</form>
+	}
+}
+
+// AgentResultPage draws the one-time prompt hand-off result (or repeated-post band).
+templ AgentResultPage(s Shell, v AgentResultView) {
+	@Layout(s) {
+		@PageHead(PageHeadView{Crumbs: v.Crumbs, Title: v.Title})
+		if v.Repeated {
+			@Band("gold") {
+				<span class="gold bold">{ i18n.T(ctx, "agent.repeated.title") }</span>
+				<span class="subtle">{ i18n.T(ctx, "agent.repeated.body") }</span>
+				<span class="flex1"></span>
+				<a href={ templ.SafeURL(v.AgainHref) } class="pc-btn pc-sm" data-action={ v.AgainAction }>{ i18n.T(ctx, "agent.repeated.again") }</a>
+			}
+		} else {
+			<section class="area agent-out" aria-label={ i18n.T(ctx, "agent.prompt") }>
+				<div class="pc-title">
+					<h2>{ i18n.T(ctx, "agent.prompt") }</h2>
+					<span class="note">{ i18n.T(ctx, "agent.prompt.note", i18n.Args{"size": v.Size}) }</span>
+				</div>
+				<pre class="agent-prompt" tabindex="0">{ v.Masked }</pre>
+				@Alert("gold", "status") {
+					<p>
+						<b>{ i18n.T(ctx, "agent.secret.warn") }</b>
+						{ i18n.T(ctx, v.ExpiresKey) + " " }
+						@TimeThen(v.ExpiresAt, ". "+i18n.T(ctx, v.RevokeKey))
+					</p>
+				}
+				<div class="form-actions">
+					<button type="button" class="pc-btn pc-pri" data-action={ v.CopyAction } data-copy={ v.Prompt }>{ i18n.T(ctx, "agent.copy") }</button>
+					<span class="subtle sm">{ i18n.T(ctx, "agent.copy.then") }</span>
+					<span class="flex1"></span>
+					for _, l := range v.Links {
+						<a href={ templ.SafeURL(l.Href) } class="pc-btn pc-ghost" data-action={ l.Action }>{ l.Label }</a>
+					}
+				</div>
+			</section>
+		}
+	}
+}
+
+// AgentBand draws the active-agent-session banner over an editor or entity page.
+templ AgentBand(b AgentBandView) {
+	@Band("iris") {
+		<span class="iris bold">{ i18n.T(ctx, "agent.band.title", i18n.Args{"agent": i18n.T(ctx, "agent.agent."+b.Agent)}) }</span>
+		<span class="subtle">{ b.Problem }</span>
+		<span class="sm subtle">
+			{ b.CountsText } ·
+			{ i18n.T(ctx, "agent.band.expires") + " " }
+			@Time(b.ExpiresAt)
+		</span>
+		<span class="flex1"></span>
+		<a href={ templ.SafeURL(b.ActivityHref) } class="pc-btn pc-sm" data-action={ b.ChangesAction }>{ i18n.T(ctx, "agent.band.changes") }</a>
+		if b.CanRevoke {
+			@ActionButton(Action{
+				ID: b.RevokeAction, Label: "agent.band.revoke", Method: "POST", Href: b.RevokeHref, Small: true, Kind: Danger,
+				Confirm: &Confirm{Strength: 1, Title: i18n.T(ctx, "agent.revoke.title"), Body: b.RevokeBody},
+			})
+		}
+	}
+}
+
+// DraftPoller polls pollHref every 10s with #ed-revision while an agent session is open.
+templ DraftPoller(pollHref string) {
+	<div id="ed-poll" hx-get={ pollHref } hx-trigger="every 10s" hx-include="#ed-revision" hx-swap="outerHTML"></div>
+}
+
+// DraftStaleBand notifies the editor that the draft or base version changed elsewhere.
+templ DraftStaleBand(title, body, reloadHref, reloadAction, reloadLabel, copyLabel string, dataEdReload bool) {
+	<div id="ed-poll" data-ed-stale>
+		@Band("gold") {
+			<span class="gold bold">{ title }</span>
+			<span class="subtle">{ body }</span>
+			<span class="flex1"></span>
+			if copyLabel != "" {
+				<button type="button" class="pc-btn pc-sm" data-copy-draft>{ copyLabel }</button>
+			}
+			<a href={ templ.SafeURL(reloadHref) } class="pc-btn pc-sm" data-action={ reloadAction } data-ed-reload?={ dataEdReload }>{ reloadLabel }</a>
+		}
+	</div>
+}

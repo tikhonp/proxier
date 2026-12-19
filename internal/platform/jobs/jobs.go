@@ -101,10 +101,57 @@ type Info struct {
 	Subject     events.Subject
 	CreatedBy   string
 	RetryOf     int64
+	Step        string          // failed or cancelled step name in callbacks
+	RawPayload  json.RawMessage // job JSON payload in callbacks
 }
 
 // Actor is the event actor for work done by this job: "job:<id>".
 func (i Info) Actor() string { return events.JobActor(i.ID) }
+
+// DecodePayload decodes the job's JSON payload into v.
+func (i Info) DecodePayload(v any) error { return json.Unmarshal(i.RawPayload, v) }
+
+// CancellableStep wraps a step function with a context cancelled when
+// r.Cancelling() closes, mapping context.Canceled to ErrCancelled.
+func CancellableStep(name string, fn func(context.Context, *Run) error) Step {
+	return Step{Name: name, Run: func(ctx context.Context, r *Run) error {
+		sctx, stop := r.Context(ctx)
+		defer stop()
+		err := fn(sctx, r)
+		if err != nil {
+			select {
+			case <-r.Cancelling():
+				return ErrCancelled
+			default:
+			}
+		}
+		return err
+	}}
+}
+
+// MaintenanceJob builds a quiet single-attempt maintenance job type.
+func MaintenanceJob(name string, steps ...Step) Type {
+	return Type{Name: name, Queue: Maintenance, MaxAttempts: 1, Quiet: true, Steps: steps}
+}
+
+// Periodic builds a schedule that enqueues a job with optional coalescing key.
+func Periodic(name string, every, jitter time.Duration, coalesce string) Schedule {
+	return Schedule{
+		Name: name, Every: every, Jitter: jitter,
+		Request: func(context.Context) (Request, error) {
+			return Request{Type: name, CoalescingKey: coalesce}, nil
+		},
+	}
+}
+
+// RecordFailed records the platform's standard job.failed event inside tx.
+func RecordFailed(ctx context.Context, tx sqlx.ExtContext, ev *events.Catalog, j Info, err error) error {
+	_, rerr := ev.Record(ctx, tx, events.Event{
+		Type: "job.failed", Actor: j.Actor(), Subject: events.IntSubject("job", j.ID),
+		Payload: map[string]any{"type": j.Type, "step": j.Step, "error": cut(err.Error(), 500)},
+	})
+	return rerr
+}
 
 // Request asks for a job.
 type Request struct {
