@@ -231,6 +231,31 @@ func (q Query) Toggle(k, v string) Query {
 	return q.With(k, v)
 }
 
+// WithID wraps an Echo handler that loads an entity by route parameter name.
+func WithID[T any](param string, load func(context.Context, int64) (T, error), fn func(*echo.Context, T) error) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		id, err := ParamID(c, param)
+		if err != nil {
+			return err
+		}
+		v, err := load(c.Request().Context(), id)
+		if err != nil {
+			return err
+		}
+		return fn(c, v)
+	}
+}
+
+// PostAct wraps a POST handler that loads an entity, runs act, and redirects.
+func PostAct[T any](param string, load func(context.Context, int64) (T, error), act func(context.Context, T, string) error, redirect func(T) string) echo.HandlerFunc {
+	return WithID(param, load, func(c *echo.Context, v T) error {
+		if err := act(c.Request().Context(), v, ActorOf(c)); err != nil {
+			return err
+		}
+		return Redirect(c, redirect(v))
+	})
+}
+
 // Href encodes q onto base.
 func (q Query) Href(base string) string {
 	enc := url.Values(q).Encode()

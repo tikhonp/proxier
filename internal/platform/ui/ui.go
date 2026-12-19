@@ -400,6 +400,28 @@ func JobStepKind(state string) string {
 	}
 }
 
+// FieldView describes a standard labeled form input, textarea, or select field.
+type FieldView struct {
+	ID, Name, Label, Value, Type, Placeholder, Help, Err, Autocomplete, List, Class string
+	Required, Autofocus, Disabled, ReadOnly                                         bool
+}
+
+// DeletePageView feeds DeletePage for a standard destructive-confirmation page.
+type DeletePageView struct {
+	Crumbs        []Crumb
+	Title, Note   string
+	Body          string
+	Consequences  []string
+	Action        string
+	SubmitLabel   string
+	SubmitAction  string
+	CancelHref    string
+	TypeName      string // non-empty requires typing the name
+	TypeNameLabel string
+	Typed         string
+	Err           string
+}
+
 // TreeRow is one directory or file line in a sorted file tree.
 type TreeRow struct {
 	Path  string

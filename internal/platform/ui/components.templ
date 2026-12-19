@@ -210,17 +210,179 @@ templ Poll(id, href, every string) {
 	</div>
 }
 
-// PWConfirm draws an inline password-confirmation disclosure form.
-templ PWConfirm(action, summaryLabel, pwLabel, confirmLabel, id string, danger bool) {
-	<details class="pw-confirm">
-		<summary class={ "pc-btn pc-sm", templ.KV("pc-dng", danger) }>{ summaryLabel }</summary>
-		<form method="post" action={ templ.SafeURL(action) } class="pw-confirm-form">
-			<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
-			<label for={ id } class="lbl">{ pwLabel }</label>
-			<input id={ id } name="current_password" type="password" class="pc-inp" autocomplete="current-password" required/>
-			<button type="submit" class={ "pc-btn pc-sm", templ.KV("pc-dng", danger), templ.KV("pc-pri", !danger) }>{ confirmLabel }</button>
-		</form>
+// PWConfirm draws an inline password-confirmation disclosure form that submits
+// "password" and flips its summary label to Cancel while open.
+templ PWConfirm(action, label, pwLabel, confirm, id string, open, danger bool) {
+	<details class="pw-confirm" open?={ open }>
+		<summary class="pc-btn pc-sm"><span class="if-closed">{ label }</span><span class="if-open">{ i18n.T(ctx, "ui.cancel") }</span></summary>
+		@PostForm(action, "") {
+			<label class="lbl" for={ id }>{ pwLabel }</label>
+			<input id={ id } name="password" type="password" class="pc-inp" autocomplete="current-password" required/>
+			<button type="submit" class={ "pc-btn pc-sm", templ.KV("pc-dng", danger) }>{ confirm }</button>
+		}
 	</details>
+}
+
+// SetHead draws a settings-body heading with an optional subtitle.
+templ SetHead(title, note string) {
+	<div class="set-head">
+		<h2>{ title }</h2>
+		if note != "" {
+			<p class="subtle">{ note }</p>
+		}
+	</div>
+}
+
+// OptAlert renders Alert only when msg is non-empty.
+templ OptAlert(kind, role, msg string) {
+	if msg != "" {
+		@Alert(kind, role) {
+			{ msg }
+		}
+	}
+}
+
+// SavedAlert renders a green status alert inside .form when show is true.
+templ SavedAlert(show bool, msg string) {
+	if show && msg != "" {
+		<div class="form">
+			@Alert("pine", "status") {
+				{ msg }
+			}
+		</div>
+	}
+}
+
+// BandText draws a Band with a bold colored title and subtle body.
+templ BandText(kind, title, body string) {
+	@Band(kind) {
+		<span class={ kind, "bold" }>{ title }</span>
+		if body != "" {
+			<span class="subtle">{ body }</span>
+		}
+		{ children... }
+	}
+}
+
+// ColHead draws a table column-header row inside a .tbl box.
+templ ColHead(class string, labels ...string) {
+	<div class={ "colhead", class }>
+		for _, l := range labels {
+			<span>{ l }</span>
+		}
+	</div>
+}
+
+// TextField draws a standard labeled <input> field with error or help text.
+templ TextField(v FieldView) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<input
+			id={ v.ID }
+			name={ v.Name }
+			if v.Type != "" {
+				type={ v.Type }
+			}
+			class={ "pc-inp", v.Class }
+			value={ v.Value }
+			if v.Placeholder != "" {
+				placeholder={ v.Placeholder }
+			}
+			if v.Autocomplete != "" {
+				autocomplete={ v.Autocomplete }
+			}
+			if v.List != "" {
+				list={ v.List }
+			}
+			required?={ v.Required }
+			autofocus?={ v.Autofocus }
+			disabled?={ v.Disabled }
+			readonly?={ v.ReadOnly }
+			aria-invalid?={ v.Err != "" }
+		/>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// TextareaField draws a standard labeled <textarea> field with error or help text.
+templ TextareaField(v FieldView, rows int) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<textarea
+			id={ v.ID }
+			name={ v.Name }
+			class={ "pc-inp", v.Class }
+			rows={ num(rows) }
+			if v.Placeholder != "" {
+				placeholder={ v.Placeholder }
+			}
+			required?={ v.Required }
+			autofocus?={ v.Autofocus }
+			aria-invalid?={ v.Err != "" }
+		>{ v.Value }</textarea>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// SelectField draws a standard labeled <select> field with error or help text.
+templ SelectField(v FieldView, opts []FilterOption) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<select id={ v.ID } name={ v.Name } class={ "pc-inp", v.Class } disabled?={ v.Disabled } aria-invalid?={ v.Err != "" }>
+			for _, o := range opts {
+				<option value={ o.Value } selected?={ o.Value == v.Value }>{ o.Label }</option>
+			}
+		</select>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// CheckField draws a labeled checkbox with an optional subtle note.
+templ CheckField(name, label, note string, checked bool) {
+	<label class="check">
+		<input type="checkbox" name={ name } value="1" checked?={ checked }/>
+		{ label }
+		if note != "" {
+			<span class="subtle sm">· { note }</span>
+		}
+	</label>
+}
+
+// DeletePage draws a standard destructive confirmation form page.
+templ DeletePage(s Shell, v DeletePageView) {
+	@Layout(s) {
+		@PageHead(PageHeadView{Crumbs: v.Crumbs, Title: v.Title, Note: v.Note})
+		@PostForm(v.Action, "form") {
+			if v.Body != "" {
+				<p>{ v.Body }</p>
+			}
+			if len(v.Consequences) > 0 {
+				<ul class="dlg-list">
+					for _, c := range v.Consequences {
+						<li>{ c }</li>
+					}
+				</ul>
+			}
+			if v.TypeName != "" {
+				@TextField(FieldView{ID: "confirm-name", Name: "name", Label: v.TypeNameLabel, Value: v.Typed, Err: v.Err, Autocomplete: "off", Required: true, Autofocus: true})
+			} else {
+				@OptAlert("love", "alert", v.Err)
+			}
+			@FormActions(v.SubmitLabel, v.SubmitAction, v.CancelHref, Danger)
+		}
+	}
 }
 
 // Status is a marker with its word. kind: ok look blocked broken unknown off

@@ -334,7 +334,11 @@ func TestTemplateInvariants(t *testing.T) {
 		n := 0
 		for _, f := range files {
 			for i, l := range f.lines {
-				if !strings.Contains(l, `class="colhead `) {
+				trim := strings.TrimSpace(l)
+				if !strings.Contains(l, `class="colhead `) && !strings.HasPrefix(trim, "@ui.ColHead(") {
+					continue
+				}
+				if strings.HasPrefix(f.lines[max(i-1, 0)], "templ ColHead(") {
 					continue
 				}
 				n++
