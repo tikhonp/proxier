@@ -8,251 +8,193 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/a-h/templ"
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/mtvpn"
 	"github.com/tikhonp/proxier/internal/modules/routing/own"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
-	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-const listsPath = "/routing/lists"
+const (
+	listsPath  = "/routing/lists"
+	importPath = "/routing/import"
+)
 
-func listHref(id int64) string { return listsPath + "/" + i64(id) }
+func listHref(id int64) string   { return listsPath + "/" + i64(id) }
+func importHref(id int64) string { return importPath + "/" + i64(id) }
+func memberHref(ctx context.Context, s services.Item) string {
+	return cond(s.OwnerID == 0 || scope(ctx).Writable().Reads(s.OwnerID), svcHref(s.ID))
+}
 
-func (h *handler) registerLists(r web.Routes) {
-	rt := r.Area(access.Routing)
-	loadWrite := writable(h.Lists.Get, func(x lists.List) int64 { return x.OwnerID }, lists.ErrNotFound)
+func (h *handler) registerLists(rt web.AreaRoutes, rtAll *echo.Group) {
+	loadL, loadW, loadImp := scoped(h.Lists.Get, lists.ErrNotFound), scopedW(h.Lists.Get, func(x lists.List) int64 { return x.OwnerID }, lists.ErrNotFound), scoped(h.Import.Get, mtvpn.ErrNotFound)
 	rt.View.GET(listsPath, h.lists)
 	rt.Manage.GET(listsPath+"/new", func(c *echo.Context) error { return h.renderListForm(c, http.StatusOK, lists.List{}, "", "", nil) })
-	rt.Manage.POST(listsPath, h.saveList(false, loadWrite))
-	rt.View.GET(listsPath+"/:id", with(h.loadList, h.listPage))
-	rt.Manage.GET(listsPath+"/:id/edit", with(loadWrite, func(c *echo.Context, l lists.List) error {
+	rt.Manage.POST(listsPath, func(c *echo.Context) error { return h.saveList(c, lists.List{}) })
+	rt.View.GET(listsPath+"/:id", withID(loadL, h.listPage))
+	rtAll.POST(listsPath+"/:id/refresh", postRedir(loadL, func(c *echo.Context, l lists.List) (string, error) {
+		n, err := h.Refresh.RefreshList(c.Request().Context(), l.ID, web.ActorOf(c))
+		return listHref(l.ID) + "?refreshing=" + strconv.Itoa(n), web.NotFound(err, lists.ErrNotFound)
+	}))
+	rt.Manage.GET(listsPath+"/:id/edit", withID(loadW, func(c *echo.Context, l lists.List) error {
 		return h.renderListForm(c, http.StatusOK, l, l.Name, l.Description, nil)
 	}))
-	rt.Manage.POST(listsPath+"/:id/edit", h.saveList(true, loadWrite))
-	rt.Manage.POST(listsPath+"/:id/default", postAct(loadWrite, func(c *echo.Context, l lists.List) (string, error) {
-		ctx := c.Request().Context()
-		return listHref(l.ID), h.Lists.MakeDefault(ctx, l.ID, scope(ctx), web.ActorOf(c))
-	}))
-	rt.Manage.GET(listsPath+"/:id/add", with(loadWrite, func(c *echo.Context, l lists.List) error {
+	rt.Manage.POST(listsPath+"/:id/edit", withID(loadW, h.saveList))
+	rt.Manage.POST(listsPath+"/:id/default", postScope(loadW, func(l lists.List) int64 { return l.ID }, h.Lists.MakeDefault, func(l lists.List) string { return listHref(l.ID) }))
+	rt.Manage.GET(listsPath+"/:id/add", withID(loadW, func(c *echo.Context, l lists.List) error {
 		return h.renderAddToList(c, http.StatusOK, l, c.QueryParam("q"), nil, "")
 	}))
-	rt.Manage.POST(listsPath+"/:id/services", with(loadWrite, h.addToList))
-	rt.Manage.POST(listsPath+"/:id/services/order", with(loadWrite, h.orderList))
-	rt.Manage.POST(listsPath+"/:id/services/:service/remove", with(loadWrite, h.removeFromList))
-	rt.Manage.POST(listsPath+"/:id/services/:service/move", with(loadWrite, h.moveInList))
-	rt.Manage.GET(listsPath+"/:id/delete", with(loadWrite, func(c *echo.Context, l lists.List) error {
-		return h.renderDeleteList(c, http.StatusOK, l, "")
+	rt.Manage.POST(listsPath+"/:id/services", withID(loadW, h.addToList))
+	rt.Manage.POST(listsPath+"/:id/services/order", withID(loadW, h.orderList))
+	rt.Manage.POST(listsPath+"/:id/services/:service/remove", withID(loadW, h.removeFromList))
+	rt.Manage.POST(listsPath+"/:id/services/:service/move", withID(loadW, h.moveInList))
+	rt.Manage.GET(listsPath+"/:id/delete", withID(loadW, func(c *echo.Context, l lists.List) error { return h.renderDeleteList(c, http.StatusOK, l, "") }))
+	rt.Manage.POST(listsPath+"/:id/delete", withID(loadW, h.deleteList))
+	rt.Manage.GET(listPath+"/:id/lists", withID(h.loadSvc, func(c *echo.Context, it services.Item) error { return h.renderServiceLists(c, http.StatusOK, it, "") }))
+	rt.Manage.POST(listPath+"/:id/lists", withID(h.loadSvc, h.serviceLists))
+	rtAll.GET(importPath, func(c *echo.Context) error {
+		return web.Render(c, http.StatusOK, importPastePage(h.sh(c, listsPath, "mtvpn.title"), "", ""))
+	})
+	rtAll.POST(importPath, h.importPreview)
+	rtAll.GET(importPath+"/:id", withID(loadImp, func(c *echo.Context, im mtvpn.Import) error { return h.renderImport(c, http.StatusOK, im, nil) }))
+	rtAll.POST(importPath+"/:id", withID(loadImp, h.importRun))
+	rtAll.GET(importPath+"/:id/status", withID(loadImp, func(c *echo.Context, im mtvpn.Import) error {
+		if im.State != "running" {
+			c.Response().Header().Set("HX-Refresh", "true")
+		}
+		v, err := h.importView(c.Request().Context(), im)
+		return renderIf(c, err, importProgress(v))
 	}))
-	rt.Manage.POST(listsPath+"/:id/delete", with(loadWrite, h.deleteList))
-	rt.Manage.GET(listPath+"/:id/lists", with(h.load, func(c *echo.Context, it services.Item) error {
-		return h.renderServiceLists(c, http.StatusOK, it, "")
-	}))
-	rt.Manage.POST(listPath+"/:id/lists", with(h.load, h.serviceLists))
 }
 
-func (h *handler) loadList(c *echo.Context) (lists.List, error) {
-	return loadEntity(c, "id", h.Lists.Get, lists.ErrNotFound)
-}
-
-type targetView struct{ Name, Kind, Word, Href, Note string }
+type (
+	targetView struct{ Name, Kind, Word, Href, Note string }
+	listsEntry struct {
+		lists.Row
+		Targets []targetView
+	}
+	undoView    struct{ Moved, Owners, Targets, Order, Expect string }
+	membersView struct {
+		CanChange, Stale bool
+		View             lists.View
+		States           map[int64]string
+		Moved            int64
+		OrderCSV         string
+		Undo             *undoView
+	}
+	listPageView struct {
+		Line, Band string
+		Members    membersView
+		Targets    []targetView
+		Warnings   []lists.Warning
+		Activity   []ui.EventLine
+	}
+	importView struct {
+		Im                                                      mtvpn.Import
+		Counts, Ignored, ListName, Button, Base, Totals, Config string
+		Lists                                                   []lists.List
+		Errs                                                    map[string]string
+		Steps                                                   []ui.JobStep
+	}
+)
 
 func (h *handler) targetsOf(ctx context.Context, ts []lists.Target) ([]targetView, error) {
-	out := make([]targetView, len(ts))
+	out, err := make([]targetView, len(ts)), error(nil)
 	for i, t := range ts {
-		prefix := i18n.T(ctx, "lists.target."+t.Kind) + " · "
-		tv := targetView{Name: t.Name, Kind: pick(t.State == "active" || t.State == "enabled", "ok", "off"), Word: prefix + t.State}
+		pfx := tr(ctx, "lists.target."+t.Kind) + " · "
+		tv := targetView{Name: t.Name, Kind: pick(t.State == "active" || t.State == "enabled", "ok", "off"), Word: pfx + t.State}
 		if scope(ctx).Reads(t.OwnerID) {
-			switch t.Kind {
-			case "router":
-				if h.Routers != nil {
-					r, err := h.Routers.Get(ctx, t.ID, scope(ctx))
-					if err != nil {
-						return nil, err
-					}
-					k, w, _, err := h.routerWord(ctx, r)
-					if err != nil {
-						return nil, err
-					}
-					tv.Kind, tv.Word, tv.Href = k, prefix+w, routerHref(t.ID)
+			if t.Kind == "router" && h.Routers != nil {
+				r := ok2(&err, h.Routers.Get, ctx, t.ID, scope(ctx))
+				if err == nil {
+					var k, w string
+					k, w, _, err = h.routerWord(ctx, r)
+					tv.Kind, tv.Word, tv.Href = k, pfx+w, routerHref(t.ID)
 				}
-			case "shadowrocket":
+			} else if t.Kind == "shadowrocket" {
 				tv.Href = srHref(t.ID)
 				if t.State == "disabled" {
-					tv.Word = prefix + i18n.T(ctx, "shadowrocket.disabled")
-				} else if t.LastFetch.IsZero() {
-					tv.Word, tv.Note = prefix+i18n.T(ctx, "shadowrocket.never_fetched"), i18n.T(ctx, "shadowrocket.target.note")
+					tv.Word = pfx + tr(ctx, "shadowrocket.disabled")
 				} else {
-					tv.Word, tv.Note = prefix+i18n.T(ctx, "shadowrocket.fetched", i18n.Args{"ago": i18n.From(ctx).Ago(t.LastFetch)}), i18n.T(ctx, "shadowrocket.target.note")
+					tv.Note, tv.Word = tr(ctx, "shadowrocket.target.note"), pfx+pick(t.LastFetch.IsZero(), tr(ctx, "shadowrocket.never_fetched"), tr(ctx, "shadowrocket.fetched", A{"ago": i18n.From(ctx).Ago(t.LastFetch)}))
 				}
 			}
 		}
 		out[i] = tv
 	}
-	return out, nil
+	return out, err
 }
-
-type listsEntry struct {
-	lists.Row
-	Targets []targetView
-}
-
 func (h *handler) lists(c *echo.Context) error {
 	ctx := c.Request().Context()
 	rows, err := h.Lists.List(ctx, scope(ctx))
-	if err != nil {
-		return err
-	}
-	entries := make([]listsEntry, len(rows))
-	for i, r := range rows {
-		ts, err := h.targetsOf(ctx, r.Targets)
-		if err != nil {
-			return err
-		}
-		entries[i] = listsEntry{Row: r, Targets: ts}
-	}
-	return web.Render(c, http.StatusOK, listsPage(h.shell(c, i18n.T(ctx, "lists.title"), listsPath), entries, i18n.From(ctx).N("lists.status", int64(len(rows)))))
+	entries := mapSlice(rows, func(r lists.Row) listsEntry {
+		return listsEntry{Row: r, Targets: ok1(&err, h.targetsOf, ctx, r.Targets)}
+	})
+	return renderIf(c, err, listsPage(h.sh(c, listsPath, "lists.title"), entries, trN(ctx, "lists.status", len(rows))))
 }
-
 func (h *handler) renderListForm(c *echo.Context, status int, l lists.List, name, desc string, errs map[string]string) error {
-	ctx := c.Request().Context()
-	title := pick(l.ID != 0, i18n.T(ctx, "lists.edit.title", i18n.Args{"name": l.Name}), i18n.T(ctx, "lists.new.title"))
-	return web.Render(c, status, listFormPage(h.shell(c, title, listsPath), l, name, desc, errs))
+	return web.Render(c, status, listFormPage(h.sh(c, listsPath, pick(l.ID != 0, "lists.edit.title", "lists.new.title"), A{"name": l.Name}), l, name, desc, errs))
 }
-
-func (h *handler) saveList(editing bool, load func(*echo.Context) (lists.List, error)) echo.HandlerFunc {
-	return func(c *echo.Context) error {
-		ctx, name, desc := c.Request().Context(), c.FormValue("name"), c.FormValue("description")
-		var l lists.List
-		var id int64
-		var err error
-		if editing {
-			if l, err = load(c); err != nil {
-				return err
-			}
-			id = l.ID
-			_, err = h.Lists.Edit(ctx, id, scope(ctx), name, desc, web.ActorOf(c))
-		} else {
-			id, err = h.Lists.Create(ctx, web.Who(ctx).Member, name, desc, web.ActorOf(c))
-		}
-		return saveResult(c, err, listHref(id), func(errs map[string]string) error {
-			return h.renderListForm(c, http.StatusUnprocessableEntity, l, name, desc, errs)
-		})
+func (h *handler) saveList(c *echo.Context, l lists.List) error {
+	ctx, name, desc, id, err := c.Request().Context(), c.FormValue("name"), c.FormValue("description"), l.ID, error(nil)
+	if id != 0 {
+		_, err = h.Lists.Edit(ctx, id, scope(ctx), name, desc, web.ActorOf(c))
+	} else {
+		id, err = h.Lists.Create(ctx, web.Who(ctx).Member, name, desc, web.ActorOf(c))
 	}
+	return saveResult(c, err, listHref(id), func(errs map[string]string) error {
+		return h.renderListForm(c, http.StatusUnprocessableEntity, l, name, desc, errs)
+	})
 }
-
-type undoView struct{ Moved, Owners, Targets, Order, Expect string }
-
-type membersView struct {
-	CanChange, Stale bool
-	View             lists.View
-	States           map[int64]string
-	Moved            int64
-	OrderCSV         string
-	Undo             *undoView
-}
-
-type listPageView struct {
-	Line, Band string
-	Members    membersView
-	Targets    []targetView
-	Warnings   []lists.Warning
-	Activity   []ui.EventLine
-}
-
-func rowHref(href string) templ.Attributes {
-	return pick(href != "", templ.Attributes{"data-href": href}, templ.Attributes{})
-}
-
-func memberHref(ctx context.Context, s services.Item) string {
-	return cond(s.OwnerID == 0 || scope(ctx).Writable().Reads(s.OwnerID), svcHref(s.ID))
-}
-
-func csvIDs(ids []int64) string { return strings.Join(mapSlice(ids, i64), ",") }
-
 func parseCSV(s string) ([]int64, bool) {
 	var out []int64
 	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p == "" {
-			continue
+		if p = strings.TrimSpace(p); p != "" {
+			n, err := strconv.ParseInt(p, 10, 64)
+			if err != nil {
+				return nil, false
+			}
+			out = append(out, n)
 		}
-		n, err := strconv.ParseInt(p, 10, 64)
-		if err != nil {
-			return nil, false
-		}
-		out = append(out, n)
 	}
 	return out, true
 }
-
 func (h *handler) loadMembers(ctx context.Context, listID, moved int64) (membersView, error) {
-	v, err := h.Lists.View(ctx, listID, nil)
-	if err != nil {
-		return membersView{}, err
-	}
-	states, err := h.Refresh.States(ctx)
-	if err != nil {
-		return membersView{}, err
-	}
-	return membersView{
-		CanChange: scope(ctx).Writes(v.List.OwnerID), View: v, States: states, Moved: moved,
-		OrderCSV: csvIDs(mapSlice(v.Members, func(m lists.Member) int64 { return m.Service.ID })),
-	}, nil
+	var err error
+	v, states := ok2(&err, h.Lists.View, ctx, listID, nil), okC(&err, h.Refresh.States, ctx)
+	return membersView{CanChange: scope(ctx).Writes(v.List.OwnerID), View: v, States: states, Moved: moved, OrderCSV: strings.Join(mapSlice(v.Members, func(m lists.Member) string { return i64(m.Service.ID) }), ",")}, err
 }
-
 func (h *handler) listPage(c *echo.Context, l lists.List) error {
-	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
-	mv, err := h.loadMembers(ctx, l.ID, 0)
-	if err != nil {
-		return err
-	}
+	ctx, err := c.Request().Context(), error(nil)
+	mv, ts := ok2(&err, h.loadMembers, ctx, l.ID, int64(0)), ok1(&err, h.Lists.Targets, ctx, l.ID)
 	v := listPageView{
-		Members: mv,
-		Line: loc.N("lists.services_n", int64(len(mv.View.Members))) + " · " + loc.N("lists.domains_n", int64(mv.View.Result.Count())) +
-			web.OwnerNote(ctx, l.OwnerID) + cond(l.Default, " · "+i18n.T(ctx, "lists.default_line")),
-		Band: cond(web.QueryInt(c, "added") > 0, loc.N("lists.added_band", int64(web.QueryInt(c, "added")))),
+		Members: mv, Targets: ok1(&err, h.targetsOf, ctx, ts), Warnings: ok1(&err, h.Lists.Warnings, ctx, l.ID),
+		Activity: ok0(&err, func() ([]ui.EventLine, error) {
+			return h.recentActivity(ctx, lists.Subject(l.ID), l.Name, "routing.list_updated", func(p map[string]any) string { return "lists.event." + lists.Change(p) })
+		}),
+		Line: trN(ctx, "lists.services_n", len(mv.View.Members)) + " · " + trN(ctx, "lists.domains_n", mv.View.Result.Count()) + web.OwnerNote(ctx, l.OwnerID) + cond(l.Default, " · "+tr(ctx, "lists.default_line")),
+		Band: cond(web.QueryInt(c, "added") > 0, trN(ctx, "lists.added_band", web.QueryInt(c, "added"))),
 	}
-	if raw := c.QueryParam("refreshing"); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil {
-			v.Band = loc.N("refresh.refreshing_band", int64(n))
-		}
+	if n, nerr := strconv.Atoi(c.QueryParam("refreshing")); nerr == nil && c.QueryParam("refreshing") != "" {
+		v.Band = trN(ctx, "refresh.refreshing_band", n)
 	}
-	if ts, err := h.Lists.Targets(ctx, l.ID); err != nil {
-		return err
-	} else if v.Targets, err = h.targetsOf(ctx, ts); err != nil {
-		return err
-	}
-	if v.Warnings, err = h.Lists.Warnings(ctx, l.ID); err != nil {
-		return err
-	}
-	if v.Activity, err = h.recentActivity(ctx, lists.Subject(l.ID), l.Name, "routing.list_updated", func(p map[string]any) string {
-		return "lists.event." + lists.Change(p)
-	}); err != nil {
-		return err
-	}
-	return renderPage(h, c, http.StatusOK, l.Name, listsPath, rlistPage, v)
+	return renderIf(c, err, rlistPage(h.shell(c, l.Name, listsPath), v))
 }
-
 func (h *handler) answerMembers(c *echo.Context, l lists.List, moved int64, stale bool, undo *undoView) error {
 	if !web.HTMX(c) {
-		if stale {
+		return pick(stale, func() error {
 			return echo.NewHTTPError(http.StatusConflict, "the services changed meanwhile; reload the page")
-		}
-		return web.Redirect(c, listHref(l.ID))
+		}, func() error { return web.Redirect(c, listHref(l.ID)) })()
 	}
 	mv, err := h.loadMembers(c.Request().Context(), l.ID, moved)
-	if err != nil {
-		return err
-	}
 	mv.Stale, mv.Undo = stale, undo
-	return web.Render(c, http.StatusOK, membersArea(mv))
+	return renderIf(c, err, membersArea(mv))
 }
-
 func (h *handler) removeFromList(c *echo.Context, l lists.List) error {
 	sid, err := web.ParamID(c, "service")
 	if err != nil {
@@ -264,7 +206,6 @@ func (h *handler) removeFromList(c *echo.Context, l lists.List) error {
 	}
 	return h.answerMembers(c, l, 0, errors.Is(err, lists.ErrNotMember), nil)
 }
-
 func (h *handler) answerReorder(c *echo.Context, l lists.List, moved int64, before, after own.Result, err error) error {
 	if errors.Is(err, lists.ErrStaleOrder) {
 		return h.answerMembers(c, l, 0, true, nil)
@@ -272,16 +213,42 @@ func (h *handler) answerReorder(c *echo.Context, l lists.List, moved int64, befo
 	if err != nil {
 		return err
 	}
-	undo, err := h.undo(c.Request().Context(), l, before, after)
-	if err != nil {
-		return err
+	idsOf := func(r own.Result) []int64 {
+		return mapSlice(r.Services, func(o own.Owned) int64 { return o.ServiceID })
 	}
-	if moved == 0 {
-		moved = movedOne(order(before), order(after))
+	b, a, m := idsOf(before), idsOf(after), int64(0)
+	for i := range min(len(a), len(b)) {
+		if b[i] != a[i] {
+			m = pick(slices.Index(b, a[i]) > i, a[i], b[i])
+			break
+		}
 	}
-	return h.answerMembers(c, l, moved, false, undo)
+	var undo *undoView
+	if !slices.Equal(b, a) {
+		ctx, tags := c.Request().Context(), make(map[int64]string, len(after.Services))
+		for _, o := range after.Services {
+			tags[o.ServiceID] = o.Tag
+		}
+		undo = &undoView{Order: strings.Join(mapSlice(b, i64), ","), Expect: strings.Join(mapSlice(a, i64), ","), Moved: tr(ctx, "lists.undo.reordered"), Owners: tr(ctx, "lists.undo.no_owner")}
+		if i := slices.Index(a, m); slices.Index(b, m) > i && i+1 < len(a) {
+			undo.Moved = tr(ctx, "lists.undo.above", A{"tag": tags[m], "other": tags[a[i+1]]})
+		} else if i > 0 {
+			undo.Moved = tr(ctx, "lists.undo.below", A{"tag": tags[m], "other": tags[a[i-1]]})
+		}
+		if moves := own.Moved(before, after); len(moves) > 0 {
+			names := mapSlice(moves[:min(len(moves), 2)], func(mv own.Move) string { return mv.Name })
+			undo.Owners = trN(ctx, "lists.undo.owners", len(moves), A{"names": strings.Join(names, ", ") + cond(len(moves) > len(names), "…")})
+		}
+		ts, err := h.Lists.Targets(ctx, l.ID)
+		if err != nil {
+			return err
+		}
+		if len(ts) > 0 {
+			undo.Targets = tr(ctx, "lists.undo.targets", A{"targets": andList(ctx, mapSlice(ts, func(t lists.Target) string { return t.Name }))})
+		}
+	}
+	return h.answerMembers(c, l, pick(moved != 0, moved, m), false, undo)
 }
-
 func (h *handler) moveInList(c *echo.Context, l lists.List) error {
 	sid, err := web.ParamID(c, "service")
 	if err != nil {
@@ -291,7 +258,6 @@ func (h *handler) moveInList(c *echo.Context, l lists.List) error {
 	before, after, err := h.Lists.Move(ctx, l.ID, scope(ctx), sid, c.FormValue("dir") == "down", web.ActorOf(c))
 	return h.answerReorder(c, l, sid, before, after, err)
 }
-
 func (h *handler) orderList(c *echo.Context, l lists.List) error {
 	ids, ok := parseCSV(c.FormValue("order"))
 	expect, ok2 := parseCSV(c.FormValue("expect"))
@@ -302,95 +268,21 @@ func (h *handler) orderList(c *echo.Context, l lists.List) error {
 	before, after, err := h.Lists.SetOrder(ctx, l.ID, scope(ctx), ids, expect, web.ActorOf(c))
 	return h.answerReorder(c, l, 0, before, after, err)
 }
-
-func order(r own.Result) []int64 {
-	return mapSlice(r.Services, func(o own.Owned) int64 { return o.ServiceID })
-}
-
-func movedOne(before, after []int64) int64 {
-	for i := range after {
-		if i < len(before) && before[i] != after[i] {
-			if slices.Index(before, after[i]) > i {
-				return after[i]
-			}
-			return before[i]
-		}
-	}
-	return 0
-}
-
-func (h *handler) undo(ctx context.Context, l lists.List, before, after own.Result) (*undoView, error) {
-	b, a := order(before), order(after)
-	if slices.Equal(b, a) {
-		return nil, nil
-	}
-	tags := make(map[int64]string, len(after.Services))
-	for _, o := range after.Services {
-		tags[o.ServiceID] = o.Tag
-	}
-	u, m := &undoView{Order: csvIDs(b), Expect: csvIDs(a)}, movedOne(b, a)
-	i := slices.Index(a, m)
-	switch {
-	case slices.Index(b, m) > i && i+1 < len(a):
-		u.Moved = i18n.T(ctx, "lists.undo.above", i18n.Args{"tag": tags[m], "other": tags[a[i+1]]})
-	case i > 0:
-		u.Moved = i18n.T(ctx, "lists.undo.below", i18n.Args{"tag": tags[m], "other": tags[a[i-1]]})
-	default:
-		u.Moved = i18n.T(ctx, "lists.undo.reordered")
-	}
-	if moves := own.Moved(before, after); len(moves) == 0 {
-		u.Owners = i18n.T(ctx, "lists.undo.no_owner")
-	} else {
-		names := mapSlice(moves[:min(len(moves), 2)], func(mv own.Move) string { return mv.Name })
-		u.Owners = i18n.N(ctx, "lists.undo.owners", int64(len(moves)), i18n.Args{"names": strings.Join(names, ", ") + cond(len(moves) > len(names), "…")})
-	}
-	ts, err := h.Lists.Targets(ctx, l.ID)
-	if err != nil {
-		return nil, err
-	}
-	if len(ts) > 0 {
-		u.Targets = i18n.T(ctx, "lists.undo.targets", i18n.Args{"targets": andList(ctx, mapSlice(ts, func(t lists.Target) string { return t.Name }))})
-	}
-	return u, nil
-}
-
-type addToListView struct {
-	L       lists.List
-	Q, Err  string
-	Rows    []services.Row
-	Checked map[int64]bool
-}
-
 func (h *handler) renderAddToList(c *echo.Context, status int, l lists.List, q string, checked map[int64]bool, errMsg string) error {
-	ctx := c.Request().Context()
-	v := addToListView{L: l, Q: strings.TrimSpace(q), Err: errMsg, Checked: checked}
-	rows, err := h.Services.List(ctx, scope(ctx), services.Filter{})
+	ctx, q, err := c.Request().Context(), strings.TrimSpace(q), error(nil)
+	rows, in := ok2(&err, h.Services.List, ctx, scope(ctx), services.Filter{}), ok0(&err, func() (map[int64]bool, error) { return store.ServicesInList(ctx, h.DB.R, l.ID) })
 	if err != nil {
 		return err
 	}
-	in, err := store.ServicesInList(ctx, h.DB.R, l.ID)
-	if err != nil {
-		return err
-	}
-	lq := strings.ToLower(v.Q)
-	for _, r := range rows {
-		if !in[r.ID] && (lq == "" || strings.Contains(r.Tag, lq) || strings.Contains(strings.ToLower(r.Selector), lq) || strings.Contains(strings.ToLower(r.Name), lq)) {
-			v.Rows = append(v.Rows, r)
-		}
-	}
-	return renderPage(h, c, status, i18n.T(ctx, "lists.add.title", i18n.Args{"name": l.Name}), listsPath, addToListPage, v)
+	lq := strings.ToLower(q)
+	kept := slices.DeleteFunc(rows, func(r services.Row) bool {
+		return in[r.ID] || (lq != "" && !strings.Contains(r.Tag, lq) && !strings.Contains(strings.ToLower(r.Selector), lq) && !strings.Contains(strings.ToLower(r.Name), lq))
+	})
+	return web.Render(c, status, addToListPage(h.sh(c, listsPath, "lists.add.title", A{"name": l.Name}), l, q, errMsg, kept, checked))
 }
-
-func guardText(ctx context.Context, ge *lists.GuardError) string {
-	return i18n.T(ctx, "lists.err.guard", i18n.Args{"domain": ge.Domain, "hostname": ge.Hostname, "server": ge.Server, "list": ge.List, "service": ge.Service})
-}
-
 func (h *handler) addToList(c *echo.Context, l lists.List) error {
 	ctx, ids := c.Request().Context(), web.FormIDs(c, "service")
 	err := h.Lists.Add(ctx, l.ID, scope(ctx), ids, web.ActorOf(c))
-	if errors.Is(err, services.ErrNotFound) {
-		return echo.ErrNotFound
-	}
 	var ge *lists.GuardError
 	if errors.As(err, &ge) {
 		checked := make(map[int64]bool, len(ids))
@@ -399,83 +291,45 @@ func (h *handler) addToList(c *echo.Context, l lists.List) error {
 		}
 		return h.renderAddToList(c, http.StatusUnprocessableEntity, l, "", checked, guardText(ctx, ge))
 	}
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, listHref(l.ID)+"?added="+strconv.Itoa(len(ids)))
+	return redirIf(c, web.NotFound(err, services.ErrNotFound), listHref(l.ID)+"?added="+strconv.Itoa(len(ids)))
 }
-
-type deleteListView struct {
-	L       lists.List
-	Targets []targetView
-	Others  []lists.List
-	MoveTo  int64
-	Size    int
-	Err     string
-}
-
 func (h *handler) renderDeleteList(c *echo.Context, status int, l lists.List, errMsg string) error {
-	ctx, v := c.Request().Context(), deleteListView{L: l, Err: errMsg}
-	if ts, err := h.Lists.Targets(ctx, l.ID); err != nil {
-		return err
-	} else if v.Targets, err = h.targetsOf(ctx, ts); err != nil {
-		return err
-	}
-	all, err := h.writableLists(ctx)
+	ctx, err := c.Request().Context(), error(nil)
+	targets, all, size := ok1(&err, h.targetsOf, ctx, ok1(&err, h.Lists.Targets, ctx, l.ID)), okC(&err, h.writableLists, ctx), ok1(&err, h.Lists.Size, ctx, l.ID)
 	if err != nil {
 		return err
 	}
-	for _, o := range all {
-		if o.ID != l.ID {
-			v.Others = append(v.Others, o)
-			if o.Default {
-				v.MoveTo = o.ID
-			}
+	others, moveTo := slices.DeleteFunc(all, func(o lists.List) bool { return o.ID == l.ID }), int64(0)
+	for _, o := range others {
+		if o.Default {
+			moveTo = o.ID
 		}
 	}
-	if v.Size, err = h.Lists.Size(ctx, l.ID); err != nil {
-		return err
-	}
-	return renderPage(h, c, status, i18n.T(ctx, "lists.delete.title", i18n.Args{"name": l.Name}), listsPath, deleteListPage, v)
+	return web.Render(c, status, deleteListPage(h.sh(c, listsPath, "lists.delete.title", A{"name": l.Name}), l, targets, others, moveTo, size, errMsg))
 }
-
 func (h *handler) deleteList(c *echo.Context, l lists.List) error {
 	ctx := c.Request().Context()
 	err := h.Lists.Delete(ctx, l.ID, web.FormID(c, "move_to"), scope(ctx), web.ActorOf(c))
 	var he *lists.HasTargetsError
-	switch {
-	case err == nil:
-		return web.Redirect(c, listsPath)
-	case errors.Is(err, lists.ErrDefault):
-		return h.renderDeleteList(c, http.StatusConflict, l, i18n.T(ctx, "lists.delete.default"))
-	case errors.As(err, &he):
-		return h.renderDeleteList(c, http.StatusConflict, l, i18n.T(ctx, "lists.delete.targets_meanwhile"))
-	case errors.Is(err, lists.ErrMoveTo):
-		return h.renderDeleteList(c, http.StatusConflict, l, i18n.T(ctx, "lists.delete.move_to"))
+	if key := matchErrKey(err, errKey{lists.ErrDefault, "lists.delete.default"}, errKey{lists.ErrMoveTo, "lists.delete.move_to"}); key != "" {
+		return h.renderDeleteList(c, http.StatusConflict, l, tr(ctx, key))
 	}
-	return err
+	if errors.As(err, &he) {
+		return h.renderDeleteList(c, http.StatusConflict, l, tr(ctx, "lists.delete.targets_meanwhile"))
+	}
+	return redirIf(c, err, listsPath)
 }
-
 func (h *handler) renderServiceLists(c *echo.Context, status int, it services.Item, errMsg string) error {
-	ctx := c.Request().Context()
-	all, err := h.writableLists(ctx)
+	ctx, err := c.Request().Context(), error(nil)
+	all, ms := okC(&err, h.writableLists, ctx), ok2(&err, h.Lists.Memberships, ctx, it.ID, scope(ctx))
 	if err != nil {
 		return err
 	}
-	ms, err := h.Lists.Memberships(ctx, it.ID, scope(ctx))
-	if err != nil {
-		return err
-	}
-	var avail []lists.List
-	for _, l := range all {
-		if !slices.ContainsFunc(ms, func(m lists.Membership) bool { return m.List.ID == l.ID }) {
-			avail = append(avail, l)
-		}
-	}
-	title := i18n.T(ctx, "lists.to_lists.title", i18n.Args{"tag": it.Tag})
-	return web.Render(c, status, serviceListsPage(h.shell(c, title, listPath), it, inLists(ctx, membershipNames(ms)), errMsg, avail))
+	avail := slices.DeleteFunc(all, func(l lists.List) bool {
+		return slices.ContainsFunc(ms, func(m lists.Membership) bool { return m.List.ID == l.ID })
+	})
+	return web.Render(c, status, serviceListsPage(h.sh(c, listPath, "lists.to_lists.title", A{"tag": it.Tag}), it, inLists(ctx, membershipNames(ms)), errMsg, avail))
 }
-
 func (h *handler) serviceLists(c *echo.Context, it services.Item) error {
 	ctx := c.Request().Context()
 	for _, l := range web.FormIDs(c, "list") {
@@ -489,4 +343,121 @@ func (h *handler) serviceLists(c *echo.Context, it services.Item) error {
 		}
 	}
 	return web.Redirect(c, svcHref(it.ID))
+}
+
+func srText(ctx context.Context, s string) string {
+	if key, arg, ok := strings.Cut(s, ":"); ok && strings.HasPrefix(key, "mtvpn.") && i18n.From(ctx).Has(key) {
+		return tr(ctx, key, A{"line": arg})
+	}
+	return pick(i18n.From(ctx).Has(s), tr(ctx, s), s)
+}
+func (h *handler) importPreview(c *echo.Context) error {
+	ctx := c.Request().Context()
+	text, _, err := web.FormFileOrText(c, "file", "text", mtvpn.MaxFile)
+	if err != nil {
+		return err
+	}
+	id, err := h.Import.Preview(ctx, web.Who(ctx).Member, text, web.ActorOf(c))
+	var pe *mtvpn.ParseError
+	var msg string
+	if errs, ok := fieldErrs(ctx, err); ok {
+		msg = errs["file"]
+	} else if errors.As(err, &pe) {
+		msg = tr(ctx, pick(pe.NoKey, "mtvpn.err.no_key", "mtvpn.err.not_kv"), A{"line": pe.Line})
+	} else {
+		return redirIf(c, err, importHref(id))
+	}
+	return web.Render(c, http.StatusUnprocessableEntity, importPastePage(h.sh(c, listsPath, "mtvpn.title"), text, msg))
+}
+func importRowStatus(ctx context.Context, r mtvpn.Row) (string, string, string) {
+	if r.Status == mtvpn.StatusNew || r.Status == mtvpn.StatusExists {
+		return pick(r.Status == mtvpn.StatusNew, "ok", "off"), tr(ctx, "mtvpn.status."+r.Status), ""
+	}
+	return "broken", tr(ctx, "mtvpn.status.invalid"), srText(ctx, r.Problem)
+}
+func importRowOutcome(ctx context.Context, r mtvpn.Row) (string, string, string) {
+	switch r.Outcome {
+	case mtvpn.Created, mtvpn.Reused, mtvpn.Converted:
+		return "ok", tr(ctx, "mtvpn.outcome."+r.Outcome), ""
+	case mtvpn.Skipped:
+		var errText string
+		if r.Guard != nil {
+			errText = tr(ctx, "lists.err.guard", A{"domain": r.Guard.Domain, "hostname": r.Guard.Hostname, "server": r.Guard.Server})
+		}
+		return "look", tr(ctx, "mtvpn.outcome.skipped"), errText
+	case mtvpn.Failed:
+		return "broken", tr(ctx, "mtvpn.outcome.failed"), srText(ctx, r.Error)
+	}
+	return "", "", ""
+}
+func (h *handler) importView(ctx context.Context, im mtvpn.Import) (importView, error) {
+	var err error
+	v := importView{Im: im, Lists: okC(&err, h.writableLists, ctx)}
+	var steps []jobs.StepState
+	if im.JobID != 0 {
+		steps = ok1(&err, h.Jobs.Steps, ctx, im.JobID)
+	}
+	if err != nil {
+		return v, err
+	}
+	for _, l := range v.Lists {
+		if l.ID == im.ListID {
+			v.ListName = l.Name
+		}
+	}
+	byStatus, counts, ticked := map[string]int{}, map[string]int{}, 0
+	for _, r := range im.Rows {
+		byStatus[r.Status]++
+		if r.Include {
+			ticked++
+		}
+		if r.Outcome != "" {
+			counts[r.Outcome]++
+		}
+	}
+	fresh, exists, sr := byStatus[mtvpn.StatusNew], byStatus[mtvpn.StatusExists], im.Shadowrocket
+	v.Counts = trN(ctx, "mtvpn.counts", len(im.Rows), A{"new": fresh, "exists": exists, "invalid": len(im.Rows) - fresh - exists})
+	v.Ignored = cond(len(im.Ignored) > 0, tr(ctx, "mtvpn.ignored", A{"keys": strings.Join(im.Ignored, ", ")}))
+	v.Base = pick(sr.Offered, trN(ctx, "mtvpn.base.found", sr.Lines), cond(sr.Problem != "", tr(ctx, "mtvpn.base.problem", A{"reason": srText(ctx, sr.Problem)})))
+	v.Button = trN(ctx, "mtvpn.import_button", ticked, A{"configs": trN(ctx, "mtvpn.configs", pick(sr.Offered && sr.Create, 1, 0))})
+	v.Steps = mapSlice(steps, func(st jobs.StepState) ui.JobStep {
+		return ui.JobStep{Name: tr(ctx, "job."+mtvpn.JobImport+".step."+st.Name), State: string(st.State), Kind: ui.JobStepKind(string(st.State))}
+	})
+	v.Totals = tr(ctx, "mtvpn.totals", A{"created": counts[mtvpn.Created], "reused": counts[mtvpn.Reused], "converted": counts[mtvpn.Converted], "skipped": counts[mtvpn.Skipped] + counts[mtvpn.Failed]})
+	if sr.Outcome == mtvpn.Created || sr.Outcome == mtvpn.Failed {
+		v.Config = tr(ctx, "mtvpn.config."+sr.Outcome, A{"name": sr.Name, "error": srText(ctx, sr.Error)})
+	}
+	return v, nil
+}
+func (h *handler) renderImport(c *echo.Context, status int, im mtvpn.Import, errs map[string]string) error {
+	v, err := h.importView(c.Request().Context(), im)
+	v.Errs = errs
+	return pick(err != nil, func() error { return err }, func() error { return web.Render(c, status, importStepPage(h.sh(c, listsPath, "mtvpn.title"), v)) })()
+}
+func (h *handler) importRun(c *echo.Context, im mtvpn.Import) error {
+	ctx := c.Request().Context()
+	form, err := c.FormValues()
+	if err != nil {
+		return err
+	}
+	ch := mtvpn.Choices{Include: map[int]bool{}, Convert: map[int]bool{}, ListID: web.FormID(c, "list"), CreateConfig: c.FormValue("config_create") == "1", ConfigName: c.FormValue("config_name"), ConfigList: web.FormID(c, "config_list")}
+	for _, s := range form["include"] {
+		if i, err := strconv.Atoi(s); err == nil {
+			ch.Include[i] = true
+		}
+	}
+	for i := range im.Rows {
+		if c.FormValue("convert."+strconv.Itoa(i)) == "1" {
+			ch.Convert[i] = true
+		}
+	}
+	_, err = h.Import.Run(ctx, im.ID, scope(ctx), ch, web.ActorOf(c))
+	if errs, ok := fieldErrs(ctx, err); ok {
+		for i := range im.Rows {
+			im.Rows[i].Include, im.Rows[i].Convert = ch.Include[i], ch.Convert[i]
+		}
+		im.Shadowrocket.Create, im.Shadowrocket.Name, im.Shadowrocket.ListID = ch.CreateConfig, ch.ConfigName, ch.ConfigList
+		return h.renderImport(c, http.StatusUnprocessableEntity, im, errs)
+	}
+	return redirIf(c, pick(errors.Is(err, mtvpn.ErrNotPreview), error(nil), err), importHref(im.ID))
 }

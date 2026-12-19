@@ -50,52 +50,50 @@ func (u *Upstream) Endpoints() sources.Endpoints {
 	}
 }
 
+func (u *Upstream) lock(fn func())              { u.mu.Lock(); defer u.mu.Unlock(); fn() }
 func (u *Upstream) URL() string                 { return u.srv.URL }
-func (u *Upstream) V2fly(name, body string)     { u.mu.Lock(); u.v2fly[name] = body; u.mu.Unlock() }
-func (u *Upstream) PortalDown(p string, d bool) { u.mu.Lock(); u.down[p] = d; u.mu.Unlock() }
-func (u *Upstream) Commit(sha string)           { u.mu.Lock(); u.commit = sha; u.mu.Unlock() }
-func (u *Upstream) GitHubDown(d bool)           { u.mu.Lock(); u.githubDown = d; u.mu.Unlock() }
-func (u *Upstream) ExportDown(p string, d bool) { u.mu.Lock(); u.exportDown[p] = d; u.mu.Unlock() }
-func (u *Upstream) Hang(path string, on bool)   { u.mu.Lock(); u.hang[path] = on; u.mu.Unlock() }
-func (u *Upstream) Auth() string                { u.mu.Lock(); defer u.mu.Unlock(); return u.auth }
-func (u *Upstream) Agents() []string            { u.mu.Lock(); defer u.mu.Unlock(); return slices.Clone(u.agents) }
+func (u *Upstream) V2fly(name, body string)     { u.lock(func() { u.v2fly[name] = body }) }
+func (u *Upstream) PortalDown(p string, d bool) { u.lock(func() { u.down[p] = d }) }
+func (u *Upstream) Commit(sha string)           { u.lock(func() { u.commit = sha }) }
+func (u *Upstream) GitHubDown(d bool)           { u.lock(func() { u.githubDown = d }) }
+func (u *Upstream) ExportDown(p string, d bool) { u.lock(func() { u.exportDown[p] = d }) }
+func (u *Upstream) Hang(path string, on bool)   { u.lock(func() { u.hang[path] = on }) }
+func (u *Upstream) Auth() (a string)            { u.lock(func() { a = u.auth }); return }
+func (u *Upstream) Agents() (out []string)      { u.lock(func() { out = slices.Clone(u.agents) }); return }
 
 func (u *Upstream) Site(portal, group, site string, names ...string) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.sites[portal] == nil {
-		u.sites[portal], u.groups[portal] = map[string][]string{}, map[string][]string{}
-	}
-	u.sites[portal][site], u.groups[portal][group] = names, append(u.groups[portal][group], site)
+	u.lock(func() {
+		if u.sites[portal] == nil {
+			u.sites[portal], u.groups[portal] = map[string][]string{}, map[string][]string{}
+		}
+		u.sites[portal][site], u.groups[portal][group] = names, append(u.groups[portal][group], site)
+	})
 }
 
 func (u *Upstream) File(path, body string) string {
-	u.mu.Lock()
-	defer u.mu.Unlock()
 	path = strings.TrimPrefix(path, "/")
-	u.files[path] = body
+	u.lock(func() { u.files[path] = body })
 	return u.srv.URL + "/files/" + path
 }
 
 func (u *Upstream) Fail(path string, status int) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if status == 0 {
-		delete(u.fail, path)
-	} else {
-		u.fail[path] = status
-	}
+	u.lock(func() {
+		if status == 0 {
+			delete(u.fail, path)
+		} else {
+			u.fail[path] = status
+		}
+	})
 }
 
-func (u *Upstream) Requests(prefix string) int {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	n := 0
-	for _, p := range u.requests {
-		if strings.HasPrefix(p, prefix) {
-			n++
+func (u *Upstream) Requests(prefix string) (n int) {
+	u.lock(func() {
+		for _, p := range u.requests {
+			if strings.HasPrefix(p, prefix) {
+				n++
+			}
 		}
-	}
+	})
 	return n
 }
 
@@ -145,21 +143,18 @@ func (u *Upstream) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-gzip")
 		_, _ = w.Write(u.archive(strings.TrimPrefix(p, "/codeload/v2fly/domain-list-community/tar.gz/")))
 	case strings.HasPrefix(p, "/iplist/"):
-		portal := strings.Trim(strings.TrimPrefix(p, "/iplist/"), "/")
-		if u.down[portal] || (r.URL.Query().Get("format") == "custom" && u.exportDown[portal]) {
+		portal, q := strings.Trim(strings.TrimPrefix(p, "/iplist/"), "/"), r.URL.Query()
+		if u.down[portal] || (q.Get("format") == "custom" && u.exportDown[portal]) {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
-		q := r.URL.Query()
 		if q.Get("format") == "custom" {
 			_, _ = w.Write([]byte(u.export(portal, q.Get("template"))))
 			return
 		}
-		var names []string
-		if site := q.Get("site"); site != "" {
-			names = u.sites[portal][site]
-		} else if group := q.Get("group"); group != "" {
-			for _, s := range u.groups[portal][group] {
+		names := u.sites[portal][q.Get("site")]
+		if g := q.Get("group"); q.Get("site") == "" && g != "" {
+			for _, s := range u.groups[portal][g] {
 				names = append(names, u.sites[portal][s]...)
 			}
 			slices.Sort(names)

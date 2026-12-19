@@ -5,11 +5,11 @@
 package retire
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +17,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/dns"
 	"github.com/tikhonp/proxier/internal/modules/servers/manifest"
+	"github.com/tikhonp/proxier/internal/modules/servers/provision"
 	"github.com/tikhonp/proxier/internal/modules/servers/remote"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/db"
@@ -31,9 +32,7 @@ const (
 	StepRemoveStack = "remove-stack"
 	StepDNS         = "dns"
 	StepFinish      = "finish"
-
-	provisionJob   = "servers.provision"
-	maxFailedError = 2000
+	maxFailedError  = 2000
 )
 
 var (
@@ -42,90 +41,80 @@ var (
 	ErrNotRetiring  = errors.New("retire: the server's retirement has not failed")
 )
 
-type UsageReader interface {
-	Usage(ctx context.Context, serverID int64) (subscriptions []string, links int, err error)
-}
-
-type Setup struct {
-	Server    store.Server
-	Dir       string
-	Uninstall []manifest.Step
-}
-
-type Deps struct {
-	DB        *db.DB
-	Events    *events.Catalog
-	Jobs      *jobs.System
-	SSH       *sshx.SSH
-	Store     *store.Store
-	Setup     func(ctx context.Context, serverID int64) (Setup, error)
-	DNS       func() dns.Driver
-	Usage     func() UsageReader
-	RemoteEnv func(log *jobs.Logger) remote.Env
-	Log       *slog.Logger
-}
-
-type Service struct {
-	Deps
-	Now            func() time.Time
-	ConnectTimeout time.Duration
-	WaitPoll       time.Duration
-	WaitTimeout    time.Duration
-}
+type (
+	UsageReader interface {
+		Usage(ctx context.Context, serverID int64) (subscriptions []string, links int, err error)
+	}
+	Setup struct {
+		Server    store.Server
+		Dir       string
+		Uninstall []manifest.Step
+	}
+	Deps struct {
+		DB        *db.DB
+		Events    *events.Catalog
+		Jobs      *jobs.System
+		SSH       *sshx.SSH
+		Store     *store.Store
+		Setup     func(ctx context.Context, serverID int64) (Setup, error)
+		DNS       func() dns.Driver
+		Usage     func() UsageReader
+		RemoteEnv func(log *jobs.Logger) remote.Env
+		Log       *slog.Logger
+	}
+	Service struct {
+		Deps
+		Now                                   func() time.Time
+		ConnectTimeout, WaitPoll, WaitTimeout time.Duration
+	}
+	payload struct {
+		ServerID     int64    `json:"server_id"`
+		RemoveStack  bool     `json:"remove_stack"`
+		StackRemoved bool     `json:"stack_removed,omitempty"`
+		StackSkipped string   `json:"stack_skipped,omitempty"`
+		DNSRemoved   []string `json:"dns_removed,omitempty"`
+		DNSKept      []Kept   `json:"dns_kept,omitempty"`
+	}
+	Kept struct {
+		Name   string `json:"name"`
+		Reason string `json:"reason"`
+	}
+	Consequences struct {
+		Server                                  store.Server
+		Subscriptions                           []string
+		Links                                   int
+		UsageKnown, StackPossible, StackDefault bool
+		DNS                                     []dns.Record
+	}
+)
 
 func New(d Deps) *Service {
 	return &Service{Deps: d, Now: time.Now, ConnectTimeout: 5 * time.Second, WaitPoll: time.Second, WaitTimeout: 15 * time.Minute}
-}
-
-func (s *Service) env(log *jobs.Logger, srv store.Server) remote.Env {
-	e := remote.Env{Log: log}
-	if s.RemoteEnv != nil {
-		e = s.RemoteEnv(log)
-	}
-	e.User, e.NoSudo = srv.LoginUser(), !srv.NeedsSudo()
-	return e
-}
-
-func serverKey(id int64) string { return "server:" + strconv.FormatInt(id, 10) }
-
-type payload struct {
-	ServerID     int64    `json:"server_id"`
-	RemoveStack  bool     `json:"remove_stack"`
-	StackRemoved bool     `json:"stack_removed,omitempty"`
-	StackSkipped string   `json:"stack_skipped,omitempty"`
-	DNSRemoved   []string `json:"dns_removed,omitempty"`
-	DNSKept      []Kept   `json:"dns_kept,omitempty"`
-}
-
-type Kept struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
-type Consequences struct {
-	Server        store.Server
-	Subscriptions []string
-	Links         int
-	UsageKnown    bool
-	DNS           []dns.Record
-	StackPossible bool
-	StackDefault  bool
 }
 
 func toRecord(r store.DNSRecord) dns.Record {
 	return dns.Record{Provider: r.Provider, ZoneID: r.ZoneID, Zone: r.Zone, Name: r.Name, Type: r.Type, Content: r.Content, RecordID: r.RecordID}
 }
 
-// Consequences collects what retiring serverID will affect without changing anything.
-func (s *Service) Consequences(ctx context.Context, serverID int64) (Consequences, error) {
+func (s *Service) pendingDNS(ctx context.Context, serverID int64) (out []store.DNSRecord, err error) {
+	recs, err := store.DNSRecords(ctx, s.DB.R, serverID)
+	for _, r := range recs {
+		if !r.Kept.Valid {
+			out = append(out, r)
+		}
+	}
+	return out, err
+}
+
+func (s *Service) Consequences(ctx context.Context, serverID int64) (c Consequences, err error) {
 	srv, err := store.GetServer(ctx, s.DB.R, serverID)
 	if err != nil {
-		return Consequences{}, err
+		return c, err
 	}
 	if srv.State == "retired" || srv.Retiring() {
-		return Consequences{}, ErrNotAllowed
+		return c, ErrNotAllowed
 	}
-	c := Consequences{Server: srv}
+	c.Server = srv
 	if s.Usage != nil {
 		if u := s.Usage(); u != nil {
 			if c.Subscriptions, c.Links, err = u.Usage(ctx, serverID); err != nil {
@@ -134,14 +123,12 @@ func (s *Service) Consequences(ctx context.Context, serverID int64) (Consequence
 			c.UsageKnown = true
 		}
 	}
-	recs, err := store.DNSRecords(ctx, s.DB.R, serverID)
+	recs, err := s.pendingDNS(ctx, serverID)
 	if err != nil {
 		return c, err
 	}
 	for _, r := range recs {
-		if !r.Kept.Valid {
-			c.DNS = append(c.DNS, toRecord(r))
-		}
+		c.DNS = append(c.DNS, toRecord(r))
 	}
 	if c.StackPossible, err = store.HasUploadedDeployment(ctx, s.DB.R, serverID); err != nil {
 		return c, err
@@ -161,9 +148,8 @@ func (s *Service) Consequences(ctx context.Context, serverID int64) (Consequence
 	return c, nil
 }
 
-// Retire marks serverID retiring and queues its retirement job in one transaction.
 func (s *Service) Retire(ctx context.Context, serverID int64, typedName string, removeStack bool, actor string) (jobID int64, err error) {
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+	return jobID, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -181,31 +167,20 @@ func (s *Service) Retire(ctx context.Context, serverID int64, typedName string, 
 				removeStack = false
 			}
 		}
-		e, err := s.Jobs.Enqueue(ctx, tx, jobs.Request{
-			Type: JobType, Payload: payload{ServerID: serverID, RemoveStack: removeStack},
-			Subject: store.ServerSubject(serverID), CreatedBy: actor,
-		})
+		e, err := s.Jobs.Enqueue(ctx, tx, jobs.Request{Type: JobType, Payload: payload{ServerID: serverID, RemoveStack: removeStack}, Subject: store.ServerSubject(serverID), CreatedBy: actor})
 		if err != nil {
 			return err
 		}
 		jobID = e.ID
-		if ok, err := store.SetRetireJob(ctx, tx, serverID, jobID); err != nil {
-			return err
-		} else if !ok {
-			return ErrNotAllowed
+		if ok, err := store.SetRetireJob(ctx, tx, serverID, jobID); err != nil || !ok {
+			return cmp.Or(err, ErrNotAllowed)
 		}
 		return nil
 	})
-	if err == nil {
-		s.Jobs.Kick()
-	}
-	return jobID, err
 }
 
-// RetryFailed retries a failed or cancelled retirement job (optionally skipping stack removal).
-func (s *Service) RetryFailed(ctx context.Context, serverID int64, actor string, skipStack bool) (int64, error) {
-	var id int64
-	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+func (s *Service) RetryFailed(ctx context.Context, serverID int64, actor string, skipStack bool) (id int64, err error) {
+	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -213,26 +188,20 @@ func (s *Service) RetryFailed(ctx context.Context, serverID int64, actor string,
 		if !srv.Retiring() {
 			return ErrNotRetiring
 		}
-		opts := jobs.RetryOptions{}
+		var opts jobs.RetryOptions
 		if skipStack {
 			opts.Payload = map[string]any{"remove_stack": false}
 		}
-		if id, err = s.Jobs.RetryWithTx(ctx, tx, srv.RetireJobID.Int64, actor, opts); err != nil {
-			if errors.Is(err, jobs.ErrNotRetryable) {
-				return ErrNotRetiring
-			}
+		if id, err = s.Jobs.RetryWithTx(ctx, tx, srv.RetireJobID.Int64, actor, opts); errors.Is(err, jobs.ErrNotRetryable) {
+			return ErrNotRetiring
+		} else if err != nil {
 			return err
 		}
-		ok, err := store.RetryRetireJob(ctx, tx, serverID, srv.RetireJobID.Int64, id)
-		if err == nil && !ok {
-			err = ErrNotRetiring
+		if ok, err := store.RetryRetireJob(ctx, tx, serverID, srv.RetireJobID.Int64, id); err != nil || !ok {
+			return cmp.Or(err, ErrNotRetiring)
 		}
-		return err
+		return nil
 	})
-	if err == nil {
-		s.Jobs.Kick()
-	}
-	return id, err
 }
 
 func (s *Service) JobType() jobs.Type {
@@ -246,14 +215,8 @@ func (s *Service) JobType() jobs.Type {
 		})
 	}
 	return jobs.Type{
-		Name: JobType, Queue: jobs.Provisioning, MaxAttempts: 3,
-		Backoff: []time.Duration{time.Minute, 5 * time.Minute},
-		Steps: []jobs.Step{
-			step(StepCancel, s.cancelProvisioning),
-			step(StepRemoveStack, s.removeStack),
-			step(StepDNS, s.deleteDNS),
-			step(StepFinish, s.finish),
-		},
+		Name: JobType, Queue: jobs.Provisioning, MaxAttempts: 3, Backoff: []time.Duration{time.Minute, 5 * time.Minute},
+		Steps: []jobs.Step{step(StepCancel, s.cancelProvisioning), step(StepRemoveStack, s.removeStack), step(StepDNS, s.deleteDNS), step(StepFinish, s.finish)},
 		OnFailed: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
 			return s.failed(ctx, tx, j, cause.Error(), false)
 		},
@@ -264,10 +227,9 @@ func (s *Service) JobType() jobs.Type {
 }
 
 func (s *Service) cancelProvisioning(ctx context.Context, r *jobs.Run, p *payload) error {
-	key, by := serverKey(p.ServerID), r.Info().Actor()
+	key, by, told := provision.ServerKey(p.ServerID), r.Info().Actor(), map[int64]bool{}
 	deadline := time.NewTimer(s.WaitTimeout)
 	defer deadline.Stop()
-	told := map[int64]bool{}
 	for {
 		held, err := s.Jobs.Holding(ctx, key)
 		if err != nil {
@@ -282,7 +244,7 @@ func (s *Service) cancelProvisioning(ctx context.Context, r *jobs.Run, p *payloa
 				continue
 			}
 			told[h.ID] = true
-			if h.State != jobs.Running || h.Type == provisionJob {
+			if h.State != jobs.Running || h.Type == provision.JobType {
 				r.Log().Info("Cancelling job #%d (%s)", h.ID, h.Type)
 				if err := s.Jobs.Cancel(ctx, h.ID, by); err != nil && !errors.Is(err, jobs.ErrNotActive) {
 					return err
@@ -319,10 +281,7 @@ func (s *Service) removeStack(ctx context.Context, r *jobs.Run, p *payload) erro
 	}
 	srv := setup.Server
 	cctx, cancel := context.WithTimeout(ctx, s.ConnectTimeout)
-	c, err := s.SSH.Connect(cctx, sshx.Target{
-		Hop:          sshx.Hop{Address: net.JoinHostPort(srv.ConnectIP(), strconv.Itoa(srv.SSHPort)), User: srv.LoginUser(), Subject: serverKey(srv.ID)},
-		FirstContact: sshx.PinOnFirstContact,
-	}, r.Log())
+	c, err := s.SSH.Connect(cctx, provision.SSHTarget(srv, srv.LoginUser(), ""), r.Log())
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -333,7 +292,7 @@ func (s *Service) removeStack(ctx context.Context, r *jobs.Run, p *payload) erro
 		return r.SavePayload(ctx, *p)
 	}
 	defer func() { _ = c.Close() }()
-	env := s.env(r.Log(), srv)
+	env := provision.RemoteEnv(r.Log(), srv, s.RemoteEnv)
 	for i, st := range setup.Uninstall {
 		r.Log().Info("Uninstall step %d of %d: %s", i+1, len(setup.Uninstall), st.Kind)
 		if err := remote.RunStep(ctx, env, c, setup.Dir, st); err != nil {
@@ -352,15 +311,9 @@ func (s *Service) deleteDNS(ctx context.Context, r *jobs.Run, p *payload) error 
 	if err != nil {
 		return err
 	}
-	recs, err := store.DNSRecords(ctx, s.DB.R, srv.ID)
+	todo, err := s.pendingDNS(ctx, srv.ID)
 	if err != nil {
 		return err
-	}
-	var todo []store.DNSRecord
-	for _, rec := range recs {
-		if !rec.Kept.Valid {
-			todo = append(todo, rec)
-		}
 	}
 	if srv.ManualDNS {
 		r.Log().Warn("The record of %s was made by hand at another DNS provider; Proxier leaves it, so delete it there", srv.ManagementHostname)
@@ -384,11 +337,8 @@ func (s *Service) deleteDNS(ctx context.Context, r *jobs.Run, p *payload) error 
 			p.DNSKept = append(p.DNSKept, Kept{Name: rec.Name, Reason: kept.Reason})
 			r.Log().Warn("Kept the DNS record %s: %s", rec.Name, kept.Reason)
 		}
-		if err != nil {
-			return err
-		}
-		if err := r.SavePayload(ctx, *p); err != nil {
-			return err
+		if err != nil || r.SavePayload(ctx, *p) != nil {
+			return cmp.Or(err, errors.New("save payload failed"))
 		}
 	}
 	return nil
@@ -397,8 +347,7 @@ func (s *Service) deleteDNS(ctx context.Context, r *jobs.Run, p *payload) error 
 func (s *Service) finish(ctx context.Context, r *jobs.Run, p *payload) error {
 	actor := r.Info().Actor()
 	if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		changed, err := store.MarkRetired(ctx, tx, p.ServerID, db.At(s.Now()))
-		if err != nil || !changed {
+		if changed, err := store.MarkRetired(ctx, tx, p.ServerID, db.At(s.Now())); err != nil || !changed {
 			return err
 		}
 		removed, kept := p.DNSRemoved, p.DNSKept
@@ -408,7 +357,7 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run, p *payload) error {
 		if kept == nil {
 			kept = []Kept{}
 		}
-		_, err = s.Events.Record(ctx, tx, events.Event{
+		_, err := s.Events.Record(ctx, tx, events.Event{
 			Type: "server.retired", Subject: store.ServerSubject(p.ServerID), Actor: actor,
 			Payload: map[string]any{"dns_removed": removed, "dns_kept": kept, "stack_removed": p.StackRemoved},
 		})
@@ -416,7 +365,7 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run, p *payload) error {
 	}); err != nil {
 		return err
 	}
-	return s.SSH.ForgetSubject(ctx, serverKey(p.ServerID), actor)
+	return s.SSH.ForgetSubject(ctx, provision.ServerKey(p.ServerID), actor)
 }
 
 func (s *Service) failed(ctx context.Context, tx *sqlx.Tx, j jobs.Info, errText string, cancelled bool) error {
@@ -427,10 +376,7 @@ func (s *Service) failed(ctx context.Context, tx *sqlx.Tx, j jobs.Info, errText 
 	if err != nil {
 		return err
 	}
-	if len(errText) > maxFailedError {
-		errText = errText[:maxFailedError]
-	}
-	pl := map[string]any{"step": j.Step, "error": errText}
+	pl := map[string]any{"step": j.Step, "error": errText[:min(len(errText), maxFailedError)]}
 	if cancelled {
 		pl["cancelled"] = true
 	}

@@ -2,6 +2,7 @@
 package sources
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -43,7 +44,6 @@ var (
 )
 
 type Portal struct{ Name, Base string }
-
 type Endpoints struct {
 	V2flyRaw, GitHubAPI, Codeload string
 	Portals                       []Portal
@@ -96,35 +96,29 @@ type Resolved struct {
 	Set          snapshot.Set
 	Portal, Kind string
 }
-
 type Entry struct {
 	Name  string
 	Exact bool
 	Attrs []string
 }
-
 type Include struct {
 	Name          string
 	With, Without []string
 }
-
 type List struct {
 	Entries  []Entry
 	Includes []Include
 	Skipped  []snapshot.Skipped
 }
-
 type Resolver struct {
 	Endpoints Endpoints
 	Fetch     *Fetcher
 }
-
 type Fetcher struct {
 	Client    *http.Client
 	UserAgent string
 	Timeout   time.Duration
 }
-
 type Local struct {
 	Files  map[string]List
 	done   map[string][]Entry
@@ -180,10 +174,10 @@ func plainSet(body string) snapshot.Set {
 		if line = strings.ToLower(strings.TrimSpace(line)); line == "" {
 			continue
 		}
-		if !domain.Valid(line) {
-			skipped = append(skipped, snapshot.Skipped{Entry: line, Reason: SkipInvalid})
-		} else {
+		if domain.Valid(line) {
 			names = append(names, line)
+		} else {
+			skipped = append(skipped, snapshot.Skipped{Entry: line, Reason: SkipInvalid})
 		}
 	}
 	return snapshot.New(names, nil, skipped)
@@ -224,21 +218,11 @@ func (f *Fetcher) GetWith(ctx context.Context, rawURL string, max int64, header 
 	if err != nil {
 		return 0, nil, err
 	}
-	for k, vs := range header {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
+	if header != nil {
+		req.Header = header.Clone()
 	}
-	ua := f.UserAgent
-	if ua == "" {
-		ua = "proxier/" + obs.AppVersion
-	}
-	req.Header.Set("User-Agent", ua)
-	client := f.Client
-	if client == nil {
-		client = defaultClient
-	}
-	resp, err := client.Do(req)
+	req.Header.Set("User-Agent", cmp.Or(f.UserAgent, "proxier/"+obs.AppVersion))
+	resp, err := cmp.Or(f.Client, defaultClient).Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -255,12 +239,9 @@ func (f *Fetcher) GetWith(ctx context.Context, rawURL string, max int64, header 
 
 // ---- List parsing & include resolution --------------------------------------
 
-func ParseList(text string) List {
-	var l List
+func ParseList(text string) (l List) {
 	for line := range strings.Lines(text) {
-		if i := strings.IndexByte(line, '#'); i >= 0 {
-			line = line[:i]
-		}
+		line, _, _ = strings.Cut(line, "#")
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
@@ -303,17 +284,8 @@ func ParseList(text string) List {
 }
 
 func (inc Include) takes(e Entry) bool {
-	for _, a := range inc.With {
-		if !slices.Contains(e.Attrs, a) {
-			return false
-		}
-	}
-	for _, a := range inc.Without {
-		if slices.Contains(e.Attrs, a) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(inc.With, func(a string) bool { return !slices.Contains(e.Attrs, a) }) &&
+		!slices.ContainsFunc(inc.Without, func(a string) bool { return slices.Contains(e.Attrs, a) })
 }
 
 func (inc Include) Filter() string {
@@ -328,15 +300,7 @@ func (inc Include) Filter() string {
 }
 
 func set(entries []Entry, skipped []snapshot.Skipped) snapshot.Set {
-	var suffix, exact []string
-	for _, e := range entries {
-		if e.Exact {
-			exact = append(exact, e.Name)
-		} else {
-			suffix = append(suffix, e.Name)
-		}
-	}
-	return snapshot.New(suffix, exact, skipped)
+	return snapshot.Build(entries, func(e Entry) (string, bool) { return e.Name, e.Exact }, skipped)
 }
 
 func Count(entries []Entry) int { return set(entries, nil).Count() }
@@ -404,10 +368,7 @@ func (r *Resolver) v2fly(ctx context.Context, name string) (Resolved, error) {
 	if he, ok := errors.AsType[*HTTPError](err); ok && he.Status == http.StatusNotFound && !errors.As(err, new(*IncludeError)) {
 		return Resolved{}, fmt.Errorf("%w: v2fly has no list '%s'", ErrNotFound, name)
 	}
-	if err != nil {
-		return Resolved{}, err
-	}
-	return Resolved{Set: set(entries, skipped)}, nil
+	return Resolved{Set: set(entries, skipped)}, err
 }
 
 func (r *Resolver) url(ctx context.Context, raw string) (Resolved, error) {
@@ -427,10 +388,7 @@ func (r *Resolver) url(ctx context.Context, raw string) (Resolved, error) {
 		}
 		return base + url.PathEscape(name)
 	})
-	if err != nil {
-		return Resolved{}, err
-	}
-	return Resolved{Set: set(entries, skipped)}, nil
+	return Resolved{Set: set(entries, skipped)}, err
 }
 
 func (l *Local) Resolve(name string) ([]Entry, error) {
@@ -438,10 +396,9 @@ func (l *Local) Resolve(name string) ([]Entry, error) {
 		l.done, l.active = map[string][]Entry{}, map[string]bool{}
 	}
 	return resolveIncludes(name, l.done, l.active, func(n string) (List, error) {
-		f, ok := l.Files[n]
-		if !ok {
-			return List{}, fmt.Errorf("%w: v2fly has no list '%s'", ErrNotFound, n)
+		if f, ok := l.Files[n]; ok {
+			return f, nil
 		}
-		return f, nil
+		return List{}, fmt.Errorf("%w: v2fly has no list '%s'", ErrNotFound, n)
 	})
 }

@@ -38,12 +38,10 @@ type (
 	Country  struct{ Code, Name, Flag string }
 	Location struct{ Code, Name, Country string }
 	Server   struct {
-		Name                              string
-		Number                            int
+		Name, IP, SSHIP                   string
+		Number, SSHPort                   int
 		Country                           Country
 		Location                          Location
-		IP, SSHIP                         string
-		SSHPort                           int
 		ManagementHostname, ProxyHostname string
 	}
 	Address struct {
@@ -82,35 +80,50 @@ type (
 		Port                        int
 		Params                      map[string]string
 	}
+	renderer struct {
+		c  Context
+		fs []finding.Finding
+	}
 )
 
 var (
 	hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	errLine   = regexp.MustCompile(`^template: (.+?):(\d+)(?::\d+)?: (.*)$`)
+	funcMap   = template.FuncMap{
+		"json": toJSON, "quote": toJSON, "default": def, "join": join,
+		"lower": strings.ToLower, "upper": strings.ToUpper, "trim": strings.TrimSpace, "urlquery": url.QueryEscape,
+		"b64enc": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
+		"sha256": func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) },
+		"indent": func(n int, s string) string {
+			pad := strings.Repeat(" ", max(n, 0))
+			return pad + strings.ReplaceAll(s, "\n", "\n"+pad)
+		},
+	}
 )
 
-func (f RenderedFile) Describe() string { return fmt.Sprintf("%s (%04o)", f.Path, f.Mode) }
-
+func Funcs() template.FuncMap { return maps.Clone(funcMap) }
 func Where(code, prefix string) (Country, Location) {
 	name := country.Name(code, "en")
 	return Country{code, name, country.Flag(code)}, Location{prefix, name, code}
 }
 
+func firstStr(ps ...*string) string {
+	for _, p := range ps {
+		if p != nil {
+			return *p
+		}
+	}
+	return ""
+}
+
 func SampleContext(m *manifest.Manifest, slug string, genValues map[string]string) Context {
 	params := map[string]any{}
 	for _, p := range m.Parameters {
-		raw := ""
-		if p.Sample != nil {
-			raw = *p.Sample
-		} else if p.Default != nil {
-			raw = *p.Default
-		}
-		params[p.Key] = ParamValue(p, raw)
+		params[p.Key] = ParamValue(p, firstStr(p.Sample, p.Default))
 	}
 	all, _, err := gen.Ensure(m.Generated, genValues)
 	if err != nil {
-		all = maps.Clone(genValues)
-		if all == nil {
+		if all = maps.Clone(genValues); all == nil {
 			all = map[string]string{}
 		}
 	}
@@ -118,20 +131,20 @@ func SampleContext(m *manifest.Manifest, slug string, genValues map[string]strin
 	for _, e := range m.Endpoints {
 		n = max(n, min(e.Address, maxSampleAddresses))
 	}
-	addrs := make([]Address, 0, n)
-	for i := 1; i <= n; i++ {
+	addrs := make([]Address, n)
+	for i := range addrs {
 		host := "xx-1.hosts.example.invalid"
-		if i == 2 {
+		if i == 1 {
 			host = "xx-1-alt.hosts.example.invalid"
-		} else if i > 2 {
-			host = fmt.Sprintf("xx-1-alt%d.hosts.example.invalid", i)
+		} else if i > 1 {
+			host = fmt.Sprintf("xx-1-alt%d.hosts.example.invalid", i+1)
 		}
-		addrs = append(addrs, Address{IP: fmt.Sprintf("192.0.2.%d", 9+i), Hostname: host, Number: i, Primary: i == 1})
+		addrs[i] = Address{fmt.Sprintf("192.0.2.%d", 10+i), host, i + 1, i == 0}
 	}
 	c := Context{
 		Server: Server{
 			Name: "xx-1", Number: 1, IP: "192.0.2.10", SSHIP: "192.0.2.10", SSHPort: 22,
-			Country: Country{Code: "XX", Name: "Sample"}, Location: Location{Code: "xx", Name: "Sample", Country: "XX"},
+			Country: Country{"XX", "Sample", ""}, Location: Location{"xx", "Sample", "XX"},
 			ManagementHostname: "xx-1.hosts.example.invalid", ProxyHostname: "xx-1.hosts.example.invalid",
 		},
 		Addresses: addrs, Params: params, Gen: all, Template: Template{Slug: slug},
@@ -143,7 +156,7 @@ func SampleContext(m *manifest.Manifest, slug string, genValues map[string]strin
 		} else if u, err := uuid.NewRandom(); err == nil {
 			id = u.String()
 		}
-		c.Clients = []Client{{ID: id, Name: SharedClient}}
+		c.Clients = []Client{{id, SharedClient}}
 	}
 	return c
 }
@@ -162,10 +175,7 @@ func ParamValue(p manifest.Parameter, raw string) any {
 func ParamProblem(p manifest.Parameter, raw string) string {
 	switch p.Type {
 	case "email":
-		if strings.ContainsAny(raw, `'"$`+"`"+`\ `) || strings.ContainsFunc(raw, func(r rune) bool { return r < 0x20 }) {
-			return "servers.err.param_email"
-		}
-		if a, err := mail.ParseAddress(raw); err != nil || a.Address != raw || a.Name != "" {
+		if a, err := mail.ParseAddress(raw); strings.ContainsAny(raw, `'"$`+"`"+`\ `) || strings.ContainsFunc(raw, func(r rune) bool { return r < 0x20 }) || err != nil || a.Address != raw || a.Name != "" {
 			return "servers.err.param_email"
 		}
 	case "int":
@@ -180,12 +190,12 @@ func ParamProblem(p manifest.Parameter, raw string) string {
 		if !slices.Contains(p.Options, raw) {
 			return "servers.err.param_choice"
 		}
-	case "text":
-		if utf8.RuneCountInString(raw) > 10000 {
-			return "servers.err.param_long"
-		}
 	default:
-		if utf8.RuneCountInString(raw) > 1000 {
+		limit := 1000
+		if p.Type == "text" {
+			limit = 10000
+		}
+		if utf8.RuneCountInString(raw) > limit {
 			return "servers.err.param_long"
 		}
 	}
@@ -201,30 +211,16 @@ func Hostname(pattern, prefix string, number int) (string, error) {
 }
 
 func ValidHostname(h string) error {
-	if len(h) > 253 {
-		return errors.New("the hostname is longer than 253 characters")
-	}
 	labels := strings.Split(h, ".")
-	if len(labels) < 2 {
+	switch {
+	case len(h) > 253:
+		return errors.New("the hostname is longer than 253 characters")
+	case len(labels) < 2:
 		return fmt.Errorf("%q is not a fully qualified name", h)
-	}
-	if slices.ContainsFunc(labels, func(l string) bool { return !hostLabel.MatchString(l) }) {
+	case slices.ContainsFunc(labels, func(l string) bool { return !hostLabel.MatchString(l) }):
 		return fmt.Errorf("%q is not a valid hostname", h)
 	}
 	return nil
-}
-
-func Funcs() template.FuncMap {
-	return template.FuncMap{
-		"json": toJSON, "quote": toJSON, "default": def, "join": join,
-		"lower": strings.ToLower, "upper": strings.ToUpper, "trim": strings.TrimSpace, "urlquery": url.QueryEscape,
-		"b64enc": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
-		"sha256": func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) },
-		"indent": func(n int, s string) string {
-			pad := strings.Repeat(" ", max(n, 0))
-			return pad + strings.ReplaceAll(s, "\n", "\n"+pad)
-		},
-	}
 }
 
 func toJSON(v any) (string, error) {
@@ -234,24 +230,16 @@ func toJSON(v any) (string, error) {
 	err := enc.Encode(v)
 	return strings.TrimSuffix(buf.String(), "\n"), err
 }
-
 func def(d, v any) any {
 	if v == nil {
 		return d
 	}
 	rv := reflect.ValueOf(v)
-	if k := rv.Kind(); k == reflect.Slice || k == reflect.Map || k == reflect.Array {
-		if rv.Len() == 0 {
-			return d
-		}
-		return v
-	}
-	if rv.IsZero() {
+	if k := rv.Kind(); ((k == reflect.Slice || k == reflect.Map || k == reflect.Array) && rv.Len() == 0) || (k != reflect.Slice && k != reflect.Map && k != reflect.Array && rv.IsZero()) {
 		return d
 	}
 	return v
 }
-
 func join(sep string, list any) (string, error) {
 	rv := reflect.ValueOf(list)
 	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
@@ -275,22 +263,19 @@ func ClientsOf(eps []RenderedEndpoint) (out []Client) {
 		if len(out) > 0 {
 			name = SharedClient + "-" + e.Key
 		}
-		out = append(out, Client{ID: e.Credential, Name: name})
+		out = append(out, Client{e.Credential, name})
 	}
 	return out
 }
 
 func Render(m *manifest.Manifest, files map[string][]byte, c Context) (*Rendered, []finding.Finding) {
 	r := &renderer{c: c}
-	r.c.Params = map[string]any{}
-	maps.Copy(r.c.Params, c.Params)
+	if r.c.Params = maps.Clone(c.Params); r.c.Params == nil {
+		r.c.Params = map[string]any{}
+	}
 	for _, p := range m.Parameters {
 		if _, ok := r.c.Params[p.Key]; !ok {
-			raw := ""
-			if p.Default != nil {
-				raw = *p.Default
-			}
-			r.c.Params[p.Key] = ParamValue(p, raw)
+			r.c.Params[p.Key] = ParamValue(p, firstStr(p.Default))
 		}
 	}
 	if r.c.Gen == nil {
@@ -305,9 +290,7 @@ func Render(m *manifest.Manifest, files map[string][]byte, c Context) (*Rendered
 			}
 		}
 	}
-	if c.Clients != nil {
-		r.c.Clients = c.Clients
-	} else {
+	if r.c.Clients = c.Clients; r.c.Clients == nil {
 		r.c.Clients = ClientsOf(out.Endpoints)
 	}
 	for _, f := range m.Files {
@@ -317,27 +300,15 @@ func Render(m *manifest.Manifest, files map[string][]byte, c Context) (*Rendered
 			}
 		}
 	}
-	out.Install, out.Redeploy, out.Uninstall = r.steps(m.Steps.Install), r.steps(m.Steps.Redeploy), r.steps(m.Steps.Uninstall)
-	cs := make([]manifest.Step, len(m.Checks))
-	for i, ch := range m.Checks {
-		cs[i] = manifest.Step(ch)
-	}
-	for _, st := range r.steps(cs) {
-		out.Checks = append(out.Checks, manifest.Check(st))
-	}
+	out.Install, out.Redeploy, out.Uninstall, out.Checks = r.steps(m.Steps.Install), r.steps(m.Steps.Redeploy), r.steps(m.Steps.Uninstall), r.steps(m.Checks)
 	if m.ProxyTest != nil {
 		out.ProxyTestURL, _ = r.text("proxy_test.url", m.ProxyTest.Line, m.ProxyTest.URL)
 	}
 	return out, r.fs
 }
 
-type renderer struct {
-	c  Context
-	fs []finding.Finding
-}
-
 func (r *renderer) text(name string, base int, src string) (string, bool) {
-	t, err := template.New(name).Funcs(Funcs()).Option("missingkey=error").Parse(src)
+	t, err := template.New(name).Funcs(funcMap).Option("missingkey=error").Parse(src)
 	if err == nil {
 		var buf bytes.Buffer
 		if err = t.Execute(&buf, r.c); err == nil {
@@ -360,14 +331,12 @@ func (r *renderer) text(name string, base int, src string) (string, bool) {
 	r.fs = append(r.fs, finding.Errorf("render", path, line, "%s", msg))
 	return "", false
 }
-
 func (r *renderer) field(where string, line int, src string) (string, bool) {
 	if !strings.Contains(src, "{{") {
 		return src, true
 	}
 	return r.text(manifest.Name+"#"+where, line, src)
 }
-
 func (r *renderer) steps(in []manifest.Step) (out []manifest.Step) {
 	for _, s := range in {
 		args, ok := make(map[string]any, len(s.Args)), true
@@ -380,20 +349,18 @@ func (r *renderer) steps(in []manifest.Step) (out []manifest.Step) {
 			}
 		}
 		if ok {
-			out = append(out, manifest.Step{Kind: s.Kind, Args: args, Pos: s.Pos, Line: s.Line})
+			out = append(out, manifest.Step{Kind: s.Kind, Pos: s.Pos, Args: args, Line: s.Line})
 		}
 	}
 	return out
 }
-
 func (r *renderer) endpoint(e manifest.Endpoint) (RenderedEndpoint, bool) {
-	where, re := "endpoints."+e.Key, RenderedEndpoint{Key: e.Key, Type: e.Type, Params: map[string]string{}}
+	where, re, ok := "endpoints."+e.Key, RenderedEndpoint{Key: e.Key, Type: e.Type, Params: map[string]string{}}, true
 	if e.Address > 0 {
 		a, saved := r.c.Addresses[e.Address-1], r.c.Address
 		r.c.Address = &a
 		defer func() { r.c.Address = saved }()
 	}
-	ok := true
 	str := func(field, src string) string {
 		s, good := r.field(where+"."+field, e.Line, src)
 		ok = ok && good

@@ -2,6 +2,7 @@
 package routingtest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/routers"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/modules/routing/sources/sourcestest"
+	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/modules/servers"
 	"github.com/tikhonp/proxier/internal/modules/servers/serverstest"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions"
@@ -57,18 +59,35 @@ type options struct {
 	log     io.Writer
 	browser discovery.Browser
 }
-
-func WithBrowser(b discovery.Browser) Option { return func(o *options) { o.browser = b } }
-func LogTo(w io.Writer) Option               { return func(o *options) { o.log = w } }
-
 type RouterOption func(*routerOpts)
 type routerOpts struct {
 	jump bool
 	who  access.Who
 }
 
-func ViaJump() RouterOption             { return func(o *routerOpts) { o.jump = true } }
-func OwnedBy(w access.Who) RouterOption { return func(o *routerOpts) { o.who = w } }
+func WithBrowser(b discovery.Browser) Option { return func(o *options) { o.browser = b } }
+func LogTo(w io.Writer) Option               { return func(o *options) { o.log = w } }
+func ViaJump() RouterOption                  { return func(o *routerOpts) { o.jump = true } }
+func OwnedBy(w access.Who) RouterOption      { return func(o *routerOpts) { o.who = w } }
+
+func Check(t testing.TB, ok bool, format string, args ...any) {
+	if t.Helper(); !ok {
+		t.Fatalf(format, args...)
+	}
+}
+func Must[T any](v T, err error) func(testing.TB) T {
+	return func(t testing.TB) T { t.Helper(); sitetest.Must(t, err); return v }
+}
+func Names(prefix string, from, to int) []string {
+	out := make([]string, 0, to-from)
+	for i := from; i < to; i++ {
+		out = append(out, fmt.Sprintf("%s-%d.com", prefix, i))
+	}
+	return out
+}
+func Lines(prefix string, from, to int) string {
+	return strings.Join(Names(prefix, from, to), "\n") + "\n"
+}
 
 func New(t *testing.T, opts ...Option) *Harness {
 	t.Helper()
@@ -97,28 +116,32 @@ func (t tee) Mark(ctx context.Context, tx *sqlx.Tx, c change.Change) error {
 	return t.b.Mark(ctx, tx, c)
 }
 
+func (h *Harness) Check(ok bool, format string, args ...any) {
+	h.T.Helper()
+	Check(h.T, ok, format, args...)
+}
 func (h *Harness) Advance(d time.Duration) { h.Site.Advance(d); h.App.Jobs.Kick() }
-func (h *Harness) Settle()                 { h.T.Helper(); h.App.Jobs.Kick(); h.Site.Drain() }
+func (h *Harness) Settle()                 { h.T.Helper(); h.App.Jobs.Kick(); h.Drain() }
+func (h *Harness) Step(d time.Duration)    { h.T.Helper(); h.Advance(d); h.Settle() }
+func (h *Harness) lock(fn func())          { h.mu.Lock(); defer h.mu.Unlock(); fn() }
 
 func (h *Harness) StartJobs() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stopJobs != nil {
-		return
-	}
-	h.App.Jobs.Poll, h.App.Jobs.SchedulerPoll, h.App.Jobs.Grace = 10*time.Millisecond, time.Hour, 300*time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = h.App.Jobs.Start(ctx) }()
-	h.stopJobs = func() { cancel(); <-done }
-	h.T.Cleanup(h.StopJobs)
+	h.lock(func() {
+		if h.stopJobs != nil {
+			return
+		}
+		h.App.Jobs.Poll, h.App.Jobs.SchedulerPoll, h.App.Jobs.Grace = 10*time.Millisecond, time.Hour, 300*time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = h.App.Jobs.Start(ctx) }()
+		h.stopJobs = func() { cancel(); <-done }
+		h.T.Cleanup(h.StopJobs)
+	})
 }
 
 func (h *Harness) StopJobs() {
-	h.mu.Lock()
-	stop := h.stopJobs
-	h.stopJobs = nil
-	h.mu.Unlock()
+	var stop func()
+	h.lock(func() { stop, h.stopJobs = h.stopJobs, nil })
 	if stop != nil {
 		stop()
 	}
@@ -126,41 +149,64 @@ func (h *Harness) StopJobs() {
 
 func (h *Harness) Job(id int64) (string, string) {
 	h.T.Helper()
-	j, err := h.App.Jobs.Job(context.Background(), id)
-	sitetest.Must(h.T, err)
+	j := Must(h.App.Jobs.Job(context.Background(), id))(h.T)
 	return string(j.State), j.Error
 }
 
 func (h *Harness) JobsOf(typ string) []jobs.Job {
 	h.T.Helper()
-	list, err := h.App.Jobs.List(context.Background(), jobs.Filter{Type: typ, Limit: 1000})
-	sitetest.Must(h.T, err)
+	list := Must(h.App.Jobs.List(context.Background(), jobs.Filter{Type: typ, Limit: 1000}))(h.T)
 	slices.Reverse(list)
 	return list
 }
 
-func (h *Harness) Upstream(sel string) int64 {
+func (h *Harness) RefreshCatalog() {
 	h.T.Helper()
-	id, err := h.Mod.Services.Add(context.Background(), sel, "admin")
-	sitetest.Must(h.T, err)
+	h.StartJobs()
+	id := Must(h.Mod.Catalog.RefreshNow(context.Background(), "admin"))(h.T)
+	h.Drain()
+	st, e := h.Job(id)
+	h.Check(st == "succeeded", "catalog job: %s %s", st, e)
+}
+
+func (h *Harness) RunSched(name string) int64 {
+	h.T.Helper()
+	h.StartJobs()
+	id := h.RunSchedule(name)
+	h.Settle()
 	return id
 }
 
+func (h *Harness) SyncNow(id int64) int64 {
+	h.T.Helper()
+	h.StartJobs()
+	job := Must(h.Mod.Routers.SyncNow(context.Background(), id, access.All, "admin"))(h.T)
+	h.Settle()
+	return job
+}
+
+func (h *Harness) Notifies(e events.Event) bool {
+	h.T.Helper()
+	typ, ok := h.App.Events.Lookup(e.Type)
+	h.Check(ok, "no type %s", e.Type)
+	return typ.Notify && (typ.NotifyIf == nil || typ.NotifyIf(e.Payload))
+}
+
+func (h *Harness) Upstream(sel string) int64 {
+	h.T.Helper()
+	return Must(h.Mod.Services.Add(context.Background(), sel, "admin"))(h.T)
+}
 func (h *Harness) Custom(tag string, names ...string) int64 { return h.CustomOf(Owner, tag, names...) }
 func (h *Harness) CustomOf(w access.Who, tag string, names ...string) int64 {
 	h.T.Helper()
 	ctx, actor := context.Background(), events.MemberActor(w.Member)
-	id, err := h.Mod.Services.CreateCustom(ctx, services.Custom{Name: tag, Tag: tag, Owner: w.Member}, actor)
-	sitetest.Must(h.T, err)
-	if len(names) == 0 {
-		return id
+	id := Must(h.Mod.Services.CreateCustom(ctx, services.Custom{Name: tag, Tag: tag, Owner: w.Member}, actor))(h.T)
+	if len(names) > 0 {
+		rows := store.Map(names, func(n string) services.DomainRow {
+			return services.DomainRow{Domain: n, Exact: strings.HasPrefix(n, "full:")}
+		})
+		Must(h.Mod.Services.SaveCustom(ctx, id, w.Scope(access.Routing), services.Edit{Name: tag, Tag: tag, Rows: rows}, actor))(h.T)
 	}
-	rows := make([]services.DomainRow, len(names))
-	for i, n := range names {
-		rows[i] = services.DomainRow{Domain: n, Exact: strings.HasPrefix(n, "full:")}
-	}
-	_, err = h.Mod.Services.SaveCustom(ctx, id, w.Scope(access.Routing), services.Edit{Name: tag, Tag: tag, Rows: rows}, actor)
-	sitetest.Must(h.T, err)
 	return id
 }
 
@@ -173,9 +219,7 @@ func (h *Harness) ListOf(w access.Who, name string, serviceIDs ...int64) int64 {
 	var id int64
 	sitetest.Must(h.T, h.App.DB.R.Get(&id, `SELECT coalesce(max(id), 0) FROM routing_lists WHERE name = ?`, name))
 	if id == 0 {
-		var err error
-		id, err = h.Mod.Lists.Create(ctx, w.Member, name, "", actor)
-		sitetest.Must(h.T, err)
+		id = Must(h.Mod.Lists.Create(ctx, w.Member, name, "", actor))(h.T)
 	}
 	for _, sid := range serviceIDs {
 		sitetest.Must(h.T, h.Mod.Lists.Add(ctx, id, w.Scope(access.Routing), []int64{sid}, actor))
@@ -226,15 +270,15 @@ func (h *Harness) spawnFakes(opts ...RouterOption) (routerOpts, *routerostest.Ro
 }
 
 func (h *Harness) saveFake(id int64, r *routerostest.Router, jump *sshxtest.Server) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.fakes == nil {
-		h.fakes, h.jumps = map[int64]*routerostest.Router{}, map[int64]*sshxtest.Server{}
-	}
-	h.fakes[id] = r
-	if jump != nil {
-		h.jumps[id] = jump
-	}
+	h.lock(func() {
+		if h.fakes == nil {
+			h.fakes, h.jumps = map[int64]*routerostest.Router{}, map[int64]*sshxtest.Server{}
+		}
+		h.fakes[id] = r
+		if jump != nil {
+			h.jumps[id] = jump
+		}
+	})
 }
 
 func (h *Harness) Router(name string, listID int64, opts ...RouterOption) (*routerostest.Router, int64) {
@@ -242,13 +286,10 @@ func (h *Harness) Router(name string, listID int64, opts ...RouterOption) (*rout
 	o, r, jump := h.spawnFakes(opts...)
 	ctx := context.Background()
 	if listID == 0 {
-		l, err := h.Mod.Lists.Default(ctx)
-		sitetest.Must(h.T, err)
-		listID = l.ID
+		listID = Must(h.Mod.Lists.Default(ctx))(h.T).ID
 	}
 	c := Conn(r, jump)
-	id, err := h.Mod.Routers.Create(ctx, o.who, name, listID, c, 0, events.MemberActor(o.who.Member))
-	sitetest.Must(h.T, err)
+	id := Must(h.Mod.Routers.Create(ctx, o.who, name, listID, c, 0, events.MemberActor(o.who.Member)))(h.T)
 	sitetest.Must(h.T, h.App.SSH.Pin(ctx, c.Address(), routers.RouterSubject(id), r.Server.HostKey(), "admin"))
 	if jump != nil {
 		sitetest.Must(h.T, h.App.SSH.Pin(ctx, c.JumpAddress(), routers.JumpSubject(c.JumpAddress()), jump.HostKey(), "admin"))
@@ -262,24 +303,16 @@ func (h *Harness) Router(name string, listID int64, opts ...RouterOption) (*rout
 func (h *Harness) Registered(name string, opts ...RouterOption) (*routerostest.Router, *sshxtest.Server, int64) {
 	h.T.Helper()
 	o, r, jump := h.spawnFakes(opts...)
-	reg, err := h.Mod.Routers.Register(context.Background(), o.who, routers.Registration{Name: name, Conn: Conn(r, jump)}, "script")
-	sitetest.Must(h.T, err)
+	reg := Must(h.Mod.Routers.Register(context.Background(), o.who, routers.Registration{Name: name, Conn: Conn(r, jump)}, "script"))(h.T)
 	h.saveFake(reg.ID, r, nil)
 	return r, jump, reg.ID
 }
 
-func (h *Harness) RouterFake(id int64) *routerostest.Router {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.fakes[id]
+func (h *Harness) RouterFake(id int64) (r *routerostest.Router) {
+	h.lock(func() { r = h.fakes[id] })
+	return
 }
-func (h *Harness) JumpFake(id int64) *sshxtest.Server {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.jumps[id]
-}
-
-// ---- Real servers harness & in-memory Servers stub --------------------------
+func (h *Harness) JumpFake(id int64) (j *sshxtest.Server) { h.lock(func() { j = h.jumps[id] }); return }
 
 func WithServers(t *testing.T) (*serverstest.Harness, *routing.Module) {
 	t.Helper()
@@ -308,72 +341,61 @@ type fakeServer struct {
 	ip           netip.Addr
 }
 
-func (f fakeServer) healthWord() string {
-	if f.health == "" {
-		return "healthy"
-	}
-	return f.health
-}
-
+func (s *Servers) lock(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
 func (s *Servers) Put(id int64, name string, hostnames ...string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.list == nil {
-		s.list = map[int64]fakeServer{}
-	}
-	s.list[id] = fakeServer{name: name, hostnames: hostnames, ip: netip.AddrFrom4([4]byte{203, 0, 113, byte(id)})}
+	s.lock(func() {
+		if s.list == nil {
+			s.list = map[int64]fakeServer{}
+		}
+		s.list[id] = fakeServer{name: name, hostnames: hostnames, ip: netip.AddrFrom4([4]byte{203, 0, 113, byte(id)})}
+	})
 }
 func (s *Servers) SetHealth(id int64, health string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.list[id]
-	f.health = health
-	s.list[id] = f
+	s.lock(func() { f := s.list[id]; f.health = health; s.list[id] = f })
 }
-func (s *Servers) Dialed() []int64 { s.mu.Lock(); defer s.mu.Unlock(); return slices.Clone(s.dialed) }
-func (s *Servers) Open() int       { s.mu.Lock(); defer s.mu.Unlock(); return s.open }
-func (s *Servers) Remove(id int64) { s.mu.Lock(); defer s.mu.Unlock(); delete(s.list, id) }
+func (s *Servers) Dialed() (out []int64) { s.lock(func() { out = slices.Clone(s.dialed) }); return }
+func (s *Servers) Open() (n int)         { s.lock(func() { n = s.open }); return }
+func (s *Servers) Remove(id int64)       { s.lock(func() { delete(s.list, id) }) }
 
-func (s *Servers) Dial(_ context.Context, id int64) (servers.DialFunc, io.Closer, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.list[id]; !ok {
-		return nil, nil, fmt.Errorf("routingtest: no server %d", id)
-	}
-	s.dialed = append(s.dialed, id)
-	s.open++
-	var d net.Dialer
-	return d.DialContext, closer{s}, nil
+func (s *Servers) Dial(_ context.Context, id int64) (fn servers.DialFunc, c io.Closer, err error) {
+	s.lock(func() {
+		if _, ok := s.list[id]; !ok {
+			err = fmt.Errorf("routingtest: no server %d", id)
+			return
+		}
+		s.dialed, s.open = append(s.dialed, id), s.open+1
+		fn, c = (&net.Dialer{}).DialContext, closer{s}
+	})
+	return fn, c, err
 }
 
 type closer struct{ s *Servers }
 
-func (c closer) Close() error { c.s.mu.Lock(); c.s.open--; c.s.mu.Unlock(); return nil }
+func (c closer) Close() error { c.s.lock(func() { c.s.open-- }); return nil }
 
-func (s *Servers) Servers(context.Context) ([]servers.ServerHostname, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []servers.ServerHostname
-	for _, id := range slices.Sorted(maps.Keys(s.list)) {
-		f := s.list[id]
-		out = append(out, servers.ServerHostname{ServerID: id, Name: f.name, Hostnames: slices.Clone(f.hostnames), IP: f.ip.String()})
-	}
+func (s *Servers) Servers(context.Context) (out []servers.ServerHostname, _ error) {
+	s.lock(func() {
+		for _, id := range slices.Sorted(maps.Keys(s.list)) {
+			f := s.list[id]
+			out = append(out, servers.ServerHostname{ServerID: id, Name: f.name, Hostnames: slices.Clone(f.hostnames), IP: f.ip.String()})
+		}
+	})
 	return out, nil
 }
-func (s *Servers) Active(context.Context) ([]servers.ServerEndpoints, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []servers.ServerEndpoints
-	for _, id := range slices.Sorted(maps.Keys(s.list)) {
-		out = append(out, servers.ServerEndpoints{ServerID: id, Name: s.list[id].name, Health: s.list[id].healthWord()})
-	}
+func (s *Servers) Active(context.Context) (out []servers.ServerEndpoints, _ error) {
+	s.lock(func() {
+		for _, id := range slices.Sorted(maps.Keys(s.list)) {
+			out = append(out, servers.ServerEndpoints{ServerID: id, Name: s.list[id].name, Health: cmp.Or(s.list[id].health, "healthy")})
+		}
+	})
 	return out, nil
 }
-func (s *Servers) Server(_ context.Context, id int64) (servers.ServerEndpoints, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.list[id]
-	return servers.ServerEndpoints{ServerID: id, Name: f.name, Health: f.healthWord()}, ok, nil
+func (s *Servers) Server(_ context.Context, id int64) (ep servers.ServerEndpoints, ok bool, _ error) {
+	s.lock(func() {
+		f, exists := s.list[id]
+		ep, ok = servers.ServerEndpoints{ServerID: id, Name: f.name, Health: cmp.Or(f.health, "healthy")}, exists
+	})
+	return ep, ok, nil
 }
 
 var (

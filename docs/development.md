@@ -35,7 +35,7 @@ Modules are enabled in this order: `servers`, `subscriptions`, `routing`, `route
 | root | the `module.Module`, its optional interfaces, `New(Ports)`, the ports it provides; wiring only |
 | `conf` | the settings section and its keys (a leaf, so services and pages read the same names) |
 | `migrations` | the module's schema |
-| `store` | every SQL statement of the module, `FieldErrors` (i18n keys), retention constants |
+| `store` | every SQL statement of `servers` and `routing`, `FieldErrors` (i18n keys), retention constants (`subscriptions` and `routerscripts` keep SQL inside their area packages) |
 | one package per area | services and their job types (`servers/provision`, `subscriptions/links`, `routing/routers`, `routerscripts/generations`, …) |
 | pure packages | no database, no clock of their own: `servers/render`, `subscriptions/output`, `subscriptions/linkpage`, `routing/domain`, `selector`, `snapshot`, `own`, `routeros`, `routerscripts/params` |
 | `pages` | handlers and templ files |

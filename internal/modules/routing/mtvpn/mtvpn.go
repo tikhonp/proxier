@@ -2,6 +2,7 @@
 package mtvpn
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,22 +28,14 @@ import (
 )
 
 const (
-	MaxFile       = 64 << 10
-	StatusNew     = "new"
-	StatusExists  = "exists"
-	StatusInvalid = "invalid"
-
-	Created   = "created"
-	Reused    = "reused"
-	Converted = "converted"
-	Skipped   = "skipped"
-	Failed    = "failed"
-
-	FromServices    = "services"
-	JobImport       = "routing.import"
-	Interactive     = 45 * time.Second
-	importRetention = 30 * 24 * time.Hour
-	importCols      = `id, owner_id, state, list_id, rows, ignored, base, base_url, shadowrocket, list_failures, job_id, created_at, finished_at`
+	MaxFile                                     = 64 << 10
+	StatusNew, StatusExists, StatusInvalid      = "new", "exists", "invalid"
+	Created, Reused, Converted, Skipped, Failed = "created", "reused", "converted", "skipped", "failed"
+	FromServices                                = "services"
+	JobImport                                   = "routing.import"
+	Interactive                                 = 45 * time.Second
+	importRetention                             = 30 * 24 * time.Hour
+	importCols                                  = `id, owner_id, state, list_id, rows, ignored, base, base_url, shadowrocket, list_failures, job_id, created_at, finished_at`
 )
 
 var (
@@ -65,10 +58,7 @@ type ParseError struct {
 }
 
 func (e *ParseError) Error() string {
-	if e.NoKey {
-		return fmt.Sprintf("line %d is a list item without a key", e.Line)
-	}
-	return fmt.Sprintf("line %d is not 'key: value'", e.Line)
+	return fmt.Sprintf(store.Pick(e.NoKey, "line %d is a list item without a key", "line %d is not 'key: value'"), e.Line)
 }
 
 type ListLineError struct{ Line int }
@@ -82,11 +72,10 @@ func unquote(v string) string {
 	return v
 }
 
-func Parse(text string) (File, error) {
+func Parse(text string) (f File, err error) {
 	if len(text) > MaxFile {
-		return File{}, ErrTooBig
+		return f, ErrTooBig
 	}
-	var f File
 	key, seen, i := "", map[string]bool{}, 0
 	add := func(k, v string) {
 		switch k {
@@ -117,8 +106,7 @@ func Parse(text string) (File, error) {
 		if !ok {
 			return File{}, &ParseError{Line: i}
 		}
-		key = strings.TrimSpace(k)
-		if !kept[key] && !seen[key] {
+		if key = strings.TrimSpace(k); !kept[key] && !seen[key] {
 			f.Ignored = append(f.Ignored, key)
 		}
 		seen[key] = true
@@ -129,8 +117,7 @@ func Parse(text string) (File, error) {
 	return f, nil
 }
 
-func ReadServiceList(text string) ([]string, error) {
-	var out []string
+func ReadServiceList(text string) (out []string, err error) {
 	i := 0
 	for line := range strings.Lines(text) {
 		i++
@@ -140,10 +127,7 @@ func ReadServiceList(text string) ([]string, error) {
 				break
 			}
 		}
-		line = strings.TrimSpace(line)
-		if after, ok := strings.CutPrefix(line, "- "); ok {
-			line = strings.TrimSpace(after)
-		}
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
 		if line == "" || strings.HasSuffix(line, ":") {
 			continue
 		}
@@ -152,26 +136,7 @@ func ReadServiceList(text string) ([]string, error) {
 		}
 		out = append(out, line)
 	}
-	if len(out) == 0 {
-		return nil, ErrEmptyList
-	}
-	return out, nil
-}
-
-type importRow struct {
-	ID           int64                  `db:"id"`
-	OwnerID      int64                  `db:"owner_id"`
-	State        string                 `db:"state"`
-	ListID       db.NullInt64           `db:"list_id"`
-	Rows         db.JSON[[]Row]         `db:"rows"`
-	Ignored      db.CSV                 `db:"ignored"`
-	Base         string                 `db:"base"`
-	BaseURL      string                 `db:"base_url"`
-	Shadowrocket db.JSON[Shadowrocket]  `db:"shadowrocket"`
-	ListFailures db.JSON[[]ListFailure] `db:"list_failures"`
-	JobID        db.NullInt64           `db:"job_id"`
-	CreatedAt    db.Time                `db:"created_at"`
-	FinishedAt   db.Time                `db:"finished_at"`
+	return out, store.Pick[error](len(out) == 0, ErrEmptyList, nil)
 }
 
 type GuardHit struct {
@@ -210,17 +175,20 @@ type Shadowrocket struct {
 	ID      int64  `json:"id,omitempty"`
 }
 type Import struct {
-	ID, OwnerID, ListID, JobID int64
-	State, BaseURL, base       string
-	Rows                       []Row
-	ListFailures               []ListFailure
-	Ignored                    []string
-	Shadowrocket               Shadowrocket
-	CreatedAt, FinishedAt      time.Time
+	ID                    int64
+	OwnerID               int64 `db:"owner_id"`
+	State                 string
+	BaseURL               string `db:"base_url"`
+	ListID, JobID         int64  `db:"-"`
+	base                  string
+	Rows                  []Row         `db:"-"`
+	ListFailures          []ListFailure `db:"-"`
+	Ignored               []string      `db:"-"`
+	Shadowrocket          Shadowrocket  `db:"-"`
+	CreatedAt, FinishedAt time.Time     `db:"-"`
 }
 
-func (im Import) Importable() int {
-	n := 0
+func (im Import) Importable() (n int) {
 	for _, r := range im.Rows {
 		if r.Status != StatusInvalid {
 			n++
@@ -229,6 +197,18 @@ func (im Import) Importable() int {
 	return n
 }
 
+type importRow struct {
+	Import
+	ListID       db.NullInt64 `db:"list_id"`
+	Rows         db.JSON[[]Row]
+	Ignored      db.CSV
+	Base         string
+	Shadowrocket db.JSON[Shadowrocket]
+	ListFailures db.JSON[[]ListFailure] `db:"list_failures"`
+	JobID        db.NullInt64           `db:"job_id"`
+	CreatedAt    db.Time                `db:"created_at"`
+	FinishedAt   db.Time                `db:"finished_at"`
+}
 type Choices struct {
 	Include, Convert map[int]bool
 	ListID           int64
@@ -250,30 +230,19 @@ type Deps struct {
 }
 type Service struct{ d Deps }
 
-func New(d Deps) *Service {
-	if d.Now == nil {
-		d.Now = time.Now
-	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	return &Service{d: d}
+func New(d Deps) *Service { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
+
+func fromRow(r importRow) Import {
+	out := r.Import
+	out.ListID, out.JobID, out.base, out.Rows, out.ListFailures, out.Shadowrocket, out.Ignored, out.CreatedAt, out.FinishedAt = int64(r.ListID), int64(r.JobID), r.Base, r.Rows.V, r.ListFailures.V, r.Shadowrocket.V, r.Ignored, r.CreatedAt.Time, r.FinishedAt.Time
+	return out
 }
 
 func getImportRow(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (importRow, error) {
-	r, err := db.Get[importRow](ctx, q, `SELECT `+importCols+` FROM routing_imports WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
-	return store.NotFound(r, err, ErrNotFound)
+	return store.Get[importRow](ctx, q, ErrNotFound, `SELECT `+importCols+` FROM routing_imports WHERE id = ? AND ? IN (0, owner_id)`, id, scope)
 }
 
-func fromRow(r importRow) Import {
-	return Import{
-		ID: r.ID, OwnerID: r.OwnerID, State: r.State, ListID: int64(r.ListID), BaseURL: r.BaseURL, JobID: int64(r.JobID),
-		Rows: r.Rows.V, ListFailures: r.ListFailures.V, Shadowrocket: r.Shadowrocket.V, Ignored: r.Ignored,
-		CreatedAt: r.CreatedAt.Time, FinishedAt: r.FinishedAt.Time, base: r.Base,
-	}
-}
-
-func (s *Service) Preview(ctx context.Context, owner int64, text, actor string) (int64, error) {
+func (s *Service) Preview(ctx context.Context, owner int64, text, actor string) (id int64, err error) {
 	if strings.TrimSpace(text) == "" {
 		return 0, store.FieldErrors{"file": "mtvpn.err.empty"}
 	}
@@ -288,29 +257,29 @@ func (s *Service) Preview(ctx context.Context, owner int64, text, actor string) 
 	defer cancel()
 
 	var rows []Row
+	var failures []ListFailure
 	seen := map[string]bool{}
-	addRow := func(entry, from string) error {
-		r, key := parseRow(entry, from)
-		if seen[key] {
-			return nil
-		}
-		seen[key] = true
-		if r.Status == StatusNew {
-			if ex, err := store.ServiceByTag(ctx, s.d.DB.R, r.Tag, access.All); err == nil {
-				r.Status, r.ExistingAs = StatusExists, ex.Selector
-			} else if !errors.Is(err, store.ErrNotFound) {
-				return err
+	addRows := func(entries []string, from string) error {
+		for _, entry := range entries {
+			r, key := parseRow(entry, from)
+			if seen[key] {
+				continue
 			}
+			seen[key] = true
+			if r.Status == StatusNew {
+				if ex, err := store.ServiceByTag(ctx, s.d.DB.R, r.Tag, access.All); err == nil {
+					r.Status, r.ExistingAs = StatusExists, ex.Selector
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+			}
+			rows = append(rows, r)
 		}
-		rows = append(rows, r)
 		return nil
 	}
-	for _, e := range f.Services {
-		if err := addRow(e, FromServices); err != nil {
-			return 0, err
-		}
+	if err := addRows(f.Services, FromServices); err != nil {
+		return 0, err
 	}
-	var failures []ListFailure
 	for _, raw := range f.ServiceLists {
 		entries, from, err := s.readList(ctx, raw)
 		if err != nil {
@@ -318,12 +287,8 @@ func (s *Service) Preview(ctx context.Context, owner int64, text, actor string) 
 				return 0, ctx.Err()
 			}
 			failures = append(failures, ListFailure{URL: raw, Error: listError(err)})
-			continue
-		}
-		for _, e := range entries {
-			if err := addRow(e, from); err != nil {
-				return 0, err
-			}
+		} else if err := addRows(entries, from); err != nil {
+			return 0, err
 		}
 	}
 	def, err := store.DefaultList(ctx, s.d.DB.R)
@@ -334,15 +299,9 @@ func (s *Service) Preview(ctx context.Context, owner int64, text, actor string) 
 	if err != nil {
 		return 0, err
 	}
-	baseURL := ""
-	if isURL(f.Base) {
-		baseURL = f.Base
-	}
-	var id int64
-	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		id, err = db.Insert(ctx, tx, `INSERT INTO routing_imports (owner_id, state, list_id, rows, ignored, base, base_url, shadowrocket, list_failures, created_at) VALUES (?, 'preview', ?, ?, ?, ?, ?, ?, ?, ?)`,
-			owner, db.NullInt64(def.ID), store.JSON(rows, "[]"), db.CSV(f.Ignored), base, baseURL, store.JSON(sr, "{}"), store.JSON(failures, "[]"), db.At(s.d.Now()))
-		return err
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		id = w.Insert(`INSERT INTO routing_imports (owner_id, state, list_id, rows, ignored, base, base_url, shadowrocket, list_failures, created_at) VALUES (?, 'preview', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			owner, db.NullInt64(def.ID), store.JSON(rows, "[]"), db.CSV(f.Ignored), base, store.Pick(store.IsHTTPURL(f.Base), f.Base, ""), store.JSON(sr, "{}"), store.JSON(failures, "[]"), db.At(s.d.Now()))
 	})
 	if err == nil {
 		s.d.Log.Info("routing: mtvpn import previewed", "import", id, "rows", len(rows), "actor", actor)
@@ -365,24 +324,11 @@ func parseRow(entry, from string) (Row, string) {
 }
 
 func selectorProblem(err error) string {
-	switch {
-	case errors.Is(err, selector.ErrBadURL):
-		return "services.err.bad_url"
-	case errors.Is(err, selector.ErrBadName):
-		return "services.err.bad_name"
-	case errors.Is(err, selector.ErrBadTag):
-		return "services.err.bad_tag"
-	}
-	return "mtvpn.err.selector"
-}
-
-func isURL(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return store.ErrKey(err, "mtvpn.err.selector", store.ErrMap{Err: selector.ErrBadURL, Key: "services.err.bad_url"}, store.ErrMap{Err: selector.ErrBadName, Key: "services.err.bad_name"}, store.ErrMap{Err: selector.ErrBadTag, Key: "services.err.bad_tag"})
 }
 
 func (s *Service) readList(ctx context.Context, raw string) ([]string, string, error) {
-	if !isURL(raw) {
+	if !store.IsHTTPURL(raw) {
 		return nil, "", errLocalPath
 	}
 	u, _ := url.Parse(raw)
@@ -391,11 +337,8 @@ func (s *Service) readList(ctx context.Context, raw string) ([]string, string, e
 		from = u.Host
 	}
 	status, body, err := s.d.Fetch.Get(ctx, raw, sources.MaxListBytes)
-	if err != nil {
-		return nil, from, err
-	}
-	if status != 200 {
-		return nil, from, &sources.HTTPError{URL: raw, Status: status}
+	if err != nil || status != 200 {
+		return nil, from, cmp.Or[error](err, &sources.HTTPError{URL: raw, Status: status})
 	}
 	entries, err := ReadServiceList(string(body))
 	return entries, from, err
@@ -405,21 +348,14 @@ func listError(err error) string {
 	if le, ok := errors.AsType[*ListLineError](err); ok {
 		return "mtvpn.err.list_space:" + strconv.Itoa(le.Line)
 	}
-	switch {
-	case errors.Is(err, errLocalPath):
-		return "mtvpn.err.list_path"
-	case errors.Is(err, ErrEmptyList):
-		return "mtvpn.err.list_empty"
-	}
-	return sources.ErrorText(err)
+	return store.ErrKey(err, sources.ErrorText(err), store.ErrMap{Err: errLocalPath, Key: "mtvpn.err.list_path"}, store.ErrMap{Err: ErrEmptyList, Key: "mtvpn.err.list_empty"})
 }
 
-func (s *Service) base(ctx context.Context, raw string, listID int64) (Shadowrocket, string, error) {
-	var sr Shadowrocket
+func (s *Service) base(ctx context.Context, raw string, listID int64) (sr Shadowrocket, _ string, err error) {
 	if raw == "" {
 		return sr, "", nil
 	}
-	if !isURL(raw) {
+	if !store.IsHTTPURL(raw) {
 		sr.Problem = "mtvpn.base.path"
 		return sr, "", nil
 	}
@@ -428,42 +364,24 @@ func (s *Service) base(ctx context.Context, raw string, listID int64) (Shadowroc
 		err = shadowrocket.Validate([]byte(text))
 	}
 	if err != nil {
-		switch {
-		case errors.Is(err, shadowrocket.ErrNoRule):
-			sr.Problem = "mtvpn.base.no_rule"
-		case errors.Is(err, shadowrocket.ErrTooBig):
-			sr.Problem = "mtvpn.base.too_big"
-		case errors.Is(err, shadowrocket.ErrNotUTF8):
-			sr.Problem = "mtvpn.base.utf8"
-		default:
-			if he, ok := errors.AsType[*shadowrocket.HTTPError](err); ok {
-				sr.Problem = "HTTP " + strconv.Itoa(he.Status)
-			} else {
-				sr.Problem = sources.ErrorText(err)
-			}
+		if he, ok := errors.AsType[*shadowrocket.HTTPError](err); ok {
+			sr.Problem = "HTTP " + strconv.Itoa(he.Status)
+		} else {
+			sr.Problem = store.ErrKey(err, sources.ErrorText(err), store.ErrMap{Err: shadowrocket.ErrNoRule, Key: "mtvpn.base.no_rule"}, store.ErrMap{Err: shadowrocket.ErrTooBig, Key: "mtvpn.base.too_big"}, store.ErrMap{Err: shadowrocket.ErrNotUTF8, Key: "mtvpn.base.utf8"})
 		}
 		return sr, "", nil
 	}
-	lines := strings.Count(text, "\n")
-	if text != "" && !strings.HasSuffix(text, "\n") {
-		lines++
-	}
-	sr.Offered, sr.Lines, sr.ListID = true, lines, listID
+	sr.Offered, sr.Lines, sr.ListID = true, store.LineCount(text), listID
 	hasSame, err := db.Exists(ctx, s.d.DB.R, `SELECT count(*) FROM routing_shadowrocket_versions v WHERE v.number = (SELECT max(number) FROM routing_shadowrocket_versions w WHERE w.config_id = v.config_id) AND v.content = ?`, text)
 	if err != nil {
 		return sr, "", err
 	}
 	sr.Create = !hasSame
 	for n := 1; ; n++ {
-		name := "iphone"
-		if n > 1 {
-			name += "-" + strconv.Itoa(n)
-		}
-		if taken, err := store.Taken(ctx, s.d.DB.R, "routing_shadowrocket", "name", name, 0); err != nil {
-			return sr, "", err
-		} else if !taken {
+		name := "iphone" + store.Pick(n > 1, "-"+strconv.Itoa(n), "")
+		if taken, err := store.Taken(ctx, s.d.DB.R, "routing_shadowrocket", "name", name, 0); err != nil || !taken {
 			sr.Name = name
-			return sr, text, nil
+			return sr, text, err
 		}
 	}
 }
@@ -473,57 +391,41 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Import
 	return fromRow(r), err
 }
 
-func (s *Service) Run(ctx context.Context, id int64, scope access.Scope, c Choices, actor string) (int64, error) {
-	var jobID int64
-	if err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		r, err := getImportRow(ctx, tx, id, scope)
-		if err != nil {
-			return err
-		}
-		if !scope.Writes(r.OwnerID) {
-			return access.Forbidden(access.Routing)
-		}
-		if r.State != "preview" {
-			return ErrNotPreview
+func (s *Service) Run(ctx context.Context, id int64, scope access.Scope, c Choices, actor string) (jobID int64, err error) {
+	err = store.WriteOwned(ctx, s.d.DB, scope, func(q sqlx.QueryerContext) (importRow, int64, error) {
+		r, err := getImportRow(ctx, q, id, scope)
+		return r, r.OwnerID, err
+	}, func(w *store.Tx, r importRow) {
+		if r.State != "preview" && w.Fail(ErrNotPreview) {
+			return
 		}
 		im, fe := fromRow(r), store.FieldErrors{}
-		if _, err := store.GetList(ctx, tx, c.ListID, scope.Writable()); errors.Is(err, store.ErrNotFound) {
-			fe["list"] = "mtvpn.err.list"
-		} else if err != nil {
-			return err
+		if _, err := store.CheckList(ctx, w.Tx, c.ListID, scope, fe, "list", "mtvpn.err.list"); w.Fail(err) {
+			return
 		}
 		for i := range im.Rows {
-			im.Rows[i].Include = im.Rows[i].Status != StatusInvalid && c.Include[i]
-			im.Rows[i].Convert = im.Rows[i].URL && c.Convert[i]
+			im.Rows[i].Include, im.Rows[i].Convert = im.Rows[i].Status != StatusInvalid && c.Include[i], im.Rows[i].URL && c.Convert[i]
 		}
 		sr := &im.Shadowrocket
 		sr.Create = sr.Offered && c.CreateConfig
 		if sr.Create {
 			sr.Name, sr.ListID = shadowrocket.CleanName(c.ConfigName), c.ConfigList
-			if err := shadowrocket.CheckName(ctx, tx, sr.Name, 0, "config_name", fe); err != nil {
-				return err
-			}
-			if _, err := store.GetList(ctx, tx, c.ConfigList, scope.Writable()); errors.Is(err, store.ErrNotFound) {
-				fe["config_list"] = "mtvpn.err.list"
-			} else if err != nil {
-				return err
+			_, lerr := store.CheckList(ctx, w.Tx, c.ConfigList, scope, fe, "config_list", "mtvpn.err.list")
+			if w.Fail(errors.Join(shadowrocket.CheckName(ctx, w.Tx, sr.Name, 0, "config_name", fe), lerr)) {
+				return
 			}
 		}
-		if len(fe) > 0 {
-			return fe
+		if w.Fail(store.FieldErr(fe, nil)) {
+			return
 		}
-		e, err := s.d.Jobs.Enqueue(ctx, tx, jobs.Request{Type: JobImport, Payload: payload{ImportID: id}, CreatedBy: actor})
-		if err != nil {
-			return err
-		}
-		jobID = e.ID
-		return db.Exec(ctx, tx, `UPDATE routing_imports SET state = 'running', list_id = ?, rows = ?, shadowrocket = ?, job_id = ? WHERE id = ?`,
+		jobID = w.Enq(s.d.Jobs, jobs.Request{Type: JobImport, Payload: payload{ImportID: id}, CreatedBy: actor}).ID
+		w.Exec(`UPDATE routing_imports SET state = 'running', list_id = ?, rows = ?, shadowrocket = ?, job_id = ? WHERE id = ?`,
 			c.ListID, store.JSON(im.Rows, "[]"), store.JSON(sr, "{}"), jobID, id)
-	}); err != nil {
-		return 0, err
+	})
+	if err == nil {
+		s.d.Jobs.Kick()
 	}
-	s.d.Jobs.Kick()
-	return jobID, nil
+	return jobID, err
 }
 
 func (s *Service) Prune(ctx context.Context) (int64, error) {
@@ -541,9 +443,16 @@ func (s *Service) failJob(ctx context.Context, tx *sqlx.Tx, jobID int64) error {
 }
 
 func (s *Service) JobTypes() []jobs.Type {
+	load := func(ctx context.Context, p payload) (Import, error) {
+		r, err := getImportRow(ctx, s.d.DB.R, p.ImportID, access.All)
+		return fromRow(r), err
+	}
+	step := func(name string, fn func(context.Context, *jobs.Run, Import) error) jobs.Step {
+		return jobs.Step{Name: name, Run: store.JobStep(load, ErrNotFound, fn)}
+	}
 	return []jobs.Type{{
 		Name: JobImport, Queue: jobs.Refresh, MaxAttempts: 1,
-		Steps: []jobs.Step{{Name: "services", Run: s.stepServices}, {Name: "lists", Run: s.stepLists}, {Name: "shadowrocket", Run: s.stepShadowrocket}},
+		Steps: []jobs.Step{step("services", s.stepServices), step("lists", s.stepLists), step("shadowrocket", s.stepShadowrocket)},
 		OnFailed: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
 			if err := s.failJob(ctx, tx, j.ID); err != nil {
 				return err
@@ -554,27 +463,11 @@ func (s *Service) JobTypes() []jobs.Type {
 	}}
 }
 
-func (s *Service) load(ctx context.Context, r *jobs.Run) (Import, error) {
-	var p payload
-	if err := r.Payload(&p); err != nil {
-		return Import{}, jobs.Permanent(err)
-	}
-	row, err := getImportRow(ctx, s.d.DB.R, p.ImportID, access.All)
-	if errors.Is(err, ErrNotFound) {
-		return Import{}, jobs.Permanent(err)
-	}
-	return fromRow(row), err
-}
-
 func (s *Service) saveRows(ctx context.Context, im Import) error {
 	return store.WriteExec(ctx, s.d.DB, `UPDATE routing_imports SET rows = ? WHERE id = ?`, store.JSON(im.Rows, "[]"), im.ID)
 }
 
-func (s *Service) stepServices(ctx context.Context, r *jobs.Run) error {
-	im, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) stepServices(ctx context.Context, r *jobs.Run, im Import) error {
 	for i := range im.Rows {
 		row := &im.Rows[i]
 		if !row.Include || row.Outcome != "" {
@@ -593,6 +486,10 @@ func (s *Service) stepServices(ctx context.Context, r *jobs.Run) error {
 }
 
 func (s *Service) importRow(ctx context.Context, im Import, row *Row, actor string) error {
+	saveFail := func(msg string) error {
+		row.Outcome, row.ServiceID, row.Error = Failed, 0, msg
+		return s.saveRows(ctx, im)
+	}
 	if ex, err := store.ServiceByTag(ctx, s.d.DB.R, row.Tag, access.All); err == nil {
 		row.Outcome, row.ServiceID = Reused, ex.ID
 		return s.saveRows(ctx, im)
@@ -601,8 +498,7 @@ func (s *Service) importRow(ctx context.Context, im Import, row *Row, actor stri
 	}
 	sel, err := selector.Parse(row.Selector)
 	if err != nil {
-		row.Outcome, row.Error = Failed, selectorProblem(err)
-		return s.saveRows(ctx, im)
+		return saveFail(selectorProblem(err))
 	}
 	res, err := s.d.Resolver.Resolve(ctx, sel)
 	if ctx.Err() != nil {
@@ -612,43 +508,26 @@ func (s *Service) importRow(ctx context.Context, im Import, row *Row, actor stri
 		err = services.ErrEmptyResolve
 	}
 	if err != nil {
-		row.Outcome, row.Error = Failed, sources.ErrorText(err)
-		if errors.Is(err, services.ErrEmptyResolve) {
-			row.Error = "mtvpn.err.empty_resolve"
-		}
-		return s.saveRows(ctx, im)
+		return saveFail(store.Pick(errors.Is(err, services.ErrEmptyResolve), "mtvpn.err.empty_resolve", sources.ErrorText(err)))
 	}
-	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		var id int64
-		var err error
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
 		if row.Convert {
-			id, err = s.d.Services.CreateCustomTx(ctx, tx, services.Custom{Name: row.Tag, Tag: row.Tag, Origin: "import", Owner: im.OwnerID}, res.Set, actor)
+			row.ServiceID, w.Err = s.d.Services.CreateCustomTx(ctx, w.Tx, services.Custom{Name: row.Tag, Tag: row.Tag, Origin: "import", Owner: im.OwnerID}, res.Set, actor)
 			row.Outcome = Converted
-		} else {
-			pinned, perr := selector.Parse(sel.Pin(res.Portal).String())
-			if perr != nil {
-				return perr
-			}
-			id, err = s.d.Services.CreateTx(ctx, tx, services.Prepared{Selector: pinned, Tag: row.Tag, Resolved: res}, actor)
+		} else if pinned, perr := selector.Parse(sel.Pin(res.Portal).String()); !w.Fail(perr) {
+			row.ServiceID, w.Err = s.d.Services.CreateTx(ctx, w.Tx, services.Prepared{Selector: pinned, Tag: row.Tag, Resolved: res}, actor)
 			row.Outcome = Created
 		}
-		if err != nil {
-			return err
-		}
-		row.ServiceID = id
-		return store.SetCol(ctx, tx, "routing_imports", "rows", store.JSON(im.Rows, "[]"), im.ID)
+		w.SetCol("routing_imports", "rows", store.JSON(im.Rows, "[]"), im.ID)
 	})
 	if tt, ok := errors.AsType[*services.TagTakenError](err); ok {
 		row.Outcome, row.ServiceID, row.Error = Reused, tt.Existing.ID, ""
 		return s.saveRows(ctx, im)
 	}
 	if fe, ok := errors.AsType[store.FieldErrors](err); ok {
-		row.Outcome, row.ServiceID = Failed, 0
 		for _, v := range fe {
-			row.Error = v
-			break
+			return saveFail(v)
 		}
-		return s.saveRows(ctx, im)
 	}
 	if err != nil {
 		row.Outcome, row.ServiceID = "", 0
@@ -656,17 +535,12 @@ func (s *Service) importRow(ctx context.Context, im Import, row *Row, actor stri
 	return err
 }
 
-func (s *Service) stepLists(ctx context.Context, r *jobs.Run) error {
-	im, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) stepLists(ctx context.Context, r *jobs.Run, im Import) error {
 	if im.ListID == 0 {
 		r.Log().Warn("the routing list was deleted: nothing added")
 		return nil
 	}
-	actor := r.Info().Actor()
-	var ids []int64
+	actor, ids := r.Info().Actor(), []int64(nil)
 	for i := range im.Rows {
 		row := &im.Rows[i]
 		if row.ServiceID == 0 || (row.Outcome != Created && row.Outcome != Reused && row.Outcome != Converted) {
@@ -679,57 +553,47 @@ func (s *Service) stepLists(ctx context.Context, r *jobs.Run) error {
 		if err != nil {
 			return err
 		}
-		err = s.d.Lists.CheckSet(ctx, row.Tag, snap.Set, []int64{im.ListID})
-		if ge, ok := errors.AsType[*lists.GuardError](err); ok {
-			row.Outcome, row.Guard = Skipped, &GuardHit{Domain: ge.Domain, Server: ge.Server, Hostname: ge.Hostname}
-			if rerr := s.d.Lists.RecordRefusal(ctx, ge, ge.ListIDs, actor); rerr != nil {
-				return rerr
+		if err = s.d.Lists.CheckSet(ctx, row.Tag, snap.Set, []int64{im.ListID}); err != nil {
+			if ge, ok := errors.AsType[*lists.GuardError](err); ok {
+				row.Outcome, row.Guard = Skipped, &GuardHit{Domain: ge.Domain, Server: ge.Server, Hostname: ge.Hostname}
+				if rerr := s.d.Lists.RecordRefusal(ctx, ge, ge.ListIDs, actor); rerr != nil {
+					return rerr
+				}
+				r.Log().Warn("%s: skipped, %s covers %s (%s)", row.Tag, ge.Domain, ge.Hostname, ge.Server)
+				continue
 			}
-			r.Log().Warn("%s: skipped, %s covers %s (%s)", row.Tag, ge.Domain, ge.Hostname, ge.Server)
-			continue
-		}
-		if err != nil {
 			return err
 		}
 		ids = append(ids, row.ServiceID)
 	}
-	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := s.d.Lists.AppendTx(ctx, tx, im.ListID, access.All, ids, actor); err != nil {
-			return err
-		}
-		return store.SetCol(ctx, tx, "routing_imports", "rows", store.JSON(im.Rows, "[]"), im.ID)
+	err := store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		w.Do(func() error { return s.d.Lists.AppendTx(ctx, w.Tx, im.ListID, access.All, ids, actor) })
+		w.SetCol("routing_imports", "rows", store.JSON(im.Rows, "[]"), im.ID)
 	})
 	if errors.Is(err, lists.ErrNotFound) || errors.Is(err, store.ErrNotFound) {
 		r.Log().Warn("the routing list was deleted: nothing added")
 		return nil
 	}
-	if err != nil {
-		s.d.Lists.Refused(ctx, err, actor)
-	}
+	s.d.Lists.Refused(ctx, err, actor)
 	return err
 }
 
-func (s *Service) stepShadowrocket(ctx context.Context, r *jobs.Run) error {
-	im, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) stepShadowrocket(ctx context.Context, r *jobs.Run, im Import) error {
 	sr := &im.Shadowrocket
-	finish := func(tx *sqlx.Tx) error {
-		return db.Exec(ctx, tx, `UPDATE routing_imports SET shadowrocket = ?, state = 'done', finished_at = ? WHERE id = ? AND state = 'running'`, store.JSON(sr, "{}"), db.At(s.d.Now()), im.ID)
+	finish := func(w *store.Tx) {
+		w.Exec(`UPDATE routing_imports SET shadowrocket = ?, state = 'done', finished_at = ? WHERE id = ? AND state = 'running'`, store.JSON(sr, "{}"), db.At(s.d.Now()), im.ID)
 	}
 	if !sr.Create || sr.Outcome != "" {
-		return s.d.DB.Write(ctx, finish)
+		return store.Write(ctx, s.d.DB, finish)
 	}
-	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		id, err := s.d.Shadowrocket.CreateTx(ctx, tx, access.All, shadowrocket.New{
+	err := store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		sr.ID, w.Err = s.d.Shadowrocket.CreateTx(ctx, w.Tx, access.All, shadowrocket.New{
 			Owner: im.OwnerID, Name: sr.Name, ListID: sr.ListID, Policy: shadowrocket.DefaultPolicy, Base: im.base, Note: "imported from mtvpn",
 		}, r.Info().Actor())
-		if err != nil {
-			return err
+		if w.Err == nil {
+			sr.Outcome = Created
 		}
-		sr.Outcome, sr.ID = Created, id
-		return finish(tx)
+		finish(w)
 	})
 	fe, ok := errors.AsType[store.FieldErrors](err)
 	if !ok {
@@ -737,11 +601,10 @@ func (s *Service) stepShadowrocket(ctx context.Context, r *jobs.Run) error {
 	}
 	sr.Outcome, sr.ID = Failed, 0
 	for _, k := range []string{"name", "list", "base", "policy", "note"} {
-		if fe[k] != "" {
-			sr.Error = fe[k]
+		if sr.Error = fe[k]; sr.Error != "" {
 			break
 		}
 	}
 	r.Log().Warn("the Shadowrocket config wasn't created: %s", sr.Error)
-	return s.d.DB.Write(ctx, finish)
+	return store.Write(ctx, s.d.DB, finish)
 }

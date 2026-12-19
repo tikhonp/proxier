@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -47,32 +48,23 @@ type Deps struct {
 	BaseURL      string
 	Now          func() time.Time
 }
-
 type Service struct {
 	Deps
 	*agentapi.Manager
 }
-
 type Open struct {
 	ConfigID       int64
 	Problem, Agent string
 	For            time.Duration
 }
-
 type Opened = agentapi.Opened
-
 type PromptData struct {
 	Agent, Config, Problem, BaseURL, Token string
 	Expires                                time.Time
 }
 
 func New(d Deps) *Service {
-	if d.Now == nil {
-		d.Now = time.Now
-	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
+	store.InitDeps(&d.Now, &d.Log, nil)
 	return &Service{Deps: d, Manager: agentapi.NewManager(agentapi.Spec{
 		Table: "routing_shadowrocket_agent_sessions", TargetCol: "config_id",
 		OpenedEvent: "routing.shadowrocket_agent_session_opened", ClosedEvent: "routing.shadowrocket_agent_session_closed",
@@ -94,14 +86,11 @@ func (s *Service) OpenSession(ctx context.Context, o Open, actor string) (Opened
 	if err != nil {
 		return Opened{}, err
 	}
-	id, token, expires, err := s.Manager.Open(ctx, agentapi.OpenInput{TargetID: o.ConfigID, Problem: problem, Agent: o.Agent, For: dur}, actor)
-	if err != nil {
-		return Opened{}, err
-	}
+	id, token, expires, err := s.Open(ctx, agentapi.OpenInput{TargetID: o.ConfigID, Problem: problem, Agent: o.Agent, For: dur}, actor)
 	return Opened{
 		SessionID: id, Token: token, ExpiresAt: expires,
 		Prompt: Prompt(PromptData{Agent: o.Agent, Config: cfg.File(), Problem: problem, BaseURL: s.BaseURL, Token: token, Expires: expires}),
-	}, nil
+	}, err
 }
 
 func Prompt(d PromptData) string {
@@ -144,21 +133,26 @@ Every save changes the ETag. The base is at most 256 KiB of UTF-8 text, at most 
 
 func (s *Service) Routes(g *echo.Group) {
 	a := g.Group(APIPrefix, s.Auth)
-	a.GET("/context", s.getContext)
-	a.GET("/base", s.getBase)
-	a.PUT("/base", s.putBase)
-	a.POST("/base/check", s.checkBase)
-	a.GET("/output", s.getOutput)
+	a.GET("/context", s.withCurrent(s.getContext))
+	a.GET("/base", s.withCurrent(s.getBase))
+	a.PUT("/base", s.withCurrent(s.putBase))
+	a.POST("/base/check", s.withCurrent(s.checkBase))
+	a.GET("/output", s.withCurrent(s.getOutput))
 }
 
-func (s *Service) current(c *echo.Context) (shadowrocket.Config, shadowrocket.Version, error) {
-	ctx, id := c.Request().Context(), agentapi.SessionFrom(c).TargetID
-	cfg, err := s.Shadowrocket.Get(ctx, id, access.All)
-	if err != nil {
-		return cfg, shadowrocket.Version{}, err
+func (s *Service) withCurrent(fn func(*echo.Context, shadowrocket.Config, shadowrocket.Version) error) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		ctx, id := c.Request().Context(), agentapi.SessionFrom(c).TargetID
+		cfg, err := s.Shadowrocket.Get(ctx, id, access.All)
+		var v shadowrocket.Version
+		if err == nil {
+			v, err = s.Shadowrocket.Version(ctx, id, 0)
+		}
+		if err != nil {
+			return s.gone(c, err)
+		}
+		return fn(c, cfg, v)
 	}
-	v, err := s.Shadowrocket.Version(ctx, id, 0)
-	return cfg, v, err
 }
 
 func (s *Service) gone(c *echo.Context, err error) error {
@@ -181,13 +175,11 @@ type checkJSON struct {
 }
 
 func check(body string) checkJSON {
-	out := checkJSON{Errors: []string{}, Hidden: Spots(body), Bytes: len(body), Lines: strings.Count(body, "\n")}
-	if body != "" && !strings.HasSuffix(body, "\n") {
-		out.Lines++
+	hidden := Spots(body)
+	if hidden == nil {
+		hidden = []Spot{}
 	}
-	if out.Hidden == nil {
-		out.Hidden = []Spot{}
-	}
+	out := checkJSON{Errors: []string{}, Hidden: hidden, Bytes: len(body), Lines: store.LineCount(body)}
 	if err := shadowrocket.Validate([]byte(body)); err != nil {
 		out.Errors = append(out.Errors, strings.TrimPrefix(err.Error(), "shadowrocket: "))
 	}
@@ -197,26 +189,13 @@ func check(body string) checkJSON {
 	out.OK = len(out.Errors) == 0
 	p := shadowrocket.Where([]byte(maskBody(body)))
 	out.RuleSection, out.Final = p.Rule, p.Final
-	switch {
-	case p.Rule == 0:
-		out.InsertAt = "nowhere: there is no [Rule] section"
-	case p.Before == 0:
-		out.InsertAt = "after the last line"
-	default:
-		out.InsertAt = "before line " + strconv.Itoa(p.Before)
-	}
-	if p.Rule > 0 && p.Final == 0 {
-		out.InsertAt += ", followed by FINAL,DIRECT"
-	}
+	out.InsertAt = store.Pick(p.Rule == 0, "nowhere: there is no [Rule] section",
+		store.Pick(p.Before == 0, "after the last line", "before line "+strconv.Itoa(p.Before))+store.Pick(p.Final == 0, ", followed by FINAL,DIRECT", ""))
 	return out
 }
 
-func (s *Service) getContext(c *echo.Context) error {
+func (s *Service) getContext(c *echo.Context, cfg shadowrocket.Config, v shadowrocket.Version) error {
 	sess := agentapi.SessionFrom(c)
-	cfg, v, err := s.current(c)
-	if err != nil {
-		return s.gone(c, err)
-	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"problem": sess.Problem, "agent": sess.Agent, "expires_at": sess.ExpiresAt.Time, "masked_value": Masked, "check": check(v.Content),
 		"config": map[string]any{"name": cfg.Name, "file": cfg.File(), "routing_list": cfg.List, "rule_policy": cfg.Policy, "rules_inserted": cfg.Rules, "enabled": cfg.Enabled, "base_version": v.Number},
@@ -224,20 +203,12 @@ func (s *Service) getContext(c *echo.Context) error {
 	})
 }
 
-func (s *Service) getBase(c *echo.Context) error {
-	_, v, err := s.current(c)
-	if err != nil {
-		return s.gone(c, err)
-	}
+func (s *Service) getBase(c *echo.Context, _ shadowrocket.Config, v shadowrocket.Version) error {
 	c.Response().Header().Set("ETag", agentapi.ETag(v.Number))
 	return c.Blob(http.StatusOK, "text/plain; charset=utf-8", []byte(maskBody(v.Content)))
 }
 
-func (s *Service) getOutput(c *echo.Context) error {
-	_, v, err := s.current(c)
-	if err != nil {
-		return s.gone(c, err)
-	}
+func (s *Service) getOutput(c *echo.Context, _ shadowrocket.Config, v shadowrocket.Version) error {
 	out, err := s.Shadowrocket.OutputOf(c.Request().Context(), agentapi.SessionFrom(c).TargetID, maskBody(v.Content))
 	if err != nil {
 		return s.gone(c, err)
@@ -262,12 +233,8 @@ func readBody(c *echo.Context, stored string) (string, bool, error) {
 	return body, true, nil
 }
 
-func (s *Service) putBase(c *echo.Context) error {
+func (s *Service) putBase(c *echo.Context, _ shadowrocket.Config, v shadowrocket.Version) error {
 	ctx, sess := c.Request().Context(), agentapi.SessionFrom(c)
-	_, v, err := s.current(c)
-	if err != nil {
-		return s.gone(c, err)
-	}
 	if ok, err := agentapi.RequireIfMatch(c, agentapi.ETag(v.Number), "send If-Match with the base's ETag", "the base config changed"); !ok {
 		return err
 	}
@@ -278,10 +245,7 @@ func (s *Service) putBase(c *echo.Context) error {
 	if body == "" {
 		return agentapi.Fail(c, http.StatusUnprocessableEntity, "the base config is empty")
 	}
-	note := strings.TrimSpace(c.QueryParam("note"))
-	if note == "" {
-		note = defaultNote
-	}
+	note := cmp.Or(strings.TrimSpace(c.QueryParam("note")), defaultNote)
 	if utf8.RuneCountInString(note) > shadowrocket.MaxNote {
 		return agentapi.Fail(c, http.StatusUnprocessableEntity, "the note is over 200 characters")
 	}
@@ -316,18 +280,11 @@ func (s *Service) putBase(c *echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]any{"version": n, "etag": tag, "changed": changed, "check": check(body)})
 }
 
-func (s *Service) checkBase(c *echo.Context) error {
-	_, v, err := s.current(c)
-	if err != nil {
-		return s.gone(c, err)
-	}
+func (s *Service) checkBase(c *echo.Context, _ shadowrocket.Config, v shadowrocket.Version) error {
 	body, ok, err := readBody(c, v.Content)
 	if !ok {
 		return err
 	}
 	saved := body == ""
-	if saved {
-		body = v.Content
-	}
-	return c.JSON(http.StatusOK, map[string]any{"version": v.Number, "saved": saved, "check": check(body)})
+	return c.JSON(http.StatusOK, map[string]any{"version": v.Number, "saved": saved, "check": check(cmp.Or(body, v.Content))})
 }

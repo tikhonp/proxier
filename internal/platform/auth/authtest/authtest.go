@@ -15,65 +15,36 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// Authenticator data flags.
 const (
-	FlagUP = 0x01 // user present
-	FlagUV = 0x04 // user verified
-	flagAT = 0x40 // attested credential data follows
+	FlagUP = 0x01
+	FlagUV = 0x04
+	flagAT = 0x40
 )
 
 var b64 = base64.RawURLEncoding
 
-// Authenticator is a software passkey: an ES256 key answering WebAuthn
-// prompts as a browser would hand them to the server. Tests change its
-// fields to misbehave.
 type Authenticator struct {
-	t      *testing.T
-	key    *ecdsa.PrivateKey
-	id     []byte
-	User   []byte // the user handle; Create sets it
-	Count  uint32 // the signature counter
-	Flags  byte
-	Origin string
-	RPID   string
+	t            *testing.T
+	key          *ecdsa.PrivateKey
+	id, User     []byte
+	Count        uint32
+	Flags        byte
+	Origin, RPID string
 }
 
-// New is a passkey for the site at origin.
 func New(t *testing.T, origin string) *Authenticator {
 	t.Helper()
 	u, err := url.Parse(origin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	key, err2 := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil || err2 != nil {
+		t.Fatal(err, err2)
 	}
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	return &Authenticator{t: t, key: key, id: id, Flags: FlagUP | FlagUV, Origin: origin, RPID: u.Hostname()}
 }
 
-func (a *Authenticator) clientData(typ, challenge string) []byte {
-	b, _ := json.Marshal(map[string]any{"type": typ, "challenge": challenge, "origin": a.Origin, "crossOrigin": false})
-	return b
-}
-
-func (a *Authenticator) authData(extra []byte, flags byte) []byte {
-	h := sha256.Sum256([]byte(a.RPID))
-	out := append(h[:], flags)
-	out = binary.BigEndian.AppendUint32(out, a.Count)
-	return append(out, extra...)
-}
-
-func (a *Authenticator) wrap(resp map[string]any) []byte {
-	id := b64.EncodeToString(a.id)
-	body, _ := json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": resp})
-	return body
-}
-
-// Create answers navigator.credentials.create's options.
-func (a *Authenticator) Create(options []byte) []byte {
+func (a *Authenticator) parseOpts(options []byte) (challenge, userID string) {
 	a.t.Helper()
 	var o struct {
 		PublicKey struct {
@@ -86,42 +57,45 @@ func (a *Authenticator) Create(options []byte) []byte {
 	if err := json.Unmarshal(options, &o); err != nil {
 		a.t.Fatal(err)
 	}
-	user, err := b64.DecodeString(o.PublicKey.User.ID)
-	if err != nil {
+	return o.PublicKey.Challenge, o.PublicKey.User.ID
+}
+func (a *Authenticator) clientData(typ, challenge string) []byte {
+	b, _ := json.Marshal(map[string]any{"type": typ, "challenge": challenge, "origin": a.Origin, "crossOrigin": false})
+	return b
+}
+func (a *Authenticator) authData(extra []byte, flags byte) []byte {
+	h := sha256.Sum256([]byte(a.RPID))
+	return append(binary.BigEndian.AppendUint32(append(h[:], flags), a.Count), extra...)
+}
+func (a *Authenticator) wrap(resp map[string]any) []byte {
+	id := b64.EncodeToString(a.id)
+	body, _ := json.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": resp})
+	return body
+}
+
+func (a *Authenticator) Create(options []byte) []byte {
+	a.t.Helper()
+	ch, uid := a.parseOpts(options)
+	var err error
+	if a.User, err = b64.DecodeString(uid); err != nil {
 		a.t.Fatal(err)
 	}
-	a.User = user
 	x, y := make([]byte, 32), make([]byte, 32)
 	a.key.X.FillBytes(x)
 	a.key.Y.FillBytes(y)
 	cose, err := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
-	if err != nil {
-		a.t.Fatal(err)
-	}
 	cred := append(append(binary.BigEndian.AppendUint16(make([]byte, 16), uint16(len(a.id))), a.id...), cose...)
-	att, err := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": a.authData(cred, a.Flags|flagAT)})
-	if err != nil {
-		a.t.Fatal(err)
+	att, err2 := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": a.authData(cred, a.Flags|flagAT)})
+	if err != nil || err2 != nil {
+		a.t.Fatal(err, err2)
 	}
-	return a.wrap(map[string]any{
-		"clientDataJSON":    b64.EncodeToString(a.clientData("webauthn.create", o.PublicKey.Challenge)),
-		"attestationObject": b64.EncodeToString(att),
-	})
+	return a.wrap(map[string]any{"clientDataJSON": b64.EncodeToString(a.clientData("webauthn.create", ch)), "attestationObject": b64.EncodeToString(att)})
 }
 
-// Get answers navigator.credentials.get's options.
 func (a *Authenticator) Get(options []byte) []byte {
 	a.t.Helper()
-	var o struct {
-		PublicKey struct {
-			Challenge string `json:"challenge"`
-		} `json:"publicKey"`
-	}
-	if err := json.Unmarshal(options, &o); err != nil {
-		a.t.Fatal(err)
-	}
-	cd := a.clientData("webauthn.get", o.PublicKey.Challenge)
-	ad := a.authData(nil, a.Flags)
+	ch, _ := a.parseOpts(options)
+	cd, ad := a.clientData("webauthn.get", ch), a.authData(nil, a.Flags)
 	h := sha256.Sum256(cd)
 	sum := sha256.Sum256(append(append([]byte{}, ad...), h[:]...))
 	sig, err := ecdsa.SignASN1(rand.Reader, a.key, sum[:])
@@ -129,9 +103,7 @@ func (a *Authenticator) Get(options []byte) []byte {
 		a.t.Fatal(err)
 	}
 	return a.wrap(map[string]any{
-		"clientDataJSON":    b64.EncodeToString(cd),
-		"authenticatorData": b64.EncodeToString(ad),
-		"signature":         b64.EncodeToString(sig),
-		"userHandle":        b64.EncodeToString(a.User),
+		"clientDataJSON": b64.EncodeToString(cd), "authenticatorData": b64.EncodeToString(ad),
+		"signature": b64.EncodeToString(sig), "userHandle": b64.EncodeToString(a.User),
 	})
 }

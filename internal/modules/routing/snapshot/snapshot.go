@@ -12,11 +12,11 @@ type Skipped struct {
 	Entry  string `json:"entry"`
 	Reason string `json:"reason"`
 }
-
 type Set struct {
 	Suffix, Exact []string
 	Skipped       []Skipped
 }
+type Diff struct{ AddedSuffix, AddedExact, RemovedSuffix, RemovedExact []string }
 
 func New(suffix, exact []string, skipped []Skipped) Set {
 	s := Set{Suffix: uniq(suffix), Skipped: skipped}
@@ -26,6 +26,18 @@ func New(suffix, exact []string, skipped []Skipped) Set {
 		}
 	}
 	return s
+}
+
+func Build[T any](items []T, fn func(T) (string, bool), skipped []Skipped) Set {
+	var suffix, exact []string
+	for _, it := range items {
+		if name, ex := fn(it); ex {
+			exact = append(exact, name)
+		} else {
+			suffix = append(suffix, name)
+		}
+	}
+	return New(suffix, exact, skipped)
 }
 
 func uniq(in []string) []string {
@@ -38,11 +50,13 @@ func (s Set) Count() int { return len(s.Suffix) + len(s.Exact) }
 
 func (s Set) Hash() string {
 	h := sha256.New()
-	for _, n := range s.Suffix {
-		_, _ = h.Write([]byte("s " + n + "\n"))
-	}
-	for _, n := range s.Exact {
-		_, _ = h.Write([]byte("e " + n + "\n"))
+	for _, grp := range []struct {
+		p  string
+		ns []string
+	}{{"s ", s.Suffix}, {"e ", s.Exact}} {
+		for _, n := range grp.ns {
+			_, _ = h.Write([]byte(grp.p + n + "\n"))
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -57,7 +71,6 @@ func (s Set) Has(name string, exact bool) bool {
 }
 
 func Encode(names []string) string { return strings.Join(names, "\n") }
-
 func Decode(text string) []string {
 	if text == "" {
 		return nil
@@ -65,10 +78,7 @@ func Decode(text string) []string {
 	return strings.Split(text, "\n")
 }
 
-type Diff struct{ AddedSuffix, AddedExact, RemovedSuffix, RemovedExact []string }
-
-func Compare(old, new Set) Diff {
-	var d Diff
+func Compare(old, new Set) (d Diff) {
 	d.AddedSuffix, d.RemovedSuffix = sides(old.Suffix, new.Suffix)
 	d.AddedExact, d.RemovedExact = sides(old.Exact, new.Exact)
 	return d
@@ -78,14 +88,11 @@ func sides(old, new []string) (added, removed []string) {
 	for i, j := 0, 0; i < len(old) || j < len(new); {
 		switch {
 		case j == len(new) || (i < len(old) && old[i] < new[j]):
-			removed = append(removed, old[i])
-			i++
+			removed, i = append(removed, old[i]), i+1
 		case i == len(old) || new[j] < old[i]:
-			added = append(added, new[j])
-			j++
+			added, j = append(added, new[j]), j+1
 		default:
-			i++
-			j++
+			i, j = i+1, j+1
 		}
 	}
 	return added, removed

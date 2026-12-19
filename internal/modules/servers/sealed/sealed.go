@@ -14,12 +14,18 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-func genAAD(id int64, key string) string      { return fmt.Sprintf("server:%d:gen:%s", id, key) }
-func paramsAAD(id int64) string               { return fmt.Sprintf("server:%d:params", id) }
-func endpointAAD(id int64, key string) string { return fmt.Sprintf("server:%d:endpoint:%s", id, key) }
-func depParamsAAD(id int64) string            { return fmt.Sprintf("deployment:%d:params", id) }
-func fileAAD(id int64, path string) string    { return fmt.Sprintf("deployment:%d:file:%s", id, path) }
-func rolloutAAD(id int64, pos int) string     { return fmt.Sprintf("rollout:%d:item:%d:params", id, pos) }
+type (
+	DeploymentSecrets struct{ Params, Gen map[string]string }
+	depSecretsPayload struct {
+		V      int               `json:"v"`
+		Params map[string]string `json:"params,omitempty"`
+		Gen    map[string]string `json:"gen,omitempty"`
+	}
+	endpointSecret struct {
+		Credential string            `json:"credential"`
+		Params     map[string]string `json:"params"`
+	}
+)
 
 func sealJSON(v *vault.Vault, aad string, val any) []byte {
 	b, _ := json.Marshal(val)
@@ -48,18 +54,16 @@ func openMap(v *vault.Vault, aad, what string, blob []byte) (map[string]string, 
 	}
 	return out, err
 }
-
 func openGenRows(v *vault.Vault, serverID int64, rows []store.GeneratedValue, kind string, pending bool) (map[string]string, error) {
 	out := make(map[string]string, len(rows))
 	for _, r := range rows {
 		b := r.Value
 		if pending {
-			b = r.Pending
-			if len(b) == 0 {
+			if b = r.Pending; len(b) == 0 {
 				continue
 			}
 		}
-		s, err := v.OpenString(b, genAAD(serverID, r.Key))
+		s, err := v.OpenString(b, fmt.Sprintf("server:%d:gen:%s", serverID, r.Key))
 		if err != nil {
 			return nil, fmt.Errorf("open %s value %q of server %d: %w", kind, r.Key, serverID, err)
 		}
@@ -68,57 +72,49 @@ func openGenRows(v *vault.Vault, serverID int64, rows []store.GeneratedValue, ki
 	return out, nil
 }
 
-func SealGen(v *vault.Vault, serverID int64, key, value string) []byte {
-	return v.SealString(value, genAAD(serverID, key))
+func SealGen(v *vault.Vault, id int64, key, value string) []byte {
+	return v.SealString(value, fmt.Sprintf("server:%d:gen:%s", id, key))
 }
-func OpenGenerated(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
-	return openGenRows(v, serverID, rows, "generated", false)
+func OpenGenerated(v *vault.Vault, id int64, rows []store.GeneratedValue) (map[string]string, error) {
+	return openGenRows(v, id, rows, "generated", false)
 }
-func OpenPending(v *vault.Vault, serverID int64, rows []store.GeneratedValue) (map[string]string, error) {
-	return openGenRows(v, serverID, rows, "pending", true)
+func OpenPending(v *vault.Vault, id int64, rows []store.GeneratedValue) (map[string]string, error) {
+	return openGenRows(v, id, rows, "pending", true)
 }
-func SealParams(v *vault.Vault, serverID int64, secret map[string]string) []byte {
-	return sealMap(v, paramsAAD(serverID), secret)
+func SealParams(v *vault.Vault, id int64, secret map[string]string) []byte {
+	return sealMap(v, fmt.Sprintf("server:%d:params", id), secret)
 }
-func OpenParams(v *vault.Vault, serverID int64, blob []byte) (map[string]string, error) {
-	return openMap(v, paramsAAD(serverID), fmt.Sprintf("parameters of server %d", serverID), blob)
+func OpenParams(v *vault.Vault, id int64, blob []byte) (map[string]string, error) {
+	return openMap(v, fmt.Sprintf("server:%d:params", id), fmt.Sprintf("parameters of server %d", id), blob)
 }
-func SealRolloutParams(v *vault.Vault, rolloutID int64, pos int, secret map[string]string) []byte {
-	return sealMap(v, rolloutAAD(rolloutID, pos), secret)
+func SealRolloutParams(v *vault.Vault, id int64, pos int, secret map[string]string) []byte {
+	return sealMap(v, fmt.Sprintf("rollout:%d:item:%d:params", id, pos), secret)
 }
-func OpenRolloutParams(v *vault.Vault, rolloutID int64, pos int, blob []byte) (map[string]string, error) {
-	return openMap(v, rolloutAAD(rolloutID, pos), fmt.Sprintf("parameters of rollout %d item %d", rolloutID, pos), blob)
+func OpenRolloutParams(v *vault.Vault, id int64, pos int, blob []byte) (map[string]string, error) {
+	return openMap(v, fmt.Sprintf("rollout:%d:item:%d:params", id, pos), fmt.Sprintf("parameters of rollout %d item %d", id, pos), blob)
 }
 func SealFile(v *vault.Vault, depID int64, path string, content []byte) []byte {
-	return v.Seal(content, fileAAD(depID, path))
+	return v.Seal(content, fmt.Sprintf("deployment:%d:file:%s", depID, path))
 }
 func OpenFile(v *vault.Vault, depID int64, path string, blob []byte) ([]byte, error) {
-	b, err := v.Open(blob, fileAAD(depID, path))
+	b, err := v.Open(blob, fmt.Sprintf("deployment:%d:file:%s", depID, path))
 	if err != nil {
 		return nil, fmt.Errorf("open file %s of deployment %d: %w", path, depID, err)
 	}
 	return b, nil
 }
-
-type DeploymentSecrets struct{ Params, Gen map[string]string }
-type depSecretsPayload struct {
-	V      int               `json:"v"`
-	Params map[string]string `json:"params,omitempty"`
-	Gen    map[string]string `json:"gen,omitempty"`
-}
-
 func SealDeploymentSecrets(v *vault.Vault, depID int64, s DeploymentSecrets) []byte {
 	if len(s.Params) == 0 && len(s.Gen) == 0 {
 		return nil
 	}
-	return sealJSON(v, depParamsAAD(depID), depSecretsPayload{V: 2, Params: s.Params, Gen: s.Gen})
+	return sealJSON(v, fmt.Sprintf("deployment:%d:params", depID), depSecretsPayload{2, s.Params, s.Gen})
 }
 func OpenDeploymentSecrets(v *vault.Vault, depID int64, blob []byte) (DeploymentSecrets, error) {
 	out := DeploymentSecrets{Params: map[string]string{}, Gen: map[string]string{}}
 	if len(blob) == 0 {
 		return out, nil
 	}
-	b, err := v.Open(blob, depParamsAAD(depID))
+	b, err := v.Open(blob, fmt.Sprintf("deployment:%d:params", depID))
 	if err != nil {
 		return out, fmt.Errorf("open parameters of deployment %d: %w", depID, err)
 	}
@@ -130,21 +126,19 @@ func OpenDeploymentSecrets(v *vault.Vault, depID int64, blob []byte) (Deployment
 	}
 	return out, json.Unmarshal(b, &out.Params)
 }
-
-type endpointSecret struct {
-	Credential string            `json:"credential"`
-	Params     map[string]string `json:"params"`
-}
-
-func SealEndpoint(v *vault.Vault, serverID int64, key, cred string, params map[string]string) []byte {
-	return sealJSON(v, endpointAAD(serverID, key), endpointSecret{cred, params})
-}
 func OpenEndpoint(v *vault.Vault, r store.EndpointRow) (endpoint.Endpoint, error) {
-	s, err := openJSON[endpointSecret](v, endpointAAD(r.ServerID, r.Key), fmt.Sprintf("endpoint %q of server %d", r.Key, r.ServerID), r.Secret)
-	if err != nil {
-		return endpoint.Endpoint{}, err
+	s, err := openJSON[endpointSecret](v, fmt.Sprintf("server:%d:endpoint:%s", r.ServerID, r.Key), fmt.Sprintf("endpoint %q of server %d", r.Key, r.ServerID), r.Secret)
+	return endpoint.Endpoint{Key: r.Key, Type: r.Type, Host: r.Host, Port: r.Port, Credential: s.Credential, Params: s.Params, DisplayName: r.DisplayName}, err
+}
+func OpenEndpoints(v *vault.Vault, rows []store.EndpointRow) ([]endpoint.Endpoint, error) {
+	out := make([]endpoint.Endpoint, len(rows))
+	for i, r := range rows {
+		var err error
+		if out[i], err = OpenEndpoint(v, r); err != nil {
+			return nil, err
+		}
 	}
-	return endpoint.Endpoint{Key: r.Key, Type: r.Type, Host: r.Host, Port: r.Port, Credential: s.Credential, Params: s.Params, DisplayName: r.DisplayName}, nil
+	return out, nil
 }
 func Endpoints(rendered []render.RenderedEndpoint, flag, countryName string, number int) ([]endpoint.Endpoint, error) {
 	if len(rendered) == 0 {
@@ -159,10 +153,7 @@ func Endpoints(rendered []render.RenderedEndpoint, flag, countryName string, num
 		if problems := t.Check(e); len(problems) > 0 {
 			return nil, fmt.Errorf("endpoint %q: %s", e.Key, strings.Join(problems, "; "))
 		}
-		out[i] = endpoint.Endpoint{
-			Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Credential: e.Credential, Params: e.Params,
-			DisplayName: endpoint.DisplayName(flag, countryName, number, e.Key, len(rendered) > 1),
-		}
+		out[i] = endpoint.Endpoint{Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Credential: e.Credential, Params: e.Params, DisplayName: endpoint.DisplayName(flag, countryName, number, e.Key, len(rendered) > 1)}
 	}
 	return out, nil
 }
@@ -170,7 +161,7 @@ func SealEndpoints(v *vault.Vault, serverID int64, eps []endpoint.Endpoint) []st
 	rows := make([]store.EndpointRow, len(eps))
 	for i, e := range eps {
 		rows[i] = store.EndpointRow{ServerID: serverID, Key: e.Key, Type: e.Type, Host: e.Host, Port: e.Port, Position: i, DisplayName: e.DisplayName,
-			Secret: SealEndpoint(v, serverID, e.Key, e.Credential, e.Params)}
+			Secret: sealJSON(v, fmt.Sprintf("server:%d:endpoint:%s", serverID, e.Key), endpointSecret{e.Credential, e.Params})}
 	}
 	return rows
 }
@@ -180,15 +171,4 @@ func EndpointRows(v *vault.Vault, serverID int64, rendered []render.RenderedEndp
 		return nil, err
 	}
 	return SealEndpoints(v, serverID, eps), nil
-}
-func OpenEndpoints(v *vault.Vault, rows []store.EndpointRow) ([]endpoint.Endpoint, error) {
-	out := make([]endpoint.Endpoint, len(rows))
-	for i, r := range rows {
-		e, err := OpenEndpoint(v, r)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = e
-	}
-	return out, nil
 }

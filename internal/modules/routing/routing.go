@@ -66,14 +66,12 @@ var (
 		events.Type{Name: "routing.service_updated", Description: "A service's source, name, tag, description or domains changed."},
 		events.Type{Name: "routing.service_removed", Description: "A service in no routing list was removed."},
 		events.Type{Name: "routing.snapshot_accepted", Description: "A service's new snapshot was accepted (the daily digest carries it)."},
-		events.Type{Name: "routing.snapshot_rejected", Notify: true, Emoji: "🟡", Description: "A refresh's snapshot was held back by a safety check.",
-			NotifyIf: func(p map[string]any) bool { return !events.Bool(p, "in_round") }},
+		events.Type{Name: "routing.snapshot_rejected", Notify: true, Emoji: "🟡", Description: "A refresh's snapshot was held back by a safety check.", NotifyIf: func(p map[string]any) bool { return !events.Bool(p, "in_round") }},
 		events.Type{Name: "routing.snapshot_dismissed", Description: "A held-back snapshot was dismissed."},
 		events.Type{Name: "routing.refresh_failing", Notify: true, Emoji: "🔴", Description: "A service's refresh failed three times in a row."},
-		events.Type{Name: "routing.refresh_digest", Notify: true, Emoji: "📋", Description: "The daily refresh round's summary, when it has news.",
-			NotifyIf: func(p map[string]any) bool {
-				return events.Int(p, "changed")+events.Int(p, "rejected")+events.Int(p, "failing") > 0
-			}},
+		events.Type{Name: "routing.refresh_digest", Notify: true, Emoji: "📋", Description: "The daily refresh round's summary, when it has news.", NotifyIf: func(p map[string]any) bool {
+			return events.Int(p, "changed")+events.Int(p, "rejected")+events.Int(p, "failing") > 0
+		}},
 		events.Type{Name: "routing.catalog_refreshed", Description: "The catalog was refreshed."},
 		events.Type{Name: "routing.catalog_refresh_failed", Notify: true, Emoji: "🔴", Description: "A catalog source has failed to refresh for three days."},
 		events.Type{Name: "routing.list_created", Description: "A routing list was created."},
@@ -89,15 +87,12 @@ var (
 		events.Type{Name: "routing.router_updated", Description: "A router's name, connection, names or list changed."},
 		events.Type{Name: "routing.router_connected", Description: "A router connected for the first time."},
 		events.Type{Name: "routing.router_synced", Description: "A router was synced."},
-		events.Type{Name: "routing.router_sync_failed", Notify: true, Emoji: "🔴", Description: "A router sync gave up.",
-			NotifyIf: func(p map[string]any) bool { return events.Bool(p, "final") }},
-		events.Type{Name: "routing.router_recovered", Notify: true, Emoji: "🟢", Description: "A router synced again after a notified failure.",
-			NotifyIf: func(p map[string]any) bool { return events.Bool(p, "notified") }},
+		events.Type{Name: "routing.router_sync_failed", Notify: true, Emoji: "🔴", Description: "A router sync gave up.", NotifyIf: func(p map[string]any) bool { return events.Bool(p, "final") }},
+		events.Type{Name: "routing.router_recovered", Notify: true, Emoji: "🟢", Description: "A router synced again after a notified failure.", NotifyIf: func(p map[string]any) bool { return events.Bool(p, "notified") }},
 		events.Type{Name: "routing.router_paused", Description: "A router was paused: no syncs."},
 		events.Type{Name: "routing.router_resumed", Description: "A paused router was resumed."},
 		events.Type{Name: "routing.router_removed", Description: "A router was removed."},
-		events.Type{Name: "routing.drift_detected", Notify: true, Emoji: "🟡", Description: "A router's entries differ from what Proxier installed.",
-			NotifyIf: func(p map[string]any) bool { return !events.Bool(p, "repair") }},
+		events.Type{Name: "routing.drift_detected", Notify: true, Emoji: "🟡", Description: "A router's entries differ from what Proxier installed.", NotifyIf: func(p map[string]any) bool { return !events.Bool(p, "repair") }},
 		events.Type{Name: "routing.unmanaged_tags_found", Notify: true, Emoji: "🟡", Description: "A router has tags Proxier never installed."},
 		events.Type{Name: "routing.unmanaged_tag_ignored", Description: "An unmanaged tag was ignored, or no longer ignored."},
 		events.Type{Name: "routing.discovery_completed", Description: "A discovery run finished."},
@@ -112,6 +107,14 @@ var (
 		{Table: "routing_services", Kind: "services", Subject: "service"},
 		{Table: "routing_imports", Kind: "imports"},
 		{Table: "routing_discovery_runs", Kind: "discovery", Subject: "discovery"},
+	}
+
+	subjectTables = map[string][3]string{
+		"service":      {"tag", "routing_services", "/routing/services/"},
+		"shadowrocket": {"name", "routing_shadowrocket", "/routing/shadowrocket/"},
+		"router":       {"name", "routing_routers", "/routing/routers/"},
+		"routing_list": {"name", "routing_lists", "/routing/lists/"},
+		"discovery":    {"host", "routing_discovery_runs", "/routing/discover/"},
 	}
 )
 
@@ -156,7 +159,6 @@ func (*Module) SubjectTypes() []string {
 func (*Module) SettingsPages() []ui.SettingsPage {
 	return []ui.SettingsPage{{Slug: "routing", Area: access.Settings, Title: "settings.routing", Order: 38}}
 }
-
 func (*Module) Nav() []ui.NavItem {
 	return []ui.NavItem{
 		{Group: "routing", Area: access.Routing, Label: "lists.nav", Href: "/routing/lists", Order: 10, GoKey: "i"},
@@ -194,10 +196,7 @@ func (m *Module) Init(d module.Deps) error {
 		if err != nil {
 			return err
 		}
-		m.Browser = b
-		if m.ChromiumPeer == "" {
-			m.ChromiumPeer = b.Peer()
-		}
+		m.Browser, m.ChromiumPeer = b, cmp.Or(m.ChromiumPeer, b.Peer())
 	}
 	m.Discovery = discovery.New(discovery.Deps{
 		DB: d.DB, Events: d.Events, Jobs: d.Jobs, Catalog: m.Catalog, Services: m.Services, Lists: m.Lists,
@@ -207,47 +206,41 @@ func (m *Module) Init(d module.Deps) error {
 }
 
 func (m *Module) JobTypes() []jobs.Type {
-	out := append(m.Refresh.JobTypes(), m.Catalog.JobTypes()...)
-	out = append(out, m.Import.JobTypes()...)
-	out = append(out, m.ShadowrocketAgent.JobTypes()...)
-	out = append(out, m.Routers.JobTypes()...)
-	out = append(out, m.Discovery.JobTypes()...)
-	return append(out, jobs.MaintenanceJob(JobPrune, jobs.Step{Name: "prune", Run: func(ctx context.Context, r *jobs.Run) error { return m.Prune(ctx, r.Log()) }}))
+	return slices.Concat(
+		m.Refresh.JobTypes(), m.Catalog.JobTypes(), m.Import.JobTypes(),
+		m.ShadowrocketAgent.JobTypes(), m.Routers.JobTypes(), m.Discovery.JobTypes(),
+		[]jobs.Type{jobs.MaintenanceJob(JobPrune, jobs.Step{Name: "prune", Run: func(ctx context.Context, r *jobs.Run) error { return m.Prune(ctx, r.Log()) }})},
+	)
 }
 
 func (m *Module) Schedules() []jobs.Schedule {
-	out := append(m.Refresh.Schedules(), m.Catalog.Schedules()...)
-	out = append(out, m.ShadowrocketAgent.Schedule())
-	out = append(out, m.Routers.Schedules()...)
-	return append(out, jobs.Schedule{Name: JobPrune, At: "05:10", Request: func(context.Context) (jobs.Request, error) {
-		return jobs.Request{Type: JobPrune, CoalescingKey: "prune"}, nil
-	}})
+	return slices.Concat(
+		m.Refresh.Schedules(), m.Catalog.Schedules(), []jobs.Schedule{m.ShadowrocketAgent.Schedule()}, m.Routers.Schedules(),
+		[]jobs.Schedule{{Name: JobPrune, At: "05:10", Request: func(context.Context) (jobs.Request, error) {
+			return jobs.Request{Type: JobPrune, CoalescingKey: "prune"}, nil
+		}}},
+	)
 }
 
 func (m *Module) Prune(ctx context.Context, log *jobs.Logger) error {
-	snaps, err := m.Services.Prune(ctx)
-	if err != nil {
-		return err
+	var counts [6]int64
+	var err error
+	for i, fn := range []func(context.Context) (int64, error){m.Services.Prune, m.Shadowrocket.Prune, m.Import.Prune} {
+		if err == nil {
+			counts[i], err = fn(ctx)
+		}
 	}
-	fetches, err := m.Shadowrocket.Prune(ctx)
-	if err != nil {
-		return err
+	if err == nil {
+		counts[3], counts[4], err = m.Routers.Prune(ctx)
 	}
-	imports, err := m.Import.Prune(ctx)
-	if err != nil {
-		return err
+	if err == nil {
+		counts[5], err = m.Discovery.Prune(ctx)
 	}
-	syncs, tests, err := m.Routers.Prune(ctx)
-	if err != nil {
-		return err
-	}
-	runs, err := m.Discovery.Prune(ctx)
 	if err != nil {
 		return err
 	}
 	if log != nil {
-		log.Info("%d snapshots, %d Shadowrocket fetches, %d imports, %d router syncs, %d connection tests, %d discovery runs deleted",
-			snaps, fetches, imports, syncs, tests, runs)
+		log.Info("%d snapshots, %d Shadowrocket fetches, %d imports, %d router syncs, %d connection tests, %d discovery runs deleted", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5])
 	}
 	return m.Catalog.Prune(ctx)
 }
@@ -313,23 +306,14 @@ func (m *Module) Owner(ctx context.Context, s events.Subject) (int64, bool, erro
 	return m.ownership().Owner(ctx, s)
 }
 
-func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) ([]ui.SearchHit, error) {
+func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) (out []ui.SearchHit, err error) {
 	q, scope := strings.ToLower(strings.TrimSpace(q)), w.Scope(access.Routing)
-	var out []ui.SearchHit
 	add := func(label, prefix string, id int64, meta string) bool {
 		out = append(out, ui.SearchHit{Area: access.Routing, Label: label, Href: prefix + strconv.FormatInt(id, 10), Meta: meta})
 		return len(out) == limit
 	}
 	matches := func(fields ...string) bool {
-		if q == "" {
-			return true
-		}
-		for _, f := range fields {
-			if strings.Contains(strings.ToLower(f), q) {
-				return true
-			}
-		}
-		return false
+		return q == "" || slices.ContainsFunc(fields, func(f string) bool { return strings.Contains(strings.ToLower(f), q) })
 	}
 	all, err := m.Lists.All(ctx, scope)
 	if err != nil {
@@ -337,12 +321,8 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 	}
 	for _, l := range all {
 		if matches(l.Name) {
-			n, err := m.Lists.Size(ctx, l.ID)
-			if err != nil {
-				return nil, err
-			}
-			if add(l.Name, "/routing/lists/", l.ID, i18n.N(ctx, "lists.search", int64(n))) {
-				return out, nil
+			if n, err := m.Lists.Size(ctx, l.ID); err != nil || add(l.Name, "/routing/lists/", l.ID, i18n.N(ctx, "lists.search", int64(n))) {
+				return out, err
 			}
 		}
 	}
@@ -365,55 +345,37 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 		}
 	}
 	configs, err := m.Shadowrocket.List(ctx, scope)
-	if err != nil {
-		return nil, err
-	}
 	for _, c := range configs {
 		if matches(c.Name) && add(c.Name, "/routing/shadowrocket/", c.ID, i18n.T(ctx, "shadowrocket.search", i18n.Args{"list": c.List})) {
 			return out, nil
 		}
 	}
-	return out, nil
-}
-
-var subjectTables = map[string][3]string{
-	"service":      {"tag", "routing_services", "/routing/services/"},
-	"shadowrocket": {"name", "routing_shadowrocket", "/routing/shadowrocket/"},
-	"router":       {"name", "routing_routers", "/routing/routers/"},
-	"routing_list": {"name", "routing_lists", "/routing/lists/"},
-	"discovery":    {"host", "routing_discovery_runs", "/routing/discover/"},
+	return out, err
 }
 
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
 	out := map[string]ui.SubjectRef{}
 	if typ == "routing" {
 		for _, id := range ids {
-			switch id {
-			case "refresh":
-				out[id] = ui.SubjectRef{Label: i18n.T(ctx, "routing.subject.refresh"), Href: "/routing/services"}
-			case "catalog":
-				out[id] = ui.SubjectRef{Label: i18n.T(ctx, "routing.subject.catalog"), Href: "/routing/search"}
+			if href := map[string]string{"refresh": "/routing/services", "catalog": "/routing/search"}[id]; href != "" {
+				out[id] = ui.SubjectRef{Label: i18n.T(ctx, "routing.subject."+id), Href: href}
 			}
 		}
 		return out, nil
 	}
-	spec, ok := subjectTables[typ]
-	if !ok {
-		return out, nil
-	}
-	for _, id := range ids {
-		n, err := strconv.ParseInt(id, 10, 64)
-		if err != nil {
-			continue
+	if spec, ok := subjectTables[typ]; ok {
+		for _, id := range ids {
+			n, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				continue
+			}
+			if label, err := db.Get[string](ctx, m.deps.DB.R, `SELECT `+spec[0]+` FROM `+spec[1]+` WHERE id = ?`, n); err == nil {
+				if typ == "discovery" {
+					label = i18n.T(ctx, "discovery.subject", i18n.Args{"id": n, "host": label})
+				}
+				out[id] = ui.SubjectRef{Label: label, Href: spec[2] + id}
+			}
 		}
-		label, err := db.Get[string](ctx, m.deps.DB.R, `SELECT `+spec[0]+` FROM `+spec[1]+` WHERE id = ?`, n)
-		if err != nil {
-			continue
-		}
-		if typ == "discovery" {
-			label = i18n.T(ctx, "discovery.subject", i18n.Args{"id": n, "host": label})
-		}
-		out[id] = ui.SubjectRef{Label: label, Href: spec[2] + id}
 	}
 	return out, nil
 }
@@ -421,82 +383,75 @@ func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (ma
 // ---- Notifications ----------------------------------------------------------
 
 func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i18n.Localizer) (notify.Message, bool, error) {
-	p := e.Payload
+	p, key := e.Payload, "notify."+e.Type
+	num := func(k string) int64 { return int64(events.Int(p, k)) }
+	str := func(k string) string { s, _ := p[k].(string); return s }
+	sub := func() string {
+		if refs, err := m.NameSubjects(ctx, e.Subject.Type, []string{e.Subject.ID}); err == nil && refs[e.Subject.ID].Label != "" {
+			return refs[e.Subject.ID].Label
+		}
+		return e.Subject.String()
+	}
+	ret := func(title, body string) (notify.Message, bool, error) {
+		return notify.Message{Title: title, Body: body}, true, nil
+	}
 	switch e.Type {
 	case "routing.snapshot_rejected":
 		reason := loc.T("refresh.notify.reason.empty")
-		if s, _ := p["reason"].(string); s == "shrink" {
-			reason = loc.T("refresh.notify.reason.shrink", i18n.Args{"pct": int64(events.Int(p, "lost_pct"))})
+		if str("reason") == "shrink" {
+			reason = loc.T("refresh.notify.reason.shrink", i18n.Args{"pct": num("lost_pct")})
 		}
-		args := i18n.Args{"subject": m.subjectName(ctx, e.Subject), "old": loc.Number(int64(events.Int(p, "old_count"))), "reason": reason}
-		return notify.Message{Title: loc.T("notify.routing.snapshot_rejected", args), Body: loc.N("notify.routing.snapshot_rejected.body", int64(events.Int(p, "new_count")), args)}, true, nil
+		args := i18n.Args{"subject": sub(), "old": loc.Number(num("old_count")), "reason": reason}
+		return ret(loc.T(key, args), loc.N(key+".body", num("new_count"), args))
 	case "routing.refresh_failing":
-		args := i18n.Args{"subject": m.subjectName(ctx, e.Subject), "error": p["error"]}
-		return notify.Message{Title: loc.T("notify.routing.refresh_failing", args), Body: loc.N("notify.routing.refresh_failing.body", int64(events.Int(p, "failures")), args)}, true, nil
+		args := i18n.Args{"subject": sub(), "error": p["error"]}
+		return ret(loc.T(key, args), loc.N(key+".body", num("failures"), args))
 	case "routing.refresh_digest":
-		msg := notify.Message{Title: loc.T("notify.routing.refresh_digest.none")}
-		if changed := int64(events.Int(p, "changed")); changed > 0 {
-			msg.Title = loc.N("notify.routing.refresh_digest", changed, i18n.Args{"added": loc.Number(int64(events.Int(p, "added"))), "removed": loc.Number(int64(events.Int(p, "removed")))})
+		title := loc.T(key + ".none")
+		if ch := num("changed"); ch > 0 {
+			title = loc.N(key, ch, i18n.Args{"added": loc.Number(num("added")), "removed": loc.Number(num("removed"))})
 		}
 		var parts []string
 		for _, k := range []string{"rejected", "failing", "still_failing"} {
-			if n := int64(events.Int(p, k)); n > 0 {
-				parts = append(parts, loc.N("notify.routing.refresh_digest."+k, n))
+			if n := num(k); n > 0 {
+				parts = append(parts, loc.N(key+"."+k, n))
 			}
 		}
-		msg.Body = strings.Join(parts, " · ")
-		return msg, true, nil
+		return ret(title, strings.Join(parts, " · "))
 	case "routing.catalog_refresh_failed":
-		source, _ := p["source"].(string)
-		since := "—"
-		if s, _ := p["since"].(string); s != "" {
-			if t, err := time.Parse(db.TimeLayout, s); err == nil {
-				since = loc.ShortDate(t)
-			}
+		source, since, date := str("source"), "—", "—"
+		if t, err := time.Parse(db.TimeLayout, str("since")); err == nil {
+			since = loc.ShortDate(t)
 		}
-		args := i18n.Args{"source": source, "error": p["error"], "since": since, "date": "—"}
 		if st, err := m.Catalog.Status(ctx); err == nil {
 			for _, s := range st {
 				if s.Source == source && !s.RefreshedAt.IsZero() {
-					args["date"] = loc.ShortDate(s.RefreshedAt)
+					date = loc.ShortDate(s.RefreshedAt)
 				}
 			}
 		}
-		bodyKey := "notify.routing.catalog_refresh_failed.body"
-		if args["date"] == "—" {
-			bodyKey = "notify.routing.catalog_refresh_failed.never"
-		}
-		return notify.Message{Title: loc.T("notify.routing.catalog_refresh_failed", args), Body: loc.T(bodyKey, args)}, true, nil
+		args := i18n.Args{"source": source, "error": p["error"], "since": since, "date": date}
+		return ret(loc.T(key, args), loc.T(key+store.Pick(date == "—", ".never", ".body"), args))
 	case "routing.router_sync_failed":
-		args := i18n.Args{"subject": m.subjectName(ctx, e.Subject), "step": p["step"], "error": p["error"]}
-		body := loc.T("notify.routing.router_sync_failed.body", args)
-		if a := int64(events.Int(p, "attempt")); a > 1 {
-			body += " · " + loc.N("notify.routing.router_sync_failed.attempts", a)
+		args := i18n.Args{"subject": sub(), "step": p["step"], "error": p["error"]}
+		body := loc.T(key+".body", args)
+		if a := num("attempt"); a > 1 {
+			body += " · " + loc.N(key+".attempts", a)
 		}
-		return notify.Message{Title: loc.T("notify.routing.router_sync_failed", args), Body: body}, true, nil
+		return ret(loc.T(key, args), body)
 	case "routing.router_recovered":
-		args := i18n.Args{"subject": m.subjectName(ctx, e.Subject)}
-		return notify.Message{Title: loc.T("notify.routing.router_recovered", args), Body: loc.N("notify.routing.router_recovered.body", int64(events.Int(p, "failures")), args)}, true, nil
+		args := i18n.Args{"subject": sub()}
+		return ret(loc.T(key, args), loc.N(key+".body", num("failures"), args))
 	case "routing.drift_detected", "routing.unmanaged_tags_found":
-		tags, _ := p["tags"].(string)
-		n, k := int64(len(strings.Split(tags, ", "))), "notify."+e.Type
-		args := i18n.Args{"subject": m.subjectName(ctx, e.Subject), "tags": tags}
-		title := loc.T(k, args)
+		tags := str("tags")
+		n, args := int64(len(strings.Split(tags, ", "))), i18n.Args{"subject": sub(), "tags": tags}
+		title := loc.T(key, args)
 		if e.Type == "routing.unmanaged_tags_found" {
-			title = loc.N(k, n, args)
+			title = loc.N(key, n, args)
 		}
-		return notify.Message{Title: title, Body: loc.N(k+".body", n, args)}, true, nil
+		return ret(title, loc.N(key+".body", n, args))
 	}
 	return notify.Message{}, false, nil
-}
-
-func (m *Module) subjectName(ctx context.Context, s events.Subject) string {
-	if refs, err := m.NameSubjects(ctx, s.Type, []string{s.ID}); err == nil {
-		if r, ok := refs[s.ID]; ok {
-			return r.Label
-		}
-	}
-	return s.String()
 }
 
 // ---- RouterRegistrar port for routerscripts ---------------------------------
@@ -570,10 +525,7 @@ func (g registrar) Routers(ctx context.Context, scope access.Scope) ([]Registere
 
 func (g registrar) Router(ctx context.Context, id int64, scope access.Scope) (RegisteredRouter, error) {
 	r, err := g.m.Routers.Get(ctx, id, scope)
-	if errors.Is(err, routers.ErrNotFound) {
-		return RegisteredRouter{}, ErrRouterNotFound
-	}
-	if err != nil {
+	if r, err = store.NotFound(r, store.Pick(errors.Is(err, routers.ErrNotFound), store.ErrNotFound, err), ErrRouterNotFound); err != nil {
 		return RegisteredRouter{}, err
 	}
 	return g.router(r, g.key(ctx)), nil
@@ -584,15 +536,11 @@ func (g registrar) JumpHosts(ctx context.Context, scope access.Scope) ([]JumpHos
 	if err != nil {
 		return nil, err
 	}
-	seen := map[JumpHost]bool{}
-	var out []JumpHost
+	seen, out := map[JumpHost]bool{}, []JumpHost(nil)
 	for _, r := range rows {
 		c := r.Conn
-		if c.JumpHost == "" {
-			continue
-		}
 		j := JumpHost{Host: c.JumpHost, Port: c.JumpPort, User: c.JumpUser, Tailnet: c.Tailnet}
-		if seen[j] {
+		if c.JumpHost == "" || seen[j] {
 			continue
 		}
 		seen[j] = true
@@ -611,14 +559,8 @@ func (g registrar) Register(ctx context.Context, tx *sqlx.Tx, w access.Who, r Ro
 	reg, err := g.m.Routers.RegisterTx(ctx, tx, w, routers.Registration{Name: r.Name, ListID: r.ListID, Conn: routers.Connection{
 		Host: r.Host, Port: r.Port, User: r.User, JumpHost: r.JumpHost, JumpPort: r.JumpPort, JumpUser: r.JumpUser, Tailnet: r.Tailnet,
 	}}, RegistrarBy, actor)
-	if err != nil {
-		return RegisteredRouter{}, err
-	}
-	rt, err := g.m.Routers.GetIn(ctx, tx, reg.ID)
-	if err != nil {
-		return RegisteredRouter{}, err
-	}
-	return g.router(rt, g.key(ctx)), nil
+	rt := store.Load(&err, func() (routers.Router, error) { return g.m.Routers.GetIn(ctx, tx, reg.ID) })
+	return g.router(rt, g.key(ctx)), err
 }
 
 var (

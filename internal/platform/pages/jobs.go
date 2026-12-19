@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -29,7 +28,31 @@ const (
 	logPageSize  = 500
 )
 
-func jobHref(id int64) string { return "/jobs/" + strconv.FormatInt(id, 10) }
+func jobHref(id int64) string { return "/jobs/" + i64(id) }
+func stateKind(st jobs.State) string {
+	return pick(st == jobs.Interrupted, "look", ui.JobStepKind(string(st)))
+}
+func isTerminal(st jobs.State) bool {
+	return st == jobs.Succeeded || st == jobs.Failed || st == jobs.Cancelled
+}
+func jobArea(typ string) access.Area {
+	mod, _, _ := strings.Cut(typ, ".")
+	return access.AreaOfModule(mod)
+}
+func firstLine(s string) string { l, _, _ := strings.Cut(s, "\n"); return i18n.Truncate(l, 140, "…") }
+
+func byLabel(ctx context.Context, by string) string {
+	if _, ok := events.ActorMember(by); ok {
+		return web.ActorName(ctx, by)
+	}
+	kind, rest, _ := strings.Cut(by, ":")
+	lbl := tr(ctx, "jobs.by."+kind, kind)
+	return pick(rest != "" && kind != "event", lbl+" · "+rest, lbl)
+}
+
+func (h *handler) jobsCell(c *echo.Context) error {
+	return web.Render(c, http.StatusOK, h.jobsCellView(c))
+}
 
 func (h *handler) jobsCellView(c *echo.Context) templ.Component {
 	ctx := c.Request().Context()
@@ -49,94 +72,56 @@ func (h *handler) jobsCellView(c *echo.Context) templ.Component {
 	return ui.JobsCell(ui.JobsCellView{Running: running, Failed: failed})
 }
 
-func (h *handler) jobsCell(c *echo.Context) error {
-	return web.Render(c, http.StatusOK, h.jobsCellView(c))
-}
-
-func stateKind(st jobs.State) string {
-	if st == jobs.Interrupted {
-		return "look"
+type (
+	jobRowView struct {
+		ID                                                       int64
+		Href, Type, By, Kind, State, Detail, Started, Took, Hint string
+		Subject                                                  ui.SubjectRef
 	}
-	return ui.JobStepKind(string(st))
-}
-
-func tr(ctx context.Context, key, fallback string) string {
-	if i18n.From(ctx).Has(key) {
-		return i18n.T(ctx, key)
+	jobsView struct {
+		Rows               []jobRowView
+		Chips              []ui.Chip
+		Form               *ui.FilterForm
+		Clear, Info, Older string
 	}
-	return fallback
-}
-
-func typeLabel(ctx context.Context, typ string) string { return tr(ctx, "job."+typ, typ) }
-func stepLabel(ctx context.Context, typ, step string) string {
-	return tr(ctx, "job."+typ+".step."+step, step)
-}
-func stateWord(ctx context.Context, j jobs.Job) string {
-	return i18n.T(ctx, "jobs.state."+string(j.State))
-}
-
-func byLabel(ctx context.Context, by string) string {
-	if _, ok := events.ActorMember(by); ok {
-		return web.ActorName(ctx, by)
+	kv      struct{ Key, Value string }
+	jobView struct {
+		ID, RetryOf, LastID                  int64
+		Title, Type, Kind, State, Note, Meta string
+		StepsHdr, Earlier, Error, LogInfo    string
+		Live, CanStop, CanRetry, Retried     bool
+		Subject                              ui.SubjectRef
+		Steps                                []ui.JobStep
+		Attempt                              []string
+		Payload                              []kv
+		Lines                                []ui.LogLine
 	}
-	kind, rest, _ := strings.Cut(by, ":")
-	label := tr(ctx, "jobs.by."+kind, kind)
-	if rest != "" && kind != "event" {
-		return label + " · " + rest
-	}
-	return label
-}
+)
 
-type jobRowView struct {
-	ID                                                 int64
-	Href, Type, By, Kind, State, Detail, Started, Took string
-	Hint                                               string
-	Subject                                            ui.SubjectRef
-}
-
-type jobsView struct {
-	Rows               []jobRowView
-	Chips              []ui.Chip
-	Form               *ui.FilterForm
-	Clear, Info, Older string
-}
+var validJobStates = []string{"queued", "running", "failed", "succeeded", "cancelled", "interrupted"}
 
 func (h *handler) jobsPage(c *echo.Context) error {
-	ctx := c.Request().Context()
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	state, typ, subj := c.QueryParam("state"), c.QueryParam("type"), c.QueryParam("subject")
 	hideChecks, before := c.QueryParam("hide_checks") == "1", web.QueryID(c, "before")
-	switch state {
-	case "queued", "running", "failed", "succeeded", "cancelled", "interrupted":
-	default:
-		state = ""
-	}
-	fq := web.NewQuery("state", state, "type", typ, "subject", subj)
-	if hideChecks {
-		fq = fq.With("hide_checks", "1")
-	}
-	filter := jobs.Filter{Type: typ, HideChecks: hideChecks, Before: before, Limit: jobsPageSize + 1}
-	if state != "" {
-		filter.States = []jobs.State{jobs.State(state)}
-	}
-	if st, id, ok := strings.Cut(subj, ":"); ok {
-		filter.Subject = events.Subject{Type: st, ID: id}
-	}
+	state = pick(slices.Contains(validJobStates, state), state, "")
+	fq := web.NewQuery("state", state, "type", typ, "subject", subj, "hide_checks", pick(hideChecks, "1", ""))
 	own, err := h.own(ctx)
 	if err != nil {
 		return err
 	}
-	filter.Own = own
+	filter := jobs.Filter{Type: typ, HideChecks: hideChecks, Before: before, Limit: jobsPageSize + 1, Subject: parseSubject(subj), Own: own}
+	if state != "" {
+		filter.States = []jobs.State{jobs.State(state)}
+	}
 	list, err := h.Jobs.List(ctx, filter)
 	if err != nil {
 		return err
 	}
 	var v jobsView
 	if len(list) > jobsPageSize {
-		list = list[:jobsPageSize]
-		v.Older = fq.With("before", strconv.FormatInt(list[len(list)-1].ID, 10)).Href("/jobs")
+		list, v.Older = list[:jobsPageSize], fq.With("before", i64(list[jobsPageSize-1].ID)).Href("/jobs")
 	}
-
-	// Looking at the list is "seeing" the failures; counts are taken first.
 	me := web.FromContext(ctx).Member.ID
 	seen, _ := h.Jobs.SeenAt(ctx, me)
 	running, failedSince, _ := h.Jobs.HeaderCounts(ctx, seen, own)
@@ -145,135 +130,79 @@ func (h *handler) jobsPage(c *echo.Context) error {
 			h.Log.Error("pages: mark jobs seen", "error", err)
 		}
 	}
-
-	subs := make([]events.Subject, len(list))
-	for i, j := range list {
-		subs[i] = j.Subject
-	}
-	named := h.names.resolve(ctx, subs)
-	loc := i18n.From(ctx)
+	named := resolveFor(h, ctx, list, func(j jobs.Job) events.Subject { return j.Subject })
 	for _, j := range list {
-		row := jobRowView{
-			ID: j.ID, Href: jobHref(j.ID), Type: typeLabel(ctx, j.Type), By: byLabel(ctx, j.CreatedBy),
-			Subject: named[j.Subject], Kind: stateKind(j.State), State: stateWord(ctx, j),
-			Detail: h.jobDetail(ctx, j), Started: "—", Took: "—",
-			Hint: i18n.T(ctx, "jobs.hint", i18n.Args{"id": j.ID}),
-		}
+		started, took := "—", "—"
 		if !j.StartedAt.IsZero() {
-			row.Started = loc.Clock(j.StartedAt.Time)[:5]
-			if time.Since(j.StartedAt.Time) > 20*time.Hour {
-				row.Started = loc.Day(j.StartedAt.Time)
+			started = pick(time.Since(j.StartedAt.Time) > 20*time.Hour, loc.Day(j.StartedAt.Time), loc.Clock(j.StartedAt.Time)[:5])
+			if !j.FinishedAt.IsZero() {
+				took = loc.Duration(j.FinishedAt.Sub(j.StartedAt.Time))
 			}
 		}
-		if !j.StartedAt.IsZero() && !j.FinishedAt.IsZero() {
-			row.Took = loc.Duration(j.FinishedAt.Sub(j.StartedAt.Time))
-		}
-		v.Rows = append(v.Rows, row)
+		v.Rows = append(v.Rows, jobRowView{
+			ID: j.ID, Href: jobHref(j.ID), Type: tr(ctx, "job."+j.Type, j.Type), By: byLabel(ctx, j.CreatedBy),
+			Subject: named[j.Subject], Kind: stateKind(j.State), State: loc.T("jobs.state." + string(j.State)),
+			Detail: h.jobDetail(ctx, j), Started: started, Took: took, Hint: loc.T("jobs.hint", i18n.Args{"id": j.ID}),
+		})
 	}
-
 	v.Chips = []ui.Chip{
-		{Label: i18n.T(ctx, "jobs.filter.any"), Href: fq.With("state", "").Href("/jobs"), On: state == ""},
-		{Label: i18n.T(ctx, "jobs.filter.running", i18n.Args{"n": int64(running)}), Href: fq.With("state", "running").Href("/jobs"), On: state == "running"},
-		{Label: i18n.T(ctx, "jobs.filter.failed", i18n.Args{"n": int64(failedSince)}), Href: fq.With("state", "failed").Href("/jobs"), On: state == "failed"},
-		{Label: i18n.T(ctx, "jobs.filter.hide_checks"), Href: fq.Toggle("hide_checks", "1").Href("/jobs"), On: hideChecks},
+		{Label: loc.T("jobs.filter.any"), Href: fq.With("state", "").Href("/jobs"), On: state == ""},
+		{Label: loc.T("jobs.filter.running", i18n.Args{"n": int64(running)}), Href: fq.With("state", "running").Href("/jobs"), On: state == "running"},
+		{Label: loc.T("jobs.filter.failed", i18n.Args{"n": int64(failedSince)}), Href: fq.With("state", "failed").Href("/jobs"), On: state == "failed"},
+		{Label: loc.T("jobs.filter.hide_checks"), Href: fq.Toggle("hide_checks", "1").Href("/jobs"), On: hideChecks},
 	}
-	typeOpts := []ui.FilterOption{{Value: "", Label: i18n.T(ctx, "jobs.filter.type_any")}}
-	types := h.Jobs.Types()
-	counts := map[string]int{}
+	types, counts, typeOpts := h.Jobs.Types(), map[string]int{}, []ui.FilterOption{{Label: loc.T("jobs.filter.type_any")}}
 	for _, t := range types {
-		counts[typeLabel(ctx, t)]++
+		counts[tr(ctx, "job."+t, t)]++
 	}
 	for _, t := range types {
-		lbl := typeLabel(ctx, t)
-		if counts[lbl] > 1 {
-			if mod, _, ok := strings.Cut(t, "."); ok {
-				lbl = tr(ctx, "nav.group."+mod, mod) + " · " + lbl
-			}
+		lbl := tr(ctx, "job."+t, t)
+		if mod, _, ok := strings.Cut(t, "."); ok && counts[lbl] > 1 {
+			lbl = tr(ctx, "nav.group."+mod, mod) + " · " + lbl
 		}
 		typeOpts = append(typeOpts, ui.FilterOption{Value: t, Label: lbl})
 	}
-	hidden := map[string]string{}
-	for k, vals := range fq {
-		if k != "type" {
-			hidden[k] = vals[0]
-		}
-	}
-	v.Form = &ui.FilterForm{Action: "/jobs", Hidden: hidden, Apply: i18n.T(ctx, "jobs.filter.apply"),
-		Selects: []ui.FilterSelect{{Name: "type", Label: i18n.T(ctx, "jobs.filter.type"), Value: typ, Options: typeOpts}}}
-	if len(fq) > 0 {
-		v.Clear = "/jobs"
-	}
-	v.Info = i18n.N(ctx, "jobs.shown", int64(len(v.Rows)))
-	return web.Render(c, http.StatusOK, jobsPage(h.shell(c, i18n.T(ctx, "nav.jobs"), "/jobs"), v))
+	v.Form = &ui.FilterForm{Action: "/jobs", Hidden: queryHidden(fq, "type"), Apply: loc.T("jobs.filter.apply"),
+		Selects: []ui.FilterSelect{{Name: "type", Label: loc.T("jobs.filter.type"), Value: typ, Options: typeOpts}}}
+	v.Clear, v.Info = pick(len(fq) > 0, "/jobs", ""), loc.N("jobs.shown", int64(len(v.Rows)))
+	return web.Render(c, http.StatusOK, jobsPage(h.shell(c, loc.T("nav.jobs"), "/jobs"), v))
 }
 
 func (h *handler) jobDetail(ctx context.Context, j jobs.Job) string {
+	loc := i18n.From(ctx)
 	switch j.State {
 	case jobs.Running:
 		if steps, err := h.Jobs.Steps(ctx, j.ID); err == nil {
 			for i, s := range steps {
 				if s.State == "running" {
-					return i18n.T(ctx, "jobs.detail.step", i18n.Args{"i": i + 1, "n": len(steps), "name": stepLabel(ctx, j.Type, s.Name)})
+					return loc.T("jobs.detail.step", i18n.Args{"i": i + 1, "n": len(steps), "name": tr(ctx, "job."+j.Type+".step."+s.Name, s.Name)})
 				}
 			}
 		}
 	case jobs.Failed:
-		if j.ErrorStep != "" {
-			return i18n.T(ctx, "jobs.detail.failed_at", i18n.Args{"step": stepLabel(ctx, j.Type, j.ErrorStep), "error": firstLine(j.Error)})
-		}
-		return firstLine(j.Error)
+		return pick(j.ErrorStep != "", loc.T("jobs.detail.failed_at", i18n.Args{"step": tr(ctx, "job."+j.Type+".step."+j.ErrorStep, j.ErrorStep), "error": firstLine(j.Error)}), firstLine(j.Error))
 	case jobs.Queued:
 		if j.Attempt > 0 {
-			return i18n.T(ctx, "jobs.detail.retry_at", i18n.Args{"time": i18n.From(ctx).Clock(j.RunAfter.Time)[:5], "n": j.Attempt, "max": j.MaxAttempts})
+			return loc.T("jobs.detail.retry_at", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5], "n": j.Attempt, "max": j.MaxAttempts})
 		}
 		if j.RunAfter.After(time.Now().Add(5 * time.Second)) {
-			return i18n.T(ctx, "jobs.detail.waits", i18n.Args{"time": i18n.From(ctx).Clock(j.RunAfter.Time)[:5]})
+			return loc.T("jobs.detail.waits", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5]})
 		}
 	case jobs.Cancelled:
 		if j.CancelRequestedBy != "" {
-			return i18n.T(ctx, "jobs.detail.cancelled_by", i18n.Args{"by": byLabel(ctx, j.CancelRequestedBy)})
+			return loc.T("jobs.detail.cancelled_by", i18n.Args{"by": byLabel(ctx, j.CancelRequestedBy)})
 		}
 	}
 	return ""
 }
 
-func firstLine(s string) string {
-	line, _, _ := strings.Cut(s, "\n")
-	return i18n.Truncate(line, 140, "…")
-}
-
 func (h *handler) runDemo(c *echo.Context) error {
-	p := jobs.DemoPayload{Seconds: 30, Fail: c.FormValue("fail") == "1"}
-	e, err := h.Jobs.EnqueueNow(c.Request().Context(), jobs.Request{Type: "platform.demo", Payload: p, CreatedBy: web.ActorOf(c)})
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, jobHref(e.ID))
-}
-
-type kv struct{ Key, Value string }
-
-type jobView struct {
-	ID, RetryOf, LastID                  int64
-	Title, Type, Kind, State, Note, Meta string
-	StepsHdr, Earlier, Error, LogInfo    string
-	Live, CanStop, CanRetry, Retried     bool
-	Subject                              ui.SubjectRef
-	Steps                                []ui.JobStep
-	Attempt                              []string
-	Payload                              []kv
-	Lines                                []ui.LogLine
+	e, err := h.Jobs.EnqueueNow(c.Request().Context(), jobs.Request{Type: "platform.demo", Payload: jobs.DemoPayload{Seconds: 30, Fail: c.FormValue("fail") == "1"}, CreatedBy: web.ActorOf(c)})
+	return redirectErr(c, jobHref(e.ID), err)
 }
 
 func (v jobView) stream() string {
-	if !v.Live {
-		return ""
-	}
-	return jobHref(v.ID) + "/stream?after=" + strconv.FormatInt(v.LastID, 10)
-}
-
-func isTerminal(st jobs.State) bool {
-	return st == jobs.Succeeded || st == jobs.Failed || st == jobs.Cancelled
+	return pick(v.Live, jobHref(v.ID)+"/stream?after="+i64(v.LastID), "")
 }
 
 func (h *handler) buildJob(ctx context.Context, j jobs.Job) (jobView, error) {
@@ -282,125 +211,90 @@ func (h *handler) buildJob(ctx context.Context, j jobs.Job) (jobView, error) {
 	if err != nil {
 		return jobView{}, err
 	}
-	named := h.names.resolve(ctx, []events.Subject{j.Subject})
+	subj := h.resolveSubjects(ctx, []events.Subject{j.Subject})[j.Subject]
 	v := jobView{
-		ID: j.ID, Type: j.Type, Kind: stateKind(j.State), State: stateWord(ctx, j), Subject: named[j.Subject],
-		RetryOf: j.RetryOf, Title: typeLabel(ctx, j.Type), Error: j.Error,
-	}
-	if j.Subject.Type != "" {
-		v.Title += " · " + v.Subject.Label
+		ID: j.ID, Type: j.Type, Kind: stateKind(j.State), State: loc.T("jobs.state." + string(j.State)),
+		Subject: subj, RetryOf: j.RetryOf, Error: j.Error, Live: !isTerminal(j.State),
+		Title:   tr(ctx, "job."+j.Type, j.Type) + pick(j.Subject.Type != "", " · "+subj.Label, ""),
+		LogInfo: loc.N("job.log_info", int64(j.LogLines)), StepsHdr: loc.T("job.steps_attempt", i18n.Args{"n": max(j.Attempt, 1)}),
+		CanStop: j.State == jobs.Queued || j.State == jobs.Running || j.State == jobs.Interrupted, CanRetry: j.State == jobs.Failed || j.State == jobs.Cancelled,
+		Meta: "#" + i64(j.ID) + " · " + loc.T("job.queue", i18n.Args{"queue": string(j.Queue)}) + " · " + loc.T("job.started_by", i18n.Args{"by": byLabel(ctx, j.CreatedBy)}) +
+			pick(j.ResourceKey != "", " · "+loc.T("job.resource", i18n.Args{"key": j.ResourceKey}), ""),
 	}
 	if j.State == jobs.Queued && j.Attempt > 0 {
-		v.Retried = true
-		v.Note = i18n.T(ctx, "job.next_attempt", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5]})
-		v.State = i18n.T(ctx, "jobs.state.failed_attempt", i18n.Args{"n": j.Attempt, "max": j.MaxAttempts})
-		v.Kind = "broken"
+		v.Retried, v.Kind, v.Note, v.State = true, "broken", loc.T("job.next_attempt", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5]}), loc.T("jobs.state.failed_attempt", i18n.Args{"n": j.Attempt, "max": j.MaxAttempts})
 	}
-	meta := []string{"#" + strconv.FormatInt(j.ID, 10), i18n.T(ctx, "job.queue", i18n.Args{"queue": string(j.Queue)}),
-		i18n.T(ctx, "job.started_by", i18n.Args{"by": byLabel(ctx, j.CreatedBy)})}
-	if j.ResourceKey != "" {
-		meta = append(meta, i18n.T(ctx, "job.resource", i18n.Args{"key": j.ResourceKey}))
-	}
-	v.Meta = strings.Join(meta, " · ")
 	for _, s := range steps {
-		sv := ui.JobStep{Name: stepLabel(ctx, j.Type, s.Name), Kind: ui.JobStepKind(s.State), State: s.State, Error: s.Error}
-		switch {
-		case s.CarriedFrom != 0:
-			sv.Time = i18n.T(ctx, "job.carried", i18n.Args{"id": s.CarriedFrom})
-		case !s.StartedAt.IsZero() && !s.FinishedAt.IsZero():
+		sv := ui.JobStep{Name: tr(ctx, "job."+j.Type+".step."+s.Name, s.Name), Kind: ui.JobStepKind(s.State), State: s.State, Error: s.Error}
+		if s.CarriedFrom != 0 {
+			sv.Time = loc.T("job.carried", i18n.Args{"id": s.CarriedFrom})
+		} else if !s.StartedAt.IsZero() && !s.FinishedAt.IsZero() {
 			sv.Time = loc.Duration(s.FinishedAt.Sub(s.StartedAt.Time))
 		}
 		v.Steps = append(v.Steps, sv)
 	}
-	v.StepsHdr = i18n.T(ctx, "job.steps_attempt", i18n.Args{"n": max(j.Attempt, 1)})
-	v.Attempt = h.attempts(ctx, j)
-	v.Payload = payloadRows(j)
-	v.CanStop = j.State == jobs.Queued || j.State == jobs.Running || j.State == jobs.Interrupted
-	v.CanRetry = j.State == jobs.Failed || j.State == jobs.Cancelled
-	if j.State == jobs.Running && j.CancelRequestedBy != "" {
-		v.Note = i18n.T(ctx, "job.cancelling", i18n.Args{"by": byLabel(ctx, j.CancelRequestedBy)})
-		v.CanStop = false
-	}
-	if a := jobArea(j.Type); !web.Can(ctx, a, a.ManageLevel()) {
-		v.CanStop, v.CanRetry, v.Retried = false, false, false
-	}
-	v.Live = !isTerminal(j.State)
-	v.LogInfo = i18n.N(ctx, "job.log_info", int64(j.LogLines))
-	return v, nil
-}
-
-func (h *handler) attempts(ctx context.Context, j jobs.Job) []string {
-	loc := i18n.From(ctx)
-	var out []string
 	if j.Attempt > 0 || j.State == jobs.Failed {
-		line := i18n.T(ctx, "job.attempt_line", i18n.Args{"n": max(j.Attempt, 1), "max": j.MaxAttempts})
-		if j.Error != "" {
-			line += " · " + firstLine(j.Error)
-		}
-		out = append(out, line)
+		v.Attempt = append(v.Attempt, loc.T("job.attempt_line", i18n.Args{"n": max(j.Attempt, 1), "max": j.MaxAttempts})+pick(j.Error != "", " · "+firstLine(j.Error), ""))
 	}
 	if t, ok := h.Jobs.TypeInfo(j.Type); ok && len(t.Backoff) > 0 && j.MaxAttempts > 1 {
 		parts := make([]string, len(t.Backoff))
 		for i, d := range t.Backoff {
 			parts[i] = loc.Duration(d)
 		}
-		out = append(out, i18n.T(ctx, "job.backoff", i18n.Args{"list": strings.Join(parts, ", ")}))
+		v.Attempt = append(v.Attempt, loc.T("job.backoff", i18n.Args{"list": strings.Join(parts, ", ")}))
 	}
 	if j.State == jobs.Queued && !j.RunAfter.IsZero() && j.Attempt == 0 && j.RunAfter.After(time.Now().Add(5*time.Second)) {
-		out = append(out, i18n.T(ctx, "jobs.detail.waits", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5]}))
+		v.Attempt = append(v.Attempt, loc.T("jobs.detail.waits", i18n.Args{"time": loc.Clock(j.RunAfter.Time)[:5]}))
 	}
-	return out
-}
-
-func payloadRows(j jobs.Job) []kv {
-	var m map[string]json.RawMessage
-	_ = json.Unmarshal(j.Payload, &m)
-	out := make([]kv, 0, len(m))
-	for _, k := range slices.Sorted(maps.Keys(m)) {
+	var pm map[string]json.RawMessage
+	_ = json.Unmarshal(j.Payload, &pm)
+	for _, k := range slices.Sorted(maps.Keys(pm)) {
 		var s string
-		if err := json.Unmarshal(m[k], &s); err != nil {
-			s = string(m[k])
+		if json.Unmarshal(pm[k], &s) != nil {
+			s = string(pm[k])
 		}
-		out = append(out, kv{k, i18n.Truncate(s, 160, "…")})
+		v.Payload = append(v.Payload, kv{k, i18n.Truncate(s, 160, "…")})
 	}
-	return out
+	if j.State == jobs.Running && j.CancelRequestedBy != "" {
+		v.Note, v.CanStop = loc.T("job.cancelling", i18n.Args{"by": byLabel(ctx, j.CancelRequestedBy)}), false
+	}
+	if a := jobArea(j.Type); !web.Can(ctx, a, a.ManageLevel()) {
+		v.CanStop, v.CanRetry, v.Retried = false, false, false
+	}
+	return v, nil
 }
 
 func lineViews(ctx context.Context, lines []jobs.LogLine) []ui.LogLine {
-	loc := i18n.From(ctx)
-	out := make([]ui.LogLine, len(lines))
+	loc, out := i18n.From(ctx), make([]ui.LogLine, len(lines))
 	for i, l := range lines {
 		out[i] = ui.LogLine{ID: l.ID, Time: loc.Clock(l.Time.Time), Level: l.Level, Text: l.Text}
 	}
 	return out
 }
 
-func (h *handler) loadJob(c *echo.Context) (jobs.Job, error) {
-	id, err := web.ParamID(c, "id")
-	if err != nil {
-		return jobs.Job{}, err
-	}
-	ctx := c.Request().Context()
+func (h *handler) loadJob(ctx context.Context, id int64) (jobs.Job, error) {
 	j, err := h.Jobs.Job(ctx, id)
 	if err != nil {
 		return jobs.Job{}, web.NotFound(err, jobs.ErrNotFound)
 	}
-	own, err := h.own(ctx)
-	if err != nil {
-		return j, err
-	}
-	if !own.Keeps(j.CreatedBy, j.Subject) {
-		return jobs.Job{}, echo.ErrNotFound
+	if own, err := h.own(ctx); err != nil || !own.Keeps(j.CreatedBy, j.Subject) {
+		return jobs.Job{}, pick[error](err != nil, err, echo.ErrNotFound)
 	}
 	return j, nil
 }
 
-func (h *handler) jobPage(c *echo.Context) error {
-	ctx := c.Request().Context()
-	j, err := h.loadJob(c)
-	if err != nil {
-		return err
+func (h *handler) loadMutableJob(ctx context.Context, id int64) (jobs.Job, error) {
+	j, err := h.loadJob(ctx, id)
+	if err == nil {
+		if a := jobArea(j.Type); !web.Can(ctx, a, a.ManageLevel()) {
+			return jobs.Job{}, access.Forbidden(a)
+		}
 	}
+	return j, err
+}
+
+func (h *handler) jobPage(c *echo.Context, j jobs.Job) error {
+	ctx := c.Request().Context()
 	v, err := h.buildJob(ctx, j)
 	if err != nil {
 		return err
@@ -408,32 +302,22 @@ func (h *handler) jobPage(c *echo.Context) error {
 	var lines []jobs.LogLine
 	if c.QueryParam("all") == "1" {
 		lines, err = h.Jobs.LogAfter(ctx, j.ID, 0, 20000)
-	} else {
-		lines, err = h.Jobs.LogTail(ctx, j.ID, logPageSize)
-		if err == nil && j.LogLines-j.LogDropped > len(lines) {
-			v.Earlier = jobHref(j.ID) + "?all=1"
-		}
+	} else if lines, err = h.Jobs.LogTail(ctx, j.ID, logPageSize); err == nil && j.LogLines-j.LogDropped > len(lines) {
+		v.Earlier = jobHref(j.ID) + "?all=1"
 	}
 	if err != nil {
 		return err
 	}
-	v.Lines = lineViews(ctx, lines)
-	if len(lines) > 0 {
+	if v.Lines = lineViews(ctx, lines); len(lines) > 0 {
 		v.LastID = lines[len(lines)-1].ID
 	}
-	return web.Render(c, http.StatusOK, jobPage(h.shell(c, fmt.Sprintf("#%d", j.ID), "/jobs"), v))
+	return web.Render(c, http.StatusOK, jobPage(h.shell(c, "#"+i64(j.ID), "/jobs"), v))
 }
 
-func (h *handler) jobLogText(c *echo.Context) error {
-	ctx := c.Request().Context()
-	j, err := h.loadJob(c)
-	if err != nil {
-		return err
-	}
+func (h *handler) jobLogText(c *echo.Context, j jobs.Job) error {
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
 	var b bytes.Buffer
-	var after int64
-	loc := i18n.From(ctx)
-	for {
+	for after := int64(0); ; {
 		lines, err := h.Jobs.LogAfter(ctx, j.ID, after, 1000)
 		if err != nil {
 			return err
@@ -443,67 +327,29 @@ func (h *handler) jobLogText(c *echo.Context) error {
 			after = l.ID
 		}
 		if len(lines) < 1000 {
-			break
+			return web.Download(c, fmt.Sprintf("job-%d.log", j.ID), "text/plain; charset=utf-8", b.Bytes())
 		}
 	}
-	return web.Download(c, fmt.Sprintf("job-%d.log", j.ID), "text/plain; charset=utf-8", b.Bytes())
 }
 
-func jobArea(typ string) access.Area {
-	module, _, _ := strings.Cut(typ, ".")
-	return access.AreaOfModule(module)
+func (h *handler) cancelJob(ctx context.Context, j jobs.Job, actor string) error {
+	return web.NotFound(ignore(h.Jobs.Cancel(ctx, j.ID, actor), jobs.ErrNotActive), jobs.ErrNotFound)
 }
 
-func (h *handler) mayChangeJob(c *echo.Context) (jobs.Job, error) {
-	j, err := h.loadJob(c)
-	if err != nil {
-		return jobs.Job{}, err
-	}
-	if a := jobArea(j.Type); !web.Can(c.Request().Context(), a, a.ManageLevel()) {
-		return jobs.Job{}, access.Forbidden(a)
-	}
-	return j, nil
-}
-
-func (h *handler) jobCancel(c *echo.Context) error {
-	j, err := h.mayChangeJob(c)
-	if err != nil {
-		return err
-	}
-	if err := h.Jobs.Cancel(c.Request().Context(), j.ID, web.ActorOf(c)); err != nil && !errors.Is(err, jobs.ErrNotActive) {
-		return web.NotFound(err, jobs.ErrNotFound)
-	}
-	return web.Redirect(c, jobHref(j.ID))
-}
-
-func (h *handler) jobRetry(c *echo.Context) error {
+func (h *handler) jobRetry(c *echo.Context, j jobs.Job) error {
 	ctx := c.Request().Context()
-	j, err := h.mayChangeJob(c)
-	if err != nil {
-		return err
-	}
 	if j.State == jobs.Queued {
-		if err := h.Jobs.RunNow(ctx, j.ID); err != nil && !errors.Is(err, jobs.ErrNotActive) {
-			return err
-		}
-		return web.Redirect(c, jobHref(j.ID))
+		return redirectErr(c, jobHref(j.ID), ignore(h.Jobs.RunNow(ctx, j.ID), jobs.ErrNotActive))
 	}
 	nid, err := h.Jobs.Retry(ctx, j.ID, web.ActorOf(c))
-	if errors.Is(err, jobs.ErrNotRetryable) {
-		return web.Redirect(c, jobHref(j.ID))
-	}
-	if err != nil {
-		return err
-	}
-	return web.Redirect(c, jobHref(nid))
+	return redirectErr(c, jobHref(pick(nid != 0, nid, j.ID)), ignore(err, jobs.ErrNotRetryable))
 }
 
-func (h *handler) jobStream(c *echo.Context) error {
+// sseBreaks ends lines in an event stream (bare "\r" too, so log output can't start a field).
+var sseBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+func (h *handler) jobStream(c *echo.Context, j jobs.Job) error {
 	ctx := c.Request().Context()
-	j, err := h.loadJob(c)
-	if err != nil {
-		return err
-	}
 	if q := web.FromContext(ctx); q.Session != nil {
 		ctx = ui.WithCSRF(ctx, q.Session.CSRF)
 	}
@@ -511,32 +357,39 @@ func (h *handler) jobStream(c *echo.Context) error {
 	if last, err := strconv.ParseInt(c.Request().Header.Get("Last-Event-ID"), 10, 64); err == nil && last > after {
 		after = last
 	}
-
-	w := c.Response()
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
+	w, hd := c.Response(), c.Response().Header()
+	hd.Set("Content-Type", "text/event-stream")
+	hd.Set("Cache-Control", "no-cache")
+	hd.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flush := http.NewResponseController(w).Flush
 	if flush() != nil {
 		return nil
 	}
-
-	watch, stop := h.Jobs.Watch(j.ID)
-	defer stop()
-	keepAlive := time.NewTicker(15 * time.Second)
-	defer keepAlive.Stop()
-
-	sendChanged := func(ev, val string, prev *string) bool {
+	send := func(id, ev, data string) bool {
+		_, err := w.Write([]byte(pick(id != "", "id: "+id+"\n", "") + "event: " + ev + "\ndata: " + strings.ReplaceAll(sseBreaks.Replace(data), "\n", "\ndata: ") + "\n\n"))
+		return err == nil
+	}
+	render := func(comp templ.Component) (string, bool) {
+		var b bytes.Buffer
+		err := comp.Render(ctx, &b)
+		return strings.TrimSpace(b.String()), err == nil
+	}
+	sendDiff := func(ev, val string, prev *string) bool {
 		if val == *prev {
 			return true
 		}
 		*prev = val
-		return writeEvent(w, "", ev, val) == nil
+		return send("", ev, val)
 	}
+	watch, stop := h.Jobs.Watch(j.ID)
+	defer stop()
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
 	var lastState jobs.State
 	var lastSteps, lastInfo string
 	for {
+		var err error
 		if j, err = h.Jobs.Job(ctx, j.ID); err != nil {
 			return nil
 		}
@@ -546,7 +399,7 @@ func (h *handler) jobStream(c *echo.Context) error {
 				return nil
 			}
 			for _, l := range lineViews(ctx, lines) {
-				if html, err := render(ctx, ui.JobLogLine(l)); err != nil || writeEvent(w, strconv.FormatInt(l.ID, 10), "line", html) != nil {
+				if html, ok := render(ui.JobLogLine(l)); !ok || !send(i64(l.ID), "line", html) {
 					return nil
 				}
 				after = l.ID
@@ -559,20 +412,20 @@ func (h *handler) jobStream(c *echo.Context) error {
 		if err != nil {
 			return nil
 		}
-		if frag, err := render(ctx, ui.JobSteps(v.Steps)); err == nil && !sendChanged("steps", frag, &lastSteps) {
+		if html, ok := render(ui.JobSteps(v.Steps)); ok && !sendDiff("steps", html, &lastSteps) {
 			return nil
 		}
-		if !sendChanged("info", v.LogInfo, &lastInfo) {
+		if !sendDiff("info", v.LogInfo, &lastInfo) {
 			return nil
 		}
 		if j.State != lastState {
 			lastState = j.State
-			if frag, err := render(ctx, jobHead(v)); err == nil && writeEvent(w, "", "state", frag) != nil {
+			if html, ok := render(jobHead(v)); ok && !send("", "state", html) {
 				return nil
 			}
 		}
 		if isTerminal(j.State) {
-			_ = writeEvent(w, "", "done", string(j.State))
+			_ = send("", "done", string(j.State))
 			_ = flush()
 			return nil
 		}
@@ -594,27 +447,108 @@ func (h *handler) jobStream(c *echo.Context) error {
 	}
 }
 
-func render(ctx context.Context, c templ.Component) (string, error) {
-	var b bytes.Buffer
-	if err := c.Render(ctx, &b); err != nil {
-		return "", err
+// ---- Activity --------------------------------------------------------------
+
+const (
+	activityPageSize = 50
+	sentinel         = "\x00"
+)
+
+type (
+	actRow struct {
+		Time, Actor, Pre, Post, Plain string
+		Subject                       ui.SubjectRef
 	}
-	return strings.TrimSpace(b.String()), nil
+	actDay struct {
+		Day  string
+		Rows []actRow
+	}
+	activityView struct {
+		Days               []actDay
+		Chips              []ui.Chip
+		Form               *ui.FilterForm
+		Clear, Info, Older string
+	}
+)
+
+var activityRanges = map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+
+func (h *handler) activityPage(c *echo.Context) error {
+	ctx, loc := c.Request().Context(), i18n.From(c.Request().Context())
+	mod, typ, subj, actor, rng := c.QueryParam("module"), c.QueryParam("type"), c.QueryParam("subject"), c.QueryParam("actor"), c.QueryParam("range")
+	var since time.Time
+	if d, ok := activityRanges[rng]; ok {
+		since = time.Now().Add(-d)
+	} else {
+		rng = ""
+	}
+	fq := web.NewQuery("module", mod, "type", typ, "subject", subj, "actor", actor, "range", rng)
+	own, err := h.own(ctx)
+	if err != nil {
+		return err
+	}
+	list, err := events.List(ctx, h.Query, events.Filter{
+		Module: mod, Type: typ, Actor: actor, Since: since, Before: web.QueryID(c, "before"),
+		Limit: activityPageSize + 1, Subject: parseSubject(subj), Own: own,
+	})
+	if err != nil {
+		return err
+	}
+	var v activityView
+	if len(list) > activityPageSize {
+		list, v.Older = list[:activityPageSize], fq.With("before", i64(list[activityPageSize-1].ID)).Href("/activity")
+	}
+	named := resolveFor(h, ctx, list, func(e events.Event) events.Subject { return e.Subject })
+	var cur *actDay
+	for _, e := range list {
+		if day := loc.Day(e.Time.Time); cur == nil || cur.Day != day {
+			v.Days = append(v.Days, actDay{Day: day})
+			cur = &v.Days[len(v.Days)-1]
+		}
+		row, ref := actRow{Time: loc.Clock(e.Time.Time)[:5], Actor: actorLabel(ctx, e.Actor)}, named[e.Subject]
+		args := i18n.PlainArgs(e.Payload)
+		args["subject"], args["actor"] = sentinel, row.Actor
+		key := "event." + e.Type
+		if t, ok := h.Events.Lookup(e.Type); ok && t.Variant != nil && loc.Has(key+"."+t.Variant(e.Payload)) {
+			key += "." + t.Variant(e.Payload)
+		}
+		text := pick(loc.Has(key), loc.T(key, args), e.Type)
+		switch pre, post, ok := strings.Cut(text, sentinel); {
+		case ok && e.Subject.Type != "":
+			row.Pre, row.Post, row.Subject = pre, post, ref
+		case e.Subject.Type != "" && ref.Label != "" && strings.Contains(text, ref.Label):
+			row.Pre, row.Post, _ = strings.Cut(text, ref.Label)
+			row.Subject = ref
+		case e.Subject.Type != "" && ref.Label != "":
+			row.Pre, row.Subject = text+" ", ref
+		default:
+			row.Plain = strings.ReplaceAll(text, sentinel, ref.Label)
+		}
+		cur.Rows = append(cur.Rows, row)
+	}
+	for _, r := range [][2]string{{"all", ""}, {"24h", "24h"}, {"7d", "7d"}, {"30d", "30d"}} {
+		v.Chips = append(v.Chips, ui.Chip{Label: loc.T("activity.range." + r[0]), Href: fq.With("range", r[1]).Href("/activity"), On: rng == r[1]})
+	}
+	modOpts, typeOpts, seen := []ui.FilterOption{{Label: loc.T("activity.module_all")}}, []ui.FilterOption{{Label: loc.T("activity.type_all")}}, map[string]bool{}
+	for _, t := range h.Events.Types() {
+		if !seen[t.Module] {
+			seen[t.Module], modOpts = true, append(modOpts, ui.FilterOption{Value: t.Module, Label: t.Module})
+		}
+		typeOpts = append(typeOpts, ui.FilterOption{Value: t.Name, Label: t.Name})
+	}
+	v.Form = &ui.FilterForm{Action: "/activity", Hidden: queryHidden(fq, "module", "type"), Apply: loc.T("jobs.filter.apply"), Selects: []ui.FilterSelect{
+		{Name: "module", Label: loc.T("activity.module"), Value: mod, Options: modOpts},
+		{Name: "type", Label: loc.T("activity.type"), Value: typ, Options: typeOpts},
+	}}
+	v.Clear, v.Info = pick(len(fq) > 0, "/activity", ""), loc.N("activity.shown", int64(len(list)))
+	return web.Render(c, http.StatusOK, activityPage(h.shell(c, loc.T("nav.activity"), "/activity"), v))
 }
 
-// sseBreaks ends lines in an event stream (bare "\r" too, so log output can't start a field).
-var sseBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n")
-
-func writeEvent(w http.ResponseWriter, id, event, data string) error {
-	var b strings.Builder
-	if id != "" {
-		b.WriteString("id: " + id + "\n")
+func actorLabel(ctx context.Context, actor string) string {
+	for _, p := range [][2]string{{"job:", "activity.actor.job"}, {"agent:", "activity.actor.agent"}} {
+		if id, ok := strings.CutPrefix(actor, p[0]); ok {
+			return i18n.T(ctx, p[1], i18n.Args{"id": id})
+		}
 	}
-	b.WriteString("event: " + event + "\n")
-	for _, line := range strings.Split(sseBreaks.Replace(data), "\n") {
-		b.WriteString("data: " + line + "\n")
-	}
-	b.WriteString("\n")
-	_, err := w.Write([]byte(b.String()))
-	return err
+	return web.ActorName(ctx, actor)
 }

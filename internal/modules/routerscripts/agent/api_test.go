@@ -22,11 +22,11 @@ import (
 var (
 	bg    = context.Background()
 	leaks = []string{"link-token-1", "pass word 1"}
+	check = rscriptstest.Check
 )
 
 func script() []byte {
-	b := paramstest.Replace(paramstest.Annotated(),
-		`:local subUrl "https://files.example.com/subscription"`, `:local subUrl "https://proxier.example/s/link-token-1"`)
+	b := paramstest.Replace(paramstest.Annotated(), `:local subUrl "https://files.example.com/subscription"`, `:local subUrl "https://proxier.example/s/link-token-1"`)
 	return paramstest.Replace(b, "# END PARAMETERS\n", "# router admin password\n# @secret\n:local adminPass \"pass word 1\"\n# END PARAMETERS\n")
 }
 
@@ -40,11 +40,9 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	h := rscriptstest.New(t)
 	id := h.Script("fresh-router", script())
-	_, err := h.Mod.Scripts.EditDraft(bg, id, events.MemberActor(1))
-	sitetest.Must(t, err)
+	rscriptstest.Must(h.Mod.Scripts.EditDraft(bg, id, events.MemberActor(1)))(t)
 	return &env{t, h, id}
 }
-
 func (e *env) open(o agent.Open) agent.Opened {
 	e.T.Helper()
 	if o.ScriptID == 0 {
@@ -56,11 +54,8 @@ func (e *env) open(o agent.Open) agent.Opened {
 	if o.Agent == "" {
 		o.Agent = "claude-code"
 	}
-	op, err := e.H.Mod.Agent.OpenSession(bg, o, events.MemberActor(1))
-	sitetest.Must(e.T, err)
-	return op
+	return rscriptstest.Must(e.H.Mod.Agent.OpenSession(bg, o, events.MemberActor(1)))(e.T)
 }
-
 func (e *env) do(method, path, token, etag, body string) *httptest.ResponseRecorder {
 	e.T.Helper()
 	hdr := http.Header{}
@@ -76,55 +71,36 @@ func (e *env) do(method, path, token, etag, body string) *httptest.ResponseRecor
 	}
 	return e.H.Site.Do(sr)
 }
-
-func (e *env) draftBody() string {
-	e.T.Helper()
-	d, err := e.H.Mod.Scripts.Draft(bg, e.ID)
-	sitetest.Must(e.T, err)
-	return d.Body
-}
+func (e *env) draftBody() string { return rscriptstest.Must(e.H.Mod.Scripts.Draft(bg, e.ID))(e.T).Body }
 
 func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	e := newEnv(t)
 	ag, sc := e.H.Mod.Agent, e.H.Mod.Scripts
-
-	// no-draft refusal, cookie auth rejected, prompt & opened event safe
 	sitetest.Must(t, sc.DiscardDraft(bg, e.ID, "admin"))
-	if _, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "x", Agent: "codex"}, "admin"); !errors.Is(err, agent.ErrNoDraft) {
-		t.Fatalf("no draft: %v", err)
-	}
-	_, err := sc.EditDraft(bg, e.ID, "admin")
-	sitetest.Must(t, err)
+	_, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "x", Agent: "codex"}, "admin")
+	check(t, errors.Is(err, agent.ErrNoDraft), "no draft")
+	rscriptstest.Must(sc.EditDraft(bg, e.ID, "admin"))(t)
 	op := e.open(agent.Open{For: 24 * time.Hour, IncludeDiff: true})
-	if !op.ExpiresAt.Equal(e.H.Now.Add(8 * time.Hour)) {
-		t.Errorf("expires %v, want 8h cap", op.ExpiresAt)
-	}
-	sitetest.MustContain(t, op.Prompt, op.Token, agent.APIPrefix, "the container does not start", "based on version 1")
 	ev := e.H.Events("routerscript.agent_session_opened")
 	raw, _ := json.Marshal(ev)
-	if len(ev) != 1 || strings.Contains(string(raw), op.Token) {
-		t.Fatalf("opened event: %s", raw)
-	}
-	sitetest.ExpectCode(t, e.H.Site.Do(sitetest.Req{Path: agent.APIPrefix + "/draft", Cookies: []*http.Cookie{e.H.Login.Cookie}}), http.StatusUnauthorized)
-
-	// GET /draft, GET /context, POST /draft/check mask secrets
+	check(t, op.ExpiresAt.Equal(e.H.Now.Add(8*time.Hour)) && len(ev) == 1 && !strings.Contains(string(raw), op.Token), "opened")
+	sitetest.MustContain(t, op.Prompt, op.Token, agent.APIPrefix, "the container does not start", "based on version 1")
+	sitetest.ExpectCode(t, e.H.Site.Do(sitetest.Req{Path: agent.APIPrefix + "/draft", Cookies: []*http.Cookie{e.H.Login.Cookie}}), 401)
 	rec := e.do("GET", "/draft", op.Token, "", "")
-	sitetest.ExpectCode(t, rec, http.StatusOK)
+	sitetest.ExpectCode(t, rec, 200)
 	masked, etag := rec.Body.String(), rec.Header().Get("ETag")
 	sitetest.MustNotContain(t, masked, leaks...)
 	sitetest.MustContain(t, masked, `:local subUrl "MASKED-BY-PROXIER"`, `:local adminPass "MASKED-BY-PROXIER"`, `:local lanNet "10.20.1"`)
 	for _, r := range []*httptest.ResponseRecorder{e.do("GET", "/context", op.Token, "", ""), e.do("POST", "/draft/check", op.Token, "", "")} {
-		sitetest.ExpectCode(t, r, http.StatusOK)
+		sitetest.ExpectCode(t, r, 200)
 		sitetest.MustNotContain(t, r.Body.String(), leaks...)
 	}
 	sitetest.MustContain(t, e.do("POST", "/draft/check", op.Token, "", "").Body.String(), `"saved":true`)
-
-	// PUT /draft preserves secrets, bumps ETag, records agent actor, no-ops unchanged
 	edited := strings.Replace(masked, `:local lanNet "10.20.1"`, `:local lanNet "10.240.1"`, 1)
-	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, "", edited), http.StatusPreconditionRequired)
-	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, `"99"`, edited), http.StatusPreconditionFailed)
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, "", edited), 428)
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, `"99"`, edited), 412)
 	ok := e.do("PUT", "/draft", op.Token, etag, edited)
-	sitetest.ExpectCode(t, ok, http.StatusOK)
+	sitetest.ExpectCode(t, ok, 200)
 	var putOut struct {
 		ETag    string `json:"etag"`
 		Changed bool   `json:"changed"`
@@ -134,30 +110,20 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 		} `json:"check"`
 	}
 	sitetest.Must(t, json.Unmarshal(ok.Body.Bytes(), &putOut))
-	if !putOut.Changed || putOut.ETag == etag || ok.Header().Get("ETag") != putOut.ETag || !putOut.Check.OK || !putOut.Check.Ended ||
-		e.draftBody() != strings.Replace(string(script()), "10.20.1", "10.240.1", 1) {
-		t.Fatalf("put answer or body mismatch: %s", ok.Body.String())
-	}
-	if evs := e.H.Events("routerscript.draft_saved"); evs[len(evs)-1].Actor != "agent:"+strconv.FormatInt(op.SessionID, 10) {
-		t.Errorf("actor: %+v", evs[len(evs)-1])
-	}
+	evs := e.H.Events("routerscript.draft_saved")
 	same := e.do("PUT", "/draft", op.Token, putOut.ETag, edited)
-	sitetest.ExpectCode(t, same, http.StatusOK)
+	sitetest.ExpectCode(t, same, 200)
 	sitetest.MustContain(t, same.Body.String(), `"changed":false`)
-	if sess, _ := ag.Current(bg, e.ID); sess.Saves != 1 {
-		t.Errorf("saves = %d, want 1", sess.Saves)
-	}
-
-	// refusals leave draft untouched
+	check(t, putOut.Changed && putOut.ETag != etag && ok.Header().Get("ETag") == putOut.ETag && putOut.Check.OK && putOut.Check.Ended &&
+		e.draftBody() == strings.Replace(string(script()), "10.20.1", "10.240.1", 1) && evs[len(evs)-1].Actor == "agent:"+strconv.FormatInt(op.SessionID, 10) &&
+		rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 1, "put/saves")
 	stored := e.draftBody()
 	for _, c := range []struct {
 		body, want string
 		code       int
 	}{
-		{strings.Replace(edited, ":local adminPass ", ":local rootPass ", 1), "rootPass", http.StatusUnprocessableEntity},
-		{"\x00binary", "", http.StatusUnprocessableEntity},
-		{strings.Repeat("# x\n", 600<<10/4), "512 KiB", http.StatusUnprocessableEntity},
-		{strings.Repeat("x", 2<<20), "", http.StatusRequestEntityTooLarge},
+		{strings.Replace(edited, ":local adminPass ", ":local rootPass ", 1), "rootPass", 422}, {"\x00binary", "", 422},
+		{strings.Repeat("# x\n", 600<<10/4), "512 KiB", 422}, {strings.Repeat("x", 2<<20), "", 413},
 	} {
 		r := e.do("PUT", "/draft", op.Token, putOut.ETag, c.body)
 		sitetest.ExpectCode(t, r, c.code)
@@ -165,92 +131,62 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 			sitetest.MustContain(t, r.Body.String(), c.want)
 		}
 	}
-	if e.draftBody() != stored {
-		t.Fatal("refused save modified draft")
-	}
-
-	// unsaved check: duplicate error, derived secret masked, gone param warns, draft untouched
 	broken := strings.Replace(strings.Replace(edited, "# END PARAMETERS\n", ":local lanNet \"10.1.1\"\n:local passCopy ($adminPass . \"!\")\n# END PARAMETERS\n", 1), ":local proxierKey \"\"\n", "", 1)
 	r := e.do("POST", "/draft/check", op.Token, "", broken)
-	sitetest.ExpectCode(t, r, http.StatusOK)
+	sitetest.ExpectCode(t, r, 200)
 	sitetest.MustNotContain(t, r.Body.String(), leaks...)
 	sitetest.MustContain(t, r.Body.String(), "Duplicate parameter lanNet.", "MASKED-BY-PROXIER!", "proxierKey")
-	if e.draftBody() != stored {
-		t.Fatal("check saved draft")
-	}
-
-	// context diff hides secret changes, shows plain changes; admin save invalidates ETag; IncludeDiff=false -> null
-	d, _ := sc.Draft(bg, e.ID)
-	_, err = sc.SaveDraft(bg, e.ID, d.Revision, strings.Replace(d.Body, "pass word 1", "pass word 2", 1), "admin")
-	sitetest.Must(t, err)
+	check(t, e.draftBody() == stored, "draft unchanged")
+	d := rscriptstest.Must(sc.Draft(bg, e.ID))(t)
+	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, strings.Replace(d.Body, "pass word 1", "pass word 2", 1), "admin"))(t)
 	ctxRec := e.do("GET", "/context", op.Token, "", "")
 	sitetest.MustNotContain(t, ctxRec.Body.String(), "pass word 1", "pass word 2")
 	var ctxOut struct{ Diff *string }
 	sitetest.Must(t, json.Unmarshal(ctxRec.Body.Bytes(), &ctxOut))
-	if ctxOut.Diff == nil || strings.Contains(*ctxOut.Diff, "adminPass") || !strings.Contains(*ctxOut.Diff, `+:local lanNet "10.240.1"`) {
-		t.Fatalf("context diff: %v", ctxOut.Diff)
-	}
-	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, putOut.ETag, edited+"# agent\n"), http.StatusPreconditionFailed)
-	noDiff := e.open(agent.Open{})
-	sitetest.MustContain(t, e.do("GET", "/context", noDiff.Token, "", "").Body.String(), `"diff":null`)
+	check(t, ctxOut.Diff != nil && !strings.Contains(*ctxOut.Diff, "adminPass") && strings.Contains(*ctxOut.Diff, `+:local lanNet "10.240.1"`), "context diff")
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, putOut.ETag, edited+"# agent\n"), 412)
+	sitetest.MustContain(t, e.do("GET", "/context", e.open(agent.Open{}).Token, "", "").Body.String(), `"diff":null`)
 }
 
 func TestAgentCRLFLifecycleAndDocs(t *testing.T) {
 	e := newEnv(t)
 	ag, sc := e.H.Mod.Agent, e.H.Mod.Scripts
-	d, _ := sc.Draft(bg, e.ID)
+	d := rscriptstest.Must(sc.Draft(bg, e.ID))(t)
 	crlf := strings.ReplaceAll(d.Body, "\n", "\r\n")
-	_, err := sc.SaveDraft(bg, e.ID, d.Revision, crlf, "admin")
-	sitetest.Must(t, err)
+	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, crlf, "admin"))(t)
 	op := e.open(agent.Open{})
 	rec := e.do("GET", "/draft", op.Token, "", "")
-	lf := strings.ReplaceAll(rec.Body.String(), "\r\n", "\n")
-	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, rec.Header().Get("ETag"), strings.Replace(lf, "10.20.1", "10.240.1", 1)), http.StatusOK)
-	if e.draftBody() != strings.Replace(crlf, "10.20.1", "10.240.1", 1) {
-		t.Fatal("CRLF save corrupted line endings or secrets")
-	}
-
-	// parameter docs in sync with docs/modules/router-scripts.md and served as markdown
-	raw, err := os.ReadFile("../../../../docs/modules/router-scripts.md")
-	sitetest.Must(t, err)
-	doc := string(raw)
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, rec.Header().Get("ETag"), strings.Replace(strings.ReplaceAll(rec.Body.String(), "\r\n", "\n"), "10.20.1", "10.240.1", 1)), 200)
+	check(t, e.draftBody() == strings.Replace(crlf, "10.20.1", "10.240.1", 1), "CRLF save")
+	doc := string(rscriptstest.Must(os.ReadFile("../../../../docs/modules/router-scripts.md"))(t))
 	from, to := strings.Index(doc, "## Parameters\n"), strings.Index(doc, "## Generations\n")
 	wantDoc := strings.ReplaceAll(strings.TrimRight(doc[from:to], "\n")+"\n", "](../", "](../../../../docs/")
 	docsRec := e.do("GET", "/docs/parameters", op.Token, "", "")
-	if from < 0 || to < from || agent.ParameterDocs != wantDoc || docsRec.Code != http.StatusOK || docsRec.Body.String() != wantDoc || !strings.HasPrefix(docsRec.Header().Get("Content-Type"), "text/markdown") {
-		t.Fatal("parameter docs out of sync or badly served")
-	}
-
-	// publish, discard, revoke, delete each end the session
+	check(t, from >= 0 && to > from && agent.ParameterDocs == wantDoc && docsRec.Code == 200 && docsRec.Body.String() == wantDoc && strings.HasPrefix(docsRec.Header().Get("Content-Type"), "text/markdown"), "docs")
 	checkClosed := func(reason, tok string) {
 		t.Helper()
 		ev := e.H.Events("routerscript.agent_session_closed")
-		if len(ev) == 0 || ev[len(ev)-1].Payload["reason"] != reason {
-			t.Fatalf("want closed %s: %+v", reason, ev)
-		}
-		sitetest.ExpectCode(t, e.do("GET", "/draft", tok, "", ""), http.StatusUnauthorized)
+		check(t, len(ev) > 0 && ev[len(ev)-1].Payload["reason"] == reason, "closed %s", reason)
+		sitetest.ExpectCode(t, e.do("GET", "/draft", tok, "", ""), 401)
 	}
-	d, _ = sc.Draft(bg, e.ID)
-	_, err = sc.Publish(bg, e.ID, d.Revision, "", true, "admin")
-	sitetest.Must(t, err)
+	d = rscriptstest.Must(sc.Draft(bg, e.ID))(t)
+	rscriptstest.Must(sc.Publish(bg, e.ID, d.Revision, "", true, "admin"))(t)
 	checkClosed("published", op.Token)
-
-	_, err = sc.EditDraft(bg, e.ID, "admin")
-	sitetest.Must(t, err)
-	op = e.open(agent.Open{})
-	sitetest.Must(t, sc.DiscardDraft(bg, e.ID, "admin"))
-	checkClosed("discarded", op.Token)
-
-	_, err = sc.EditDraft(bg, e.ID, "admin")
-	sitetest.Must(t, err)
-	op = e.open(agent.Open{})
-	sitetest.Must(t, ag.Revoke(bg, e.ID, op.SessionID, "admin"))
-	checkClosed("revoked", op.Token)
-
+	for _, c := range []struct {
+		reason string
+		close  func(agent.Opened) error
+	}{
+		{"discarded", func(agent.Opened) error { return sc.DiscardDraft(bg, e.ID, "admin") }},
+		{"revoked", func(o agent.Opened) error { return ag.Revoke(bg, e.ID, o.SessionID, "admin") }},
+	} {
+		rscriptstest.Must(sc.EditDraft(bg, e.ID, "admin"))(t)
+		o := e.open(agent.Open{})
+		sitetest.Must(t, c.close(o))
+		checkClosed(c.reason, o.Token)
+	}
 	other := e.H.Script("other", paramstest.WithEnd(paramstest.Today()))
-	_, err = sc.EditDraft(bg, other, "admin")
-	sitetest.Must(t, err)
-	op = e.open(agent.Open{ScriptID: other})
+	rscriptstest.Must(sc.EditDraft(bg, other, "admin"))(t)
+	o := e.open(agent.Open{ScriptID: other})
 	sitetest.Must(t, sc.Delete(bg, other, "admin"))
-	sitetest.ExpectCode(t, e.do("GET", "/draft", op.Token, "", ""), http.StatusUnauthorized)
+	sitetest.ExpectCode(t, e.do("GET", "/draft", o.Token, "", ""), 401)
 }

@@ -12,6 +12,7 @@ import (
 
 func TestGeneratedValues(t *testing.T) {
 	uuidRe := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	hexRe := regexp.MustCompile(`^[0-9a-f]+$`)
 	for _, tc := range []struct {
 		g     manifest.Generated
 		check func(string) bool
@@ -31,15 +32,12 @@ func TestGeneratedValues(t *testing.T) {
 			t.Errorf("%+v -> %q %v", tc.g, v, err)
 		}
 	}
-	hexRe := regexp.MustCompile(`^[0-9a-f]+$`)
 	for _, n := range []int{4, 5, 16, 128} {
 		if v, err := gen.New(manifest.Generated{Key: "h", Kind: "hex", Length: n, Prefix: "/"}); err != nil || len(v) != n+1 || v[0] != '/' || !hexRe.MatchString(v[1:]) {
 			t.Errorf("hex %d: %q %v", n, v, err)
 		}
 	}
-	a, _ := gen.New(manifest.Generated{Key: "h", Kind: "hex", Length: 32})
-	b, _ := gen.New(manifest.Generated{Key: "h", Kind: "hex", Length: 32})
-	if a == b {
+	if a, _ := gen.New(manifest.Generated{Key: "h", Kind: "hex", Length: 32}); a == func() string { b, _ := gen.New(manifest.Generated{Key: "h", Kind: "hex", Length: 32}); return b }() {
 		t.Error("two random values were equal")
 	}
 	for _, g := range []manifest.Generated{
@@ -51,14 +49,13 @@ func TestGeneratedValues(t *testing.T) {
 			t.Errorf("%+v must be refused", g)
 		}
 	}
-
 	decl := []manifest.Generated{{Key: "a", Kind: "uuid"}, {Key: "b", Kind: "hex", Length: 8}}
 	all, created, err := gen.Ensure(decl, map[string]string{"a": "kept", "old": "unused"})
 	if err != nil || all["a"] != "kept" || all["old"] != "unused" || len(all["b"]) != 8 || len(created) != 1 || created[0] != "b" {
 		t.Errorf("ensure: %v %v %v", all, created, err)
 	}
-	if again, created, _ := gen.Ensure(decl, all); len(created) != 0 || again["b"] != all["b"] {
-		t.Errorf("second ensure changed state: %v %v", again, created)
+	if again, c2, _ := gen.Ensure(decl, all); len(c2) != 0 || again["b"] != all["b"] {
+		t.Errorf("second ensure changed state: %v %v", again, c2)
 	}
 	if _, _, err := gen.Ensure([]manifest.Generated{{Key: "x", Kind: "nope"}}, nil); err == nil {
 		t.Error("invalid declaration must fail")

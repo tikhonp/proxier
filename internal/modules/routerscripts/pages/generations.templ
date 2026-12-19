@@ -1,0 +1,282 @@
+package pages
+
+import (
+	"strings"
+
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/generations"
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/scripts"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ textUL(class, liClass string, items []string) {
+	if len(items) > 0 {
+		<ul class={ class }>
+			for _, x := range items {
+				<li class={ liClass }>{ x }</li>
+			}
+		</ul>
+	}
+}
+templ generatePage(s ui.Shell, v genView) {
+	{{ r, l, act := v.V.Form.Router, v.V.Form.Link, GenerateHref(v.V.Script.ID) }}
+	@ui.Layout(s) {
+		<div id="gen">
+			@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.V.Script.ID, v.V.Script.Name, tr(ctx, "generations.form.crumb")), Title: s.Title, Note: tr(ctx, "generations.form.sub", i18n.Args{"name": v.V.Script.Name})})
+			<form method="get" action={ templ.SafeURL(act) } class="filters gen-version"><label for="gen-ver" class="sm subtle">{ tr(ctx, "generations.form.version") }</label><select id="gen-ver" name="version" class="pc-inp sel" hx-get={ act } hx-trigger="change" hx-target="#gen" hx-select="#gen" hx-swap="outerHTML" hx-push-url="true">@selectOpts(v.Versions, itoa(v.V.Form.Version))</select><button type="submit" class="pc-btn pc-sm" data-action="rs.gen_version">{ tr(ctx, "generations.form.open_version") }</button></form>
+			<form method="post" action={ templ.SafeURL(act) } class="newcols gen-form" hx-post={ act + "/summary" } hx-trigger="input delay:300ms, change" hx-target="#gen-summary" hx-swap="innerHTML">
+				@ui.CSRFInput()<input type="hidden" name="version" value={ itoa(v.V.Form.Version) }/>@optHidden("from", pick(v.V.Form.From != 0, i64(v.V.Form.From), ""))
+				<div class="newform form">
+					@ui.OptAlert("love", "alert", pick(len(v.Errs) > 0, tr(ctx, "generations.form.refused"), ""))@routerNameField(v, false)
+					if r.Mode != "" {
+						<h2 class="grp">{ tr(ctx, "generations.register.title") }</h2>
+						@genChoice("router_mode", generations.RouterNew, r.Mode, tr(ctx, "generations.register.new"), true) {
+							@ui.SelectField(ui.FieldView{ID: "gen-list", Name: "router_list", Label: tr(ctx, "generations.field.router_list"), Value: v.ListVal, Err: v.Errs["router.list"]}, v.Lists)@hostField(v, false)
+							<div class="inline">@ui.TextField(ui.FieldView{ID: "gen-user", Name: "router_user", Label: tr(ctx, "generations.field.router_user"), Value: r.User, Placeholder: "proxier", Autocomplete: "off", Err: v.Errs["router.user"]})@ui.TextField(ui.FieldView{ID: "gen-port", Name: "router_port", Label: tr(ctx, "generations.field.router_port"), Value: pick(r.Port == 0, "", itoa(r.Port)), Placeholder: "22", Autocomplete: "off", Err: v.Errs["router.port"]})</div>
+							@ui.SelectField(ui.FieldView{ID: "gen-jump", Name: "router_jump", Label: tr(ctx, "generations.field.jump"), Value: r.Jump, Err: v.Errs["router.jump_host"]}, v.Jumps)
+							<div class="inline gen-jump-other">
+								@ui.TextField(ui.FieldView{ID: "gen-jhost", Name: "jump_host", Label: tr(ctx, "generations.field.jump_host"), Value: r.JumpHost, Placeholder: "jump-host", Autocomplete: "off"})
+								@ui.TextField(ui.FieldView{ID: "gen-jport", Name: "jump_port", Label: tr(ctx, "generations.field.jump_port"), Value: pick(r.JumpPort == 0, "", itoa(r.JumpPort)), Placeholder: "22", Autocomplete: "off", Err: v.Errs["router.jump_port"]})
+								@ui.TextField(ui.FieldView{ID: "gen-juser", Name: "jump_user", Label: tr(ctx, "generations.field.jump_user"), Value: r.JumpUser, Autocomplete: "off", Err: v.Errs["router.jump_user"]})
+							</div>
+							<div class="field">@ui.CheckField("router_tailnet", tr(ctx, "generations.field.tailnet"), "", r.Tailnet)@optP("help", pick(!v.V.TailnetUp, tr(ctx, "generations.field.tailnet.off"), ""))</div>
+							<p class="sm subtle">{ tr(ctx, "generations.register.note") + pick(v.FillsNote, " "+tr(ctx, "generations.register.fills"), "") }</p>
+						}
+						@genChoice("router_mode", generations.RouterExisting, r.Mode, tr(ctx, "generations.register.existing"), true) { @ui.SelectField(ui.FieldView{ID: "gen-rid", Name: "router_id", Label: tr(ctx, "generations.field.router"), Value: i64(r.RouterID), Err: v.Errs["router.id"]}, v.Routers) }
+						@genChoice("router_mode", generations.RouterNone, r.Mode, tr(ctx, "generations.register.none"), false)
+					}
+					if l.Mode != "" {
+						<h2 class="grp">{ tr(ctx, "generations.link.title") }</h2>
+						@genChoice("link_mode", generations.LinkCreate, l.Mode, tr(ctx, "generations.link.create"), true) {
+							@ui.TextField(ui.FieldView{ID: "gen-lname", Name: "link_name", Label: tr(ctx, "generations.field.link_name"), Value: l.Name, Placeholder: generations.DefaultLinkName(pick(strings.TrimSpace(v.V.Form.RouterName) == "", "…", strings.TrimSpace(v.V.Form.RouterName))), Autocomplete: "off", Err: v.Errs["link.name"]})
+							@ui.SelectField(ui.FieldView{ID: "gen-lsub", Name: "link_sub", Label: tr(ctx, "generations.field.link_subscription"), Value: i64(l.SubscriptionID), Err: v.Errs["link.subscription"]}, v.Subs)
+						}
+						@genChoice("link_mode", generations.LinkExisting, l.Mode, tr(ctx, "generations.link.existing"), true) { @ui.SelectField(ui.FieldView{ID: "gen-lid", Name: "link_id", Label: tr(ctx, "generations.field.link"), Value: i64(l.LinkID), Err: v.Errs["link.id"]}, v.Links) }
+						@genChoice("link_mode", generations.LinkType, l.Mode, tr(ctx, "generations.link.type"), false)
+					}
+					<h2 class="grp">{ tr(ctx, "generations.form.params") }</h2><p class="sm subtle">{ i18n.N(ctx, "generations.form.params.note", int64(len(v.V.Parsed.Params))) }</p>
+					for _, g := range v.V.Parsed.Groups {
+						<div class="gen-group">
+							@optP("rs-heading", pick(g.Heading != "", "# "+g.Heading, ""))
+							for i, it := range g.Items {
+								if c := it.Computed; c != nil {
+									<div class="field gen-computed" id={ "cf-" + c.Name }><span class="lbl">{ c.Name } <span class="subtle">· { tr(ctx, "generations.field.computed") }</span></span><div class="gen-ro"><span class="gold" id={ "cv-" + c.Name }>{ v.V.Plan.Computed[c.Name] }</span><span class="subtle">· { c.Expr }</span></div>@optP("help", pick(i > 0 || g.Heading == "", it.Description(), ""))</div>
+								} else {
+									@paramField(v.Fields[it.Param.Name], false)
+								}
+							}
+						</div>
+					}
+					<div class="form-actions"><button type="submit" class="pc-btn pc-pri" data-action="rs.generate_go">{ v.GoLabel }</button>@ui.CancelLink(ScriptHref(v.V.Script.ID))<span class="sm subtle">{ tr(ctx, "generations.form.keys") }</span></div>
+				</div>
+				<aside class="newsum" aria-labelledby="gen-sum-h">
+					<div class="stick"><h2 id="gen-sum-h">{ tr(ctx, "generations.sum.title") }</h2><div id="gen-summary">@summaryBody(v)</div></div>
+				</aside>
+			</form>
+		</div>
+	}
+}
+templ routerNameField(v genView, oob bool) {
+	<div class="field" id="router-name-field" if oob { hx-swap-oob="true" }>
+		<label for="gen-router">{ tr(ctx, "generations.field.router_name") }</label>
+		if v.RouterLock != "" {
+			<input type="hidden" name="lock.router_name" value="router"/><input id="gen-router" class="pc-inp" value={ v.RouterLock } readonly/><p class="help">{ tr(ctx, "generations.lock.router_name") }</p>
+		} else {
+			<input id="gen-router" class="pc-inp" name="router_name" value={ v.V.Form.RouterName } maxlength="60" autocomplete="off" required aria-invalid?={ v.Errs["router_name"] != "" }/>@ui.FieldErr(v.Errs["router_name"])@optP("help", pick(v.Errs["router_name"] == "", tr(ctx, "generations.field.router_name.help"), ""))
+		}
+	</div>
+}
+templ hostField(v genView, oob bool) {
+	<div class="field" id="router-host-field" if oob { hx-swap-oob="true" }><label for="gen-host">{ tr(ctx, "generations.field.router_host") }</label><input id="gen-host" class="pc-inp" name="router_host" value={ v.V.Form.Router.Host } placeholder={ v.HostPh } autocomplete="off" spellcheck="false" aria-invalid?={ v.Errs["router.host"] != "" }/>@ui.FieldErr(v.Errs["router.host"])</div>
+}
+templ genChoice(name, value, current, label string, hasSub bool) {
+	<div class="gen-choice">
+		<label class="check"><input type="radio" name={ name } value={ value } checked?={ current == value }/> { label }</label>
+		if hasSub {
+			<div class="gen-sub">{ children... }</div>
+		}
+	</div>
+}
+templ paramField(it genField, oob bool) {
+	<div class="field" id={ "pf-" + it.P.Name } if oob { hx-swap-oob="true" }>
+		<label for={ "p-" + it.P.Name } class={ templ.KV("changed", it.Changed && it.Lock == "") }>{ it.P.Name }@optSpan("subtle", pick(it.P.Annotations.Required, "· "+tr(ctx, "generations.field.required"), ""))@optSpan("subtle", pick(it.P.IsSecret(), "· "+tr(ctx, "generations.field.secret"), ""))</label>@optHidden("lock."+it.P.Name, pick(it.Lockable, it.Lock, ""))
+		if it.Lock != "" {
+			<input id={ "p-" + it.P.Name } class="pc-inp" value={ it.LockValue } readonly/><p class="help">{ it.LockNote }</p>
+		} else {
+			if len(it.P.Annotations.Choices) > 0 {
+				<select id={ "p-" + it.P.Name } class="pc-inp" name={ "p." + it.P.Name } aria-invalid?={ it.Err != "" }>
+					if !it.P.Annotations.Required || it.Value == "" {
+						<option value="" selected?={ it.Value == "" }></option>
+					}
+					for _, c := range it.P.Annotations.Choices {
+						<option value={ c } selected?={ c == it.Value }>{ c }</option>
+					}
+				</select>
+			} else {
+				<input id={ "p-" + it.P.Name } class="pc-inp" name={ "p." + it.P.Name } if it.P.IsSecret() { type="password" placeholder={ it.Placeholder } autocomplete="new-password" } else { value={ it.Value } autocomplete="off" } spellcheck="false" aria-invalid?={ it.Err != "" }/>
+			}
+			@ui.FieldErr(it.Err)@optP("help", pick(it.Err == "" && it.P.Annotations.Pattern != "", tr(ctx, "generations.field.pattern", i18n.Args{"pattern": it.P.Annotations.Pattern}), ""))
+		}
+		@optP("help", it.Desc)
+	</div>
+}
+templ summaryBody(v genView) {
+	<ol class="gen-steps">
+		for _, s := range v.Steps {
+			<li>{ s }</li>
+		}
+	</ol>
+	if len(v.Problems) > 0 {
+		<h3 class="grp">{ tr(ctx, "generations.sum.problems") }</h3>@textUL("gen-problems", "love", v.Problems)
+	} else {
+		<p class="pine">{ tr(ctx, "generations.sum.valid") }</p>
+	}
+	@textUL("warnlist", "", v.Warnings)<p class="sm subtle gen-secret-note">{ tr(ctx, v.SecretNote) }</p>
+}
+templ summaryAnswer(v genView, swap []genField, name, host bool) {
+	@summaryBody(v)
+	for _, c := range v.V.Parsed.Computed {
+		<span class="gold" id={ "cv-" + c.Name } hx-swap-oob="true">{ v.V.Plan.Computed[c.Name] }</span>
+	}
+	for _, it := range swap {
+		@paramField(it, true)
+	}
+	if name {
+		@routerNameField(v, true)
+	}
+	if host {
+		@hostField(v, true)
+	}
+}
+templ cantPage(s ui.Shell, sc scripts.Script, reason string) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, sc.ID, sc.Name, tr(ctx, "generations.form.crumb")), Title: s.Title})
+		@ui.Alert("gold", "alert") { { reason } }
+		<p class="area-body"><a href={ templ.SafeURL(ScriptHref(sc.ID)) }>{ sc.Name }</a></p>
+	}
+}
+templ staleGenBand(show bool, msg, href string, canGen bool) {
+	if show {
+		@ui.BandText("gold", msg, "") { <span class="flex1"></span>@optA(pick(canGen, href, ""), "pc-btn pc-sm", "", "", tr(ctx, "generations.band.again")) }
+	}
+}
+templ generationPage(s ui.Shell, v generationView) {
+	@ui.Layout(s) {
+		{{ againHref := GenerateHref(v.G.ScriptID) + "?from=" + i64(v.G.ID) }}
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.G.ScriptID, v.G.Script, tr(ctx, "generations.page.crumb", i18n.Args{"id": v.G.ID})), Title: v.G.RouterName, Note: v.Line}) {
+			<div class="actions"><a class="pc-btn pc-pri" href={ templ.SafeURL(GenerationHref(v.G.ID) + "/download") } download data-action="rs.gen_download" data-key="d">{ tr(ctx, "generations.page.download") }</a>@optA(pick(v.CanGenerate, againHref, ""), "pc-btn", "rs.gen_again", "a", tr(ctx, "generations.page.again"))</div>
+		}
+		@staleGenBand(v.G.LinkChanged, tr(ctx, "generations.band.link", i18n.Args{"name": v.G.LinkName}), againHref, v.CanGenerate)
+		@staleGenBand(v.G.KeyChanged, tr(ctx, "generations.band.key"), againHref, v.CanGenerate)
+		<div class="gen-cols">
+			<div class="gen-col">@fetchArea(v.Fetch)@afterFragment(v.Fetch, v.After, v.Poll, false)</div>
+			<div class="gen-col">
+				@ui.Area(tr(ctx, "generations.page.area", i18n.Args{"id": v.G.ID}), "") {
+					<dl class="kv area-body gen-kv">
+						for _, r := range v.Info {
+							<dt>{ r.Label }</dt>
+							<dd>
+								if r.Href != "" {
+									<a href={ templ.SafeURL(r.Href) }>{ r.Text }</a>
+								} else if r.Text != "" {
+									{ r.Text }
+								}
+								@optSpan(r.MetaClass, r.Meta)@optA(r.TailHref, "", r.TailAction, "", r.TailText)
+							</dd>
+						}
+					</dl>
+				}
+				@ui.Area(tr(ctx, "generations.page.values"), tr(ctx, "generations.page.values.note", i18n.Args{"version": v.G.Version})) {
+					@optP("subtle area-body", pick(len(v.Changed) == 0, tr(ctx, "generations.page.values.none"), ""))
+					for _, r := range v.Changed {
+						@valueLine(r)
+					}
+					<details class="gen-all">
+						<summary class="area-body">{ tr(ctx, "generations.page.show_all", i18n.Args{"n": len(v.G.Values)}) }</summary>
+						for _, r := range v.G.Values {
+							@valueLine(r)
+						}
+					</details>
+				}
+			</div>
+		</div>
+		@ui.Area(tr(ctx, "generations.history"), "") {
+			@optP("subtle area-body", pick(len(v.History) == 0, tr(ctx, "generations.history.none"), ""))
+			for _, r := range v.History {
+				<div class="row gen-hist"><span>{ r.Created }</span><span class="subtle">{ r.Expires }</span><span class={ r.Class }>{ r.State }</span></div>
+			}
+		}
+		@ui.ActivityArea(tr(ctx, "scripts.area.activity"), tr(ctx, "scripts.activity.none"), "/activity?subject=generation:"+i64(v.G.ID), tr(ctx, "scripts.activity.all"), v.Activity)
+	}
+}
+templ valueLine(r generations.Value) {
+	<div class="row gen-val">
+		<span class={ "bold", templ.KV("rose", r.Changed) }>{ r.Name }</span>
+		<span class="gen-v">
+			if r.Secret {
+				<span class="muted">•••</span><span class="subtle">· { tr(ctx, "generations.field.secret") }</span>
+			} else {
+				<span class="gold">{ r.Value }</span>
+			}
+			@optSpan("subtle", pick(r.Source != "", "· "+tr(ctx, "generations.source."+r.Source), ""))
+		</span>
+	</div>
+}
+templ changesPage(s ui.Shell, g generations.Generation, summary string, split, same bool, diff ui.DiffView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: []ui.Crumb{{Label: tr(ctx, "rscripts.title"), Href: ListPath}, {Label: g.Script, Href: ScriptHref(g.ScriptID)}, {Label: tr(ctx, "generations.page.crumb", i18n.Args{"id": g.ID}), Href: GenerationHref(g.ID)}}, Title: s.Title, Note: summary + " · " + tr(ctx, "generations.changes.masked")})
+		@ui.DiffToggle(GenerationHref(g.ID)+"/changes", GenerationHref(g.ID)+"/changes?view=split", tr(ctx, "scripts.diff.unified"), tr(ctx, "scripts.diff.split"), split)@diffBody(same, diff)
+	}
+}
+templ fetchArea(v fetchView) {
+	<section class="area" aria-label={ tr(ctx, "generations.fetch") } id="fetch-url-area">
+		<div class="pc-title"><h2>{ tr(ctx, "generations.fetch") }</h2><span class="note">{ tr(ctx, "generations.fetch.once") }</span><span class="flex1"></span></div>
+		<div class="area-body gen-fetch">
+			@fetchStateLine(v, false)
+			if v.Live {
+				@fetchURLBox(v)
+			} else {
+				@optP("subtle", pick(!v.Expired, tr(ctx, "generations.fetch.what"), ""))
+			}
+			if v.CanChange {
+				<div class="btns">@ui.ActionButton(pick(v.Live, ui.Action{ID: "rs.fetch_new", Label: "generations.fetch.new", Method: "POST", Small: true, Href: GenerationHref(v.GID) + "/fetch-url", Confirm: &ui.Confirm{Strength: 1, Title: tr(ctx, "generations.fetch.new.title"), Body: tr(ctx, "generations.fetch.new.body")}}, ui.Action{ID: "rs.fetch_create", Label: "generations.fetch.create", Method: "POST", Href: GenerationHref(v.GID) + "/fetch-url", Kind: ui.Primary}))</div>
+			}
+		</div>
+	</section>
+}
+templ fetchStateLine(v fetchView, oob bool) {
+	<p id="fetch-url-state" class={ "gen-fstate", v.StateClass } if oob { hx-swap-oob="true" }>{ v.State }</p>
+}
+templ fetchURLBox(v fetchView) {
+	<div id="fetch-url" class="gen-fetchbox">
+		if v.Live {
+			@ui.SecretURL(ui.SecretURLView{ID: "fetch-url-field", Target: "#fetch-url", Full: v.URL, Masked: v.Masked, Revealed: v.Revealed, RevealHref: GenerationHref(v.GID) + "/fetch-url/reveal", HideHref: GenerationHref(v.GID) + "/fetch-url/reveal?hide=1", RevealAction: "rs.fetch_reveal", RevealLabel: tr(ctx, "generations.fetch.reveal"), HideLabel: tr(ctx, "generations.fetch.hide"), CopyLabel: tr(ctx, "generations.fetch.copy")})
+			<p class="subtle">{ tr(ctx, "generations.fetch.note") }</p>
+			<ol class="gen-cmds"><li><code>{ pick(v.Revealed, v.Fetch, v.MFetch) }</code><button type="button" class="pc-btn pc-sm" data-copy={ v.Fetch }>{ tr(ctx, "generations.fetch.copy") }</button></li><li><code>{ v.Import }</code><button type="button" class="pc-btn pc-sm" data-copy={ v.Import }>{ tr(ctx, "generations.fetch.copy") }</button></li></ol>
+			<div class="btns"><button type="button" class="pc-btn pc-pri" data-copy={ v.Both } data-action="rs.fetch_copy_both" data-key="y">{ tr(ctx, "generations.fetch.copy_both") }</button></div>
+		}
+	</div>
+}
+templ afterFragment(state fetchView, items []afterItem, poll, oob bool) {
+	<section class="area" id="after-import" aria-label={ tr(ctx, "generations.after") } if poll { hx-get={ GenerationHref(state.GID) + "/after" } hx-trigger="every 10s" hx-swap="outerHTML" }>
+		<div class="pc-title"><h2>{ tr(ctx, "generations.after") }</h2><span class="flex1"></span></div>
+		<ol class="gen-after area-body">
+			for _, it := range items {
+				<li>
+					<span class="bold">{ it.Title }</span>
+					if it.Code != "" {
+						<pre class="gen-key">{ it.Code }</pre><span><button type="button" class="pc-btn pc-sm" data-copy={ it.Code }>{ tr(ctx, "generations.fetch.copy") }</button></span>
+					} else if it.Href != "" {
+						<a href={ templ.SafeURL(it.Href) } class={ it.Class }>{ it.Text }</a>
+					} else {
+						<span class={ it.Class }>{ it.Text }</span>
+					}
+					@optSpan("subtle sm", it.Note)
+				</li>
+			}
+		</ol>
+	</section>
+	if oob {
+		@fetchStateLine(state, true)
+	}
+}

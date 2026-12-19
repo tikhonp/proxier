@@ -30,19 +30,14 @@ type Name struct {
 func Valid(d string) bool          { return len(d) <= 253 && nameRe.MatchString(d) }
 func Covers(suffix, n string) bool { return n == suffix || strings.HasSuffix(n, "."+suffix) }
 
-func Parents(n string) []string {
-	var out []string
-	for {
-		i := strings.IndexByte(n, '.')
-		if i < 0 {
-			return out
-		}
-		n = n[i+1:]
-		if !strings.Contains(n, ".") {
+func Parents(n string) (out []string) {
+	for i := strings.IndexByte(n, '.'); i >= 0; i = strings.IndexByte(n, '.') {
+		if n = n[i+1:]; !strings.Contains(n, ".") {
 			return out
 		}
 		out = append(out, n)
 	}
+	return out
 }
 
 func Registrable(host string) (string, error) {
@@ -53,11 +48,10 @@ func Unicode(d string) string {
 	if !strings.HasPrefix(d, "xn--") && !strings.Contains(d, ".xn--") {
 		return ""
 	}
-	u, err := idna.Display.ToUnicode(d)
-	if err != nil || u == d {
-		return ""
+	if u, err := idna.Display.ToUnicode(d); err == nil && u != d {
+		return u
 	}
-	return u
+	return ""
 }
 
 func Normalise(s string) (Name, error) {
@@ -65,8 +59,7 @@ func Normalise(s string) (Name, error) {
 	if i := strings.IndexByte(s, '#'); i >= 0 && !strings.Contains(s[:i], "://") {
 		s = strings.TrimSpace(s[:i])
 	}
-	s = strings.ToLower(s)
-	if s == "" {
+	if s = strings.ToLower(s); s == "" {
 		return Name{}, ErrEmpty
 	}
 	for _, p := range []string{"regexp:", "keyword:", "include:"} {
@@ -87,23 +80,19 @@ func Normalise(s string) (Name, error) {
 	if rest, ok := strings.CutPrefix(host, "*."); ok {
 		host, n.Exact = rest, false
 	}
-	host = strings.TrimSuffix(host, ".")
-	if host == "" {
+	if host = strings.TrimSuffix(host, "."); host == "" {
 		return Name{}, ErrEmpty
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		return Name{}, ErrIP
 	}
 	n.Domain = host
-	for i := 0; i < len(host); i++ {
-		if host[i] >= utf8.RuneSelf {
-			a, err := idna.Lookup.ToASCII(host)
-			if err != nil {
-				return Name{}, ErrInvalid
-			}
-			n.Domain, n.Unicode = a, host
-			break
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) {
+		a, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return Name{}, ErrInvalid
 		}
+		n.Domain, n.Unicode = a, host
 	}
 	if !Valid(n.Domain) {
 		return Name{}, ErrInvalid
@@ -135,20 +124,8 @@ func hostOf(s string) (string, error) {
 	if _, err := netip.ParseAddr(s); err == nil {
 		return "", ErrIP
 	}
-	if i := strings.LastIndexByte(s, ':'); i >= 0 && digits(s[i+1:]) {
+	if i := strings.LastIndexByte(s, ':'); i >= 0 && i+1 < len(s) && !strings.ContainsFunc(s[i+1:], func(r rune) bool { return r < '0' || r > '9' }) {
 		s = s[:i]
 	}
 	return s, nil
-}
-
-func digits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }

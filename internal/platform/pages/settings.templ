@@ -1,0 +1,338 @@
+package pages
+
+import (
+	"context"
+
+	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/auth"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/obs"
+	"github.com/tikhonp/proxier/internal/platform/settings"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+func langOptions(ctx context.Context) []ui.FilterOption {
+	opts := make([]ui.FilterOption, len(i18n.Langs))
+	for i, l := range i18n.Langs {
+		opts[i] = ui.FilterOption{Value: string(l), Label: i18n.T(ctx, "ui.language."+string(l))}
+	}
+	return opts
+}
+
+func accessLabel(ctx context.Context, g access.Grant) string {
+	return i18n.T(ctx, "access.preset."+or(string(access.PresetOf(g)), "custom"))
+}
+
+templ generalPage(s ui.Shell, pages []ui.SettingsPage, sec settings.Section, vals []settings.Value, errs settings.FieldErrors, saved bool, baseURL string, langSaved bool) {
+	@setPage(s, pages, "general", i18n.T(ctx, "settings.general"), i18n.T(ctx, "settings.general.note")) {
+		@ui.SavedAlert(saved, i18n.T(ctx, "ui.saved"))
+		<dl class="kv gen-info">
+			<dt>{ i18n.T(ctx, "settings.base_url") }</dt><dd><span class="v">{ baseURL }</span><span class="sm muted">{ i18n.T(ctx, "settings.base_url.help") }</span></dd>
+			<dt>{ i18n.T(ctx, "settings.version") }</dt><dd><span class="v">{ obs.AppVersion }</span><span class="sm muted">{ i18n.T(ctx, "settings.version.help") }</span></dd>
+		</dl>
+		if s.Grant.Can(access.Settings, access.LevelManage) {
+			@ui.SettingsForm(sec, vals, errs, "/settings/general")
+		}
+		@setSection("lang-h", i18n.T(ctx, "ui.language"), "") {
+			@ui.PostForm("/settings/general/language", "form") {
+				@ui.OptAlert("pine", "status", pick(langSaved, i18n.T(ctx, "ui.saved"), ""))
+				@ui.SelectField(ui.FieldView{ID: "f-lang", Name: "lang", Label: i18n.T(ctx, "settings.language.label"), Value: string(s.Lang), Help: i18n.T(ctx, "settings.language.help")}, langOptions(ctx))
+				@ui.FormActions(i18n.T(ctx, "ui.save"), "", "", ui.Primary)
+			}
+		}
+	}
+}
+
+templ securityPage(s ui.Shell, pages []ui.SettingsPage, v securityView) {
+	@setPage(s, pages, "security", i18n.T(ctx, "settings.security"), i18n.T(ctx, "settings.security.note")) {
+		if v.PasskeysOn {
+			@passkeysSection(v)
+		}
+		@totpSection(v)
+		@setSection("pw-h", i18n.T(ctx, "settings.password"), "") {
+			@ui.PostForm("/settings/security/password", "form") {
+				@ui.OptAlert("pine", "status", pick(v.PasswordDone, i18n.T(ctx, "settings.password.done"), ""))
+				@ui.OptAlert("love", "alert", pick(v.PasswordErr != "", tr(ctx, v.PasswordErr, ""), ""))
+				@ui.TextField(pwField("pw-old", "old", i18n.T(ctx, "settings.password.current"), "current-password"))
+				<div class="field">
+					<label for="pw-new" class="lbl">{ i18n.T(ctx, "settings.password.new") }</label>
+					<input id="pw-new" name="new" type="password" class="pc-inp" autocomplete="new-password" minlength="12" required/>
+					<div class="help">{ i18n.T(ctx, "settings.password.help") }</div>
+				</div>
+				@ui.TextField(pwField("pw-again", "again", i18n.T(ctx, "settings.password.again"), "new-password"))
+				@ui.FormActions(i18n.T(ctx, "settings.password.change"), "", "", ui.Primary)
+			}
+		}
+		<section class="set-section" aria-labelledby="ss-h">
+			@titleRow("ss-h", i18n.T(ctx, "settings.sessions"), i18n.N(ctx, "settings.sessions.count", int64(len(v.Sessions)))) {
+				@ui.ActionButton(ui.Action{ID: "auth.sign_out_everywhere", Label: "settings.sessions.sign_out_everywhere", Method: "POST", Href: "/settings/security/sessions/sign-out-everywhere", Kind: ui.Danger, Small: true,
+					Confirm: cfm(2, i18n.T(ctx, "settings.sessions.sign_out_everywhere"), i18n.N(ctx, "settings.sessions.everywhere_body", int64(len(v.Sessions))), "")})
+			}
+			<div class="sess-list" id="sessions">
+				for _, ss := range v.Sessions {
+					<div class="row sess" data-row={ i64(ss.ID) }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span><span class="bold">{ auth.BrowserName(ss.UserAgent) }</span>@optSpan("subtle", pick(ss.ID == v.Current, " · "+i18n.T(ctx, "settings.sessions.this"), ""))</span>
+						<span class="subtle">{ ss.LastIP } · { i18n.T(ctx, "settings.sessions.last_seen") + " " }@ui.Time(ss.LastSeenAt.Time)</span>
+						<span class="subtle">{ i18n.T(ctx, "settings.sessions.created") + " " }@ui.Time(ss.CreatedAt.Time)</span>
+						@ui.ActionButton(ui.Action{ID: "auth.sign_out." + i64(ss.ID), Label: "auth.sign_out", Method: "POST", Href: "/settings/security/sessions/" + i64(ss.ID) + "/sign-out", Small: true})
+					</div>
+				}
+			</div>
+			if len(v.Ended) > 0 {
+				<div class="pc-title"><h2>{ i18n.T(ctx, "settings.sessions.ended") }</h2></div>
+				for _, ss := range v.Ended {
+					<div class="row sess subtle"><span>{ auth.BrowserName(ss.UserAgent) }</span><span>{ ss.LastIP }</span><span>@ui.Time(ss.EndedAt.Time)</span><span>{ i18n.T(ctx, "settings.end."+ss.EndReason) }</span></div>
+				}
+			}
+		</section>
+		if s.Grant.Can(access.Settings, access.LevelManage) {
+			@setSection("lo-h", i18n.T(ctx, "settings.lockout"), "") {
+				@ui.SavedAlert(v.LockoutSaved, i18n.T(ctx, "ui.saved"))
+				@ui.SettingsForm(v.Section, v.Values, v.LockoutErrs, "/settings/security/lockout")
+			}
+		}
+	}
+}
+
+templ passkeysSection(v securityView) {
+	@setSection("pk-h", i18n.T(ctx, "settings.passkeys"), i18n.N(ctx, "settings.passkeys.count", int64(len(v.Passkeys)))) {
+		<div class="form">
+			<p class="help">{ i18n.T(ctx, "settings.passkeys.note") }</p>
+			@ui.OptAlert("pine", "status", pick(v.PasskeyDone != "", tr(ctx, "settings.passkeys."+v.PasskeyDone, ""), ""))
+			@ui.OptAlert("love", "alert", pick(v.PasskeyErr != "", tr(ctx, v.PasskeyErr, ""), ""))
+		</div>
+		if len(v.Passkeys) > 0 {
+			<div class="sess-list" id="passkeys">
+				for _, pk := range v.Passkeys {
+					<div class="row pk" data-row={ "pk-" + i64(pk.ID) }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span><span class="bold">{ pk.Name }</span>@optSpan("subtle", pick(pk.Synced, " · "+i18n.T(ctx, "settings.passkeys.synced"), ""))</span>
+						<span class="subtle">{ i18n.T(ctx, "settings.passkeys.added_at") + " " }@ui.Time(pk.CreatedAt.Time)</span>
+						<span class="subtle">
+							if pk.LastUsedAt.IsZero() {
+								{ i18n.T(ctx, "settings.passkeys.never_used") }
+							} else {
+								{ i18n.T(ctx, "settings.passkeys.last_used") + " " }@ui.Time(pk.LastUsedAt.Time)
+							}
+						</span>
+						@ui.PWConfirm("/settings/security/passkeys/"+i64(pk.ID)+"/remove", i18n.T(ctx, "settings.passkeys.remove"), i18n.T(ctx, "settings.password.current"), i18n.T(ctx, "settings.passkeys.remove_confirm"), "pk-pw-"+i64(pk.ID), false, true)
+					</div>
+				}
+			</div>
+		}
+		<form method="post" action="/settings/security/passkeys/options" class="form" data-passkey-add data-failed={ i18n.T(ctx, "auth.passkey.failed") } data-exists={ i18n.T(ctx, "settings.passkeys.exists") } data-closed={ i18n.T(ctx, "settings.passkeys.closed") }>
+			@ui.CSRFInput()
+			<div class="field"><label for="pk-name" class="lbl">{ i18n.T(ctx, "settings.passkeys.name") }</label><input id="pk-name" name="name" class="pc-inp" maxlength="64" placeholder={ i18n.T(ctx, "settings.passkeys.name_hint") } required/></div>
+			@ui.TextField(pwField("pk-pw", "password", i18n.T(ctx, "settings.password.current"), "current-password"))
+			<div class="form-actions">
+				<button type="submit" class="pc-btn pc-pri" disabled>{ i18n.T(ctx, "settings.passkeys.add") }</button>
+				<span class="help" data-passkey-unsupported>{ i18n.T(ctx, "settings.passkeys.unsupported") }</span>
+			</div>
+		</form>
+		<script src={ ui.Asset("js/passkey.js") } defer></script>
+	}
+}
+
+templ totpPasswordForm(action, noteKey, id, btnKey string, kind ui.ActionKind) {
+	@ui.PostForm(action, "form") {
+		<p class="help">{ i18n.T(ctx, noteKey) }</p>
+		@ui.TextField(pwField(id, "password", i18n.T(ctx, "settings.password.current"), "current-password"))
+		@ui.FormActions(i18n.T(ctx, btnKey), "", "", kind)
+	}
+}
+
+templ totpSection(v securityView) {
+	<section class="set-section" aria-labelledby="totp-h">
+		<div class="pc-title">
+			<h2 id="totp-h">{ i18n.T(ctx, "settings.totp") }</h2>
+			<span class="note"><span class={ "st", pick(v.TOTPOn, "st-ok", "st-off") } aria-hidden="true"></span> { i18n.T(ctx, pick(v.TOTPOn, "settings.totp.on", "settings.totp.off")) }</span>
+		</div>
+		if v.TOTPDone != "" || v.TOTPErr != "" {
+			<div class="form">
+				@ui.OptAlert("pine", "status", pick(v.TOTPDone != "", tr(ctx, "settings.totp.done_"+v.TOTPDone, ""), ""))
+				@ui.OptAlert("love", "alert", pick(v.TOTPErr != "", tr(ctx, v.TOTPErr, ""), ""))
+			</div>
+		}
+		switch {
+			case v.TOTPOn:
+				@totpPasswordForm("/settings/security/totp/disable", "settings.totp.on_note", "totp-off-pw", "settings.totp.turn_off", ui.Danger)
+			case v.TOTPSetup != nil:
+				@ui.PostForm("/settings/security/totp/enable", "form totp-setup") {
+					<input type="hidden" name="token" value={ v.TOTPSetup.Token }/>
+					<p class="help">{ i18n.T(ctx, "settings.totp.scan") }</p>
+					<div class="qrslot">@ui.QR(v.TOTPSetup.URI, i18n.T(ctx, "settings.totp.qr"))<div class="help">{ i18n.T(ctx, "settings.totp.manual") } <code class="totp-secret">{ v.TOTPSetup.Secret }</code></div></div>
+					<div class="field"><label for="totp-code" class="lbl">{ i18n.T(ctx, "auth.code") }</label><input id="totp-code" name="code" class="pc-inp code-inp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" required autofocus/></div>
+					@ui.FormActions(i18n.T(ctx, "settings.totp.turn_on"), "", "/settings/security", ui.Primary)
+				}
+			default:
+				@totpPasswordForm("/settings/security/totp/setup", "settings.totp.off_note", "totp-pw", "settings.totp.set_up", ui.Ordinary)
+		}
+	</section>
+}
+
+// ---- Members ---------------------------------------------------------------
+
+templ memberRowItem(m memberRow, removed bool) {
+	<div class={ "row mem pc-row", templ.KV("subtle", removed) } data-row={ "m-" + i64(m.ID) } data-href={ memberHref(m.ID) } if !removed { data-page-keys="x" }>
+		<span class="caret" aria-hidden="true">›</span>
+		if removed {
+			<a href={ templ.SafeURL(memberHref(m.ID)) } title={ m.Username }>{ m.Username }</a>
+			<span>—</span>
+		} else {
+			<span><a href={ templ.SafeURL(memberHref(m.ID)) } class="bold" title={ m.Username }>{ m.Username }</a>@optSpan("subtle", pick(m.Me, " · "+i18n.T(ctx, "members.you"), ""))</span>
+			<span title={ m.Grant.String() }>{ accessLabel(ctx, m.Grant) }</span>
+		}
+		@memberState(m.RosterEntry)
+		<span class={ templ.KV("subtle", !removed) }>@ui.Time(m.CreatedAt.Time)</span>
+	</div>
+}
+
+templ membersPage(s ui.Shell, pages []ui.SettingsPage, in, removed []memberRow, justRemoved string) {
+	@setPage(s, pages, "members", i18n.T(ctx, "settings.members"), i18n.T(ctx, "members.note")) {
+		<div class="form">
+			@ui.OptAlert("pine", "status", pick(justRemoved != "", i18n.T(ctx, "members.removed_done", i18n.Args{"name": justRemoved}), ""))
+			<div>@ui.ActionButton(ui.Action{ID: "members.new", Label: "members.new", Method: "GET", Href: "/settings/members/new", Kind: ui.Primary, Key: "n"})</div>
+		</div>
+		<div class="tbl">
+			@ui.ColHead("mem", i18n.T(ctx, "members.col.username"), i18n.T(ctx, "members.col.access"), i18n.T(ctx, "members.col.state"), i18n.T(ctx, "members.col.added"))
+			for _, m := range in {
+				@memberRowItem(m, false)
+			}
+		</div>
+		if len(removed) > 0 {
+			<div class="pc-title"><h2>{ i18n.T(ctx, "members.removed") }</h2></div>
+			<div class="tbl">
+				for _, m := range removed {
+					@memberRowItem(m, true)
+				}
+			</div>
+		}
+	}
+}
+
+templ memberState(m auth.RosterEntry) {
+	<span class="col">
+		switch {
+			case m.Removed():
+				@ui.Status("gone", i18n.T(ctx, "members.state.removed"))
+				<span class="sm subtle">@ui.Time(m.RemovedAt.Time)</span>
+			case !m.SetUp():
+				@ui.Status("running", i18n.T(ctx, "members.state.waiting"))
+				if !m.SetupExpires.IsZero() {
+					<span class="sm subtle">{ i18n.T(ctx, "members.link_until") + " " }@ui.Time(m.SetupExpires.Time)</span>
+				}
+			default:
+				@ui.Status("ok", i18n.T(ctx, "members.state.in"))
+		}
+	</span>
+}
+
+templ memberNewPage(s ui.Shell, pages []ui.SettingsPage, v memberNewView) {
+	@ui.SettingsLayout(s, pages, "members") {
+		<div class="set-head">
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "settings.members"), Href: "/settings/members"}, ui.Crumb{Label: i18n.T(ctx, "members.new")})
+			<h2>{ i18n.T(ctx, "members.new") }</h2>
+			<p class="subtle">{ i18n.T(ctx, "members.new.note") }</p>
+		</div>
+		@ui.PostForm("/settings/members", "form") {
+			@ui.OptAlert("love", "alert", pick(v.Err != "", tr(ctx, v.Err, ""), ""))
+			<div class="field">
+				<label for="m-username">{ i18n.T(ctx, "auth.username") }</label>
+				<input id="m-username" name="username" class="pc-inp" value={ v.Username } maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus aria-invalid?={ v.Err == "members.err.taken" || v.Err == "members.err.username" }/>
+				<div class="help">{ i18n.T(ctx, "members.username.help") }</div>
+			</div>
+			@accessFields(v.Access)
+			<div class="field">
+				<label for="m-pw">{ i18n.T(ctx, "settings.password.current") }</label>
+				<input id="m-pw" name="password" type="password" class="pc-inp" autocomplete="current-password" required aria-invalid?={ v.Err == "members.err.password" }/>
+				<div class="help">{ i18n.T(ctx, "members.password.help") }</div>
+			</div>
+			@ui.FormActions(i18n.T(ctx, "members.add"), "", "/settings/members", ui.Primary)
+		}
+	}
+}
+
+templ accessFields(f accessForm) {
+	<fieldset class="access" disabled?={ f.Disabled }>
+		<legend class="lbl">{ i18n.T(ctx, "members.access") }</legend>
+		if !f.Disabled {
+			<div class="presets">
+				for _, p := range access.Presets() {
+					<button type="button" class="pc-btn pc-sm" data-preset={ p.Grant().String() } disabled?={ len(access.Overreach(f.Mine, f.From, p.Grant())) > 0 }>{ i18n.T(ctx, "access.preset."+string(p)) }</button>
+				}
+			</div>
+		}
+		for _, a := range access.Areas() {
+			<div class="field access-row">
+				<label for={ "lv-" + string(a) }>{ i18n.T(ctx, "access.area."+string(a)) }</label>
+				<select id={ "lv-" + string(a) } name={ "level." + string(a) } class="pc-inp" aria-invalid?={ f.Errs[a] }>
+					for _, l := range a.Levels() {
+						<option value={ string(l) } selected?={ f.Grant.Level(a) == l } disabled?={ len(access.Overreach(f.Mine, f.From, f.From.With(a, l))) > 0 }>{ i18n.T(ctx, "access.level."+string(l)) }</option>
+					}
+				</select>
+				<div class="help">{ i18n.T(ctx, "members.area."+string(a)) }</div>
+			</div>
+		}
+	</fieldset>
+}
+
+templ memberPage(s ui.Shell, pages []ui.SettingsPage, v memberView) {
+	@ui.SettingsLayout(s, pages, "members") {
+		<div class="set-head">
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "settings.members"), Href: "/settings/members"}, ui.Crumb{Label: v.M.Username})
+			<div class="jobtitle"><h2>{ v.M.Username }</h2>@memberState(v.M)</div>
+			<p class="subtle">{ i18n.T(ctx, "members.added_by", i18n.Args{"by": v.CreatedBy}) + " " }@ui.Time(v.M.CreatedAt.Time)</p>
+		</div>
+		if v.Err != "" {
+			<div class="form">@ui.OptAlert("love", "alert", i18n.T(ctx, v.Err))</div>
+		}
+		if !v.M.Removed() && !v.M.SetUp() {
+			@setupSection(v)
+		}
+		@setSection("acc-h", i18n.T(ctx, "members.access"), "") {
+			@ui.PostForm(memberHref(v.M.ID)+"/access", "form") {
+				@ui.OptAlert("pine", "status", pick(v.Done == "access", i18n.T(ctx, "ui.saved"), ""))
+				@optP("help", pick(v.M.Removed(), i18n.T(ctx, "members.access.removed"), pick(v.Me, i18n.T(ctx, "members.access.own"), "")))
+				@accessFields(v.Access)
+				if !v.Access.Disabled {
+					@ui.FormActions(i18n.T(ctx, "ui.save"), "", "", ui.Primary)
+				}
+			}
+		}
+		if !v.M.Removed() {
+			@setSection("rm-h", i18n.T(ctx, "members.remove"), "") {
+				<div class="form">
+					<p class="help">{ i18n.T(ctx, "members.remove.note") }</p>
+					<div>
+						@ui.ActionButton(ui.Action{ID: "members.remove", Label: "members.remove", Method: "POST", Href: memberHref(v.M.ID) + "/remove", Kind: ui.Danger, Key: "x",
+							Confirm: cfm(2, i18n.T(ctx, "members.remove.title", i18n.Args{"name": v.M.Username}), i18n.T(ctx, "members.remove.body"), "",
+								i18n.T(ctx, "members.remove.sessions"), i18n.T(ctx, "members.remove.ways"), i18n.T(ctx, "members.remove.history"))})
+					</div>
+				</div>
+			}
+		}
+	}
+}
+
+templ setupSection(v memberView) {
+	@setSection("link-h", i18n.T(ctx, "members.link"), "") {
+		<div class="form">
+			@ui.OptAlert("pine", "status", pick(v.Added, i18n.T(ctx, "members.added", i18n.Args{"name": v.M.Username}), ""))
+			@ui.OptAlert("pine", "status", pick(v.Done == "link", i18n.T(ctx, "members.link.new_done"), ""))
+			if v.SetupURL != "" {
+				<div class="area-body stacked">
+					<div class="urlfield">
+						<code class={ templ.KV("masked", !v.Added && v.Done != "link") }>@ui.URLText(pick(v.Added || v.Done == "link", v.SetupURL, maskSetupURL(v.SetupURL)))</code>
+						<span class="url-btns"><button type="button" class="pc-btn pc-sm pc-pri" data-copy={ v.SetupURL } data-action="members.link.copy" data-key="y">{ i18n.T(ctx, "members.link.copy") }</button></span>
+					</div>
+					<p class="sm subtle">{ i18n.T(ctx, "members.link.note") + " " }@ui.Time(v.Expires.Time)</p>
+				</div>
+			} else {
+				@ui.OptAlert("gold", "status", i18n.T(ctx, "members.link.ran_out"))
+			}
+			@ui.OptAlert("love", "alert", pick(v.LinkErr != "", tr(ctx, v.LinkErr, ""), ""))
+			@ui.PWConfirm(memberHref(v.M.ID)+"/setup-link", i18n.T(ctx, "members.link.new"), i18n.T(ctx, "settings.password.current"), i18n.T(ctx, "members.link.new_confirm"), "link-pw", v.LinkErr != "" || v.SetupURL == "", false)
+		</div>
+	}
+}

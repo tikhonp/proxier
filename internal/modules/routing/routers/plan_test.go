@@ -12,22 +12,18 @@ import (
 func sfx(names ...string) []routeros.Entry {
 	return store.Map(names, func(x string) routeros.Entry { return routeros.Entry{Name: x} })
 }
-
 func fakeState(tags map[string][]routeros.Entry) State {
 	var dns []routeros.DNSEntry
-	var list []routeros.ListEntry
+	list := []routeros.ListEntry{{Comment: "mtvpn:doh", Address: "dns.google"}, {Comment: "telegram-cidr", Address: "91.108.4.0/22"}}
 	for tag, es := range tags {
 		for _, e := range es {
 			dns = append(dns, routeros.DNSEntry{Comment: tag, Name: e.Name, Type: "FWD", ForwardTo: routeros.Defaults.Forwarder, Subdomain: !e.Exact})
 			list = append(list, routeros.ListEntry{Comment: tag, Address: e.Name})
 		}
 	}
-	list = append(list, routeros.ListEntry{Comment: "mtvpn:doh", Address: "dns.google"}, routeros.ListEntry{Comment: "telegram-cidr", Address: "91.108.4.0/22"})
 	return Interpret(dns, list, routeros.Defaults, time.Now())
 }
-
 func appHash(e []routeros.Entry) Applied { return Applied{Hash: routeros.EntriesHash(e)} }
-
 func byTag(plan []TagPlan) map[string]TagPlan {
 	m := make(map[string]TagPlan, len(plan))
 	for _, p := range plan {
@@ -74,7 +70,6 @@ func TestPlanMatchesAndOrder(t *testing.T) {
 		t.Fatalf("blocks: %v", blocks)
 	}
 
-	// Strict Matches + push order.
 	mWant := []routeros.Entry{{Name: "a.com"}, {Name: "api.b.com", Exact: true}}
 	good := func() *TagState {
 		return &TagState{

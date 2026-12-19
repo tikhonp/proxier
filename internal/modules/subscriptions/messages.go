@@ -161,7 +161,6 @@ var messages = i18n.Messages{
 	"links.filter.alerts":                           {EN: "With alerts", RU: "С тревогой"},
 	"links.line.alerts":                             {EN: "{n} with an alert|{n} with an alert", RU: "{n} с тревогой|{n} с тревогой|{n} с тревогой"},
 	"links.dash.expiring":                           {EN: "expiring", RU: "истекает"},
-	"links.dash.all":                                {EN: "Links →", RU: "Ссылки →"},
 	"links.status.active":                           {EN: "active", RU: "активна"},
 	"links.status.disabled":                         {EN: "disabled", RU: "отключена"},
 	"links.status.expired":                          {EN: "expired", RU: "истекла"},

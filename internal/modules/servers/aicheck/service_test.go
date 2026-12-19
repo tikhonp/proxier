@@ -58,11 +58,10 @@ func newFixture(t *testing.T) *fixture {
 	f.setting(conf.AIEnabled, "true")
 	f.write(func(tx *sqlx.Tx) error {
 		var err error
-		f.id, err = store.InsertServer(t.Context(), tx, store.NewServer{
+		if f.id, err = store.InsertServer(t.Context(), tx, store.NewServer{
 			Country: "NL", Number: 1, Name: "nl-1", IP: "8.8.8.8", SSHPort: 22,
 			ManagementHostname: "nl-1.example.test", ProxyHostname: "nl-1.example.test", TemplateID: 1, TemplateVersion: 1, Params: "{}",
-		}, db.At(f.now), nil)
-		if err != nil {
+		}, db.At(f.now), nil); err != nil {
 			return err
 		}
 		if err := store.MarkActive(t.Context(), tx, f.id, 1, db.At(f.now)); err != nil {
@@ -95,9 +94,7 @@ func newFixture(t *testing.T) *fixture {
 	m.AI.TraceURLs = map[string]string{"claude": "http://claude.test/cdn-cgi/trace", "chatgpt": "http://chatgpt.test/cdn-cgi/trace"}
 	m.AI.APIURL = "http://api.test/"
 	m.AI.Dial = func(ctx context.Context, e endpoint.Endpoint) (proxy.DialFunc, io.Closer, error) {
-		if e.Credential != e.Key+"-credential" {
-			t.Errorf("wrong credential for %s", e.Key)
-		}
+		f.ok(e.Credential == e.Key+"-credential", "wrong credential for %s", e.Key)
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if !strings.HasSuffix(addr, ".test:80") {
 				return nil, fmt.Errorf("unexpected destination %s", addr)
@@ -107,9 +104,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	m.AI.HTTP = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		f.apiCalls++
-		if r.URL.Host != "ip.net.coffee" || !strings.HasPrefix(r.URL.Path, "/api/iprisk/") {
-			t.Fatalf("unexpected request %s", r.URL)
-		}
+		f.ok(r.URL.Host == "ip.net.coffee" && strings.HasPrefix(r.URL.Path, "/api/iprisk/"), "unexpected %s", r.URL)
 		ip := strings.TrimPrefix(r.URL.Path, "/api/iprisk/")
 		status, body := 200, `{"ip":"`+ip+`","trust_score":85,"countryCode":"nl","is_vpn":null,"is_datacenter":true}`
 		if f.response != nil {
@@ -120,35 +115,46 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
+func (f *fixture) ok(cond bool, msg string, args ...any) {
+	f.t.Helper()
+	if !cond {
+		f.t.Fatalf(msg, args...)
+	}
+}
 func (f *fixture) write(fn func(*sqlx.Tx) error) {
 	f.t.Helper()
-	if err := f.site.App.DB.Write(f.t.Context(), fn); err != nil {
-		f.t.Fatal(err)
-	}
+	f.ok(f.site.App.DB.Write(f.t.Context(), fn) == nil, "write")
 }
 func (f *fixture) setting(k, v string) {
 	f.t.Helper()
-	if err := f.site.App.Settings.Set(f.t.Context(), "member:1", "servers", map[string]string{k: v}); err != nil {
-		f.t.Fatal(err)
-	}
+	f.ok(f.site.App.Settings.Set(f.t.Context(), "member:1", "servers", map[string]string{k: v}) == nil, "set %s", k)
 }
 func (f *fixture) check() {
 	f.t.Helper()
-	if err := f.m.AI.Check(f.t.Context(), f.id, "member:1"); err != nil {
-		f.t.Fatal(err)
-	}
+	f.ok(f.m.AI.Check(f.t.Context(), f.id, "member:1") == nil, "check")
 }
 func (f *fixture) scores() map[string]map[string]float64 {
-	f.t.Helper()
 	r, err := f.m.AI.Scores(f.t.Context(), f.id)
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	f.ok(err == nil, "%v", err)
+	return r
+}
+func (f *fixture) read() []aicheck.Snapshot {
+	r, err := f.m.AI.Read(f.t.Context(), f.id)
+	f.ok(err == nil, "%v", err)
 	return r
 }
 func (f *fixture) changeIP(key, ip string) { f.mu.Lock(); f.ips[key] = ip; f.mu.Unlock() }
+func (f *fixture) reset() {
+	for _, q := range []string{`DELETE FROM servers_ai_results`, `DELETE FROM servers_ai_cache`, `DELETE FROM servers_ai_backoff`, `DELETE FROM events WHERE type LIKE 'server.ai_%'`} {
+		f.site.Exec(q)
+	}
+	f.mu.Lock()
+	f.ips, f.traceFail, f.apiCalls, f.response = map[string]string{"main": "8.8.8.8", "extra": "1.1.1.1"}, false, 0, nil
+	f.mu.Unlock()
+}
 
-func TestCachePolicyCIDRAndConcurrency(t *testing.T) {
+func TestCacheCIDRRefreshBackoffAndErrors(t *testing.T) {
+	// Shared cache + concurrent checks + expiry.
 	f := newFixture(t)
 	f.changeIP("extra", "8.8.8.8")
 	f.response = func(ip string) (int, string) {
@@ -158,179 +164,120 @@ func TestCachePolicyCIDRAndConcurrency(t *testing.T) {
 	for range 2 {
 		go func() { errs <- f.m.AI.Check(t.Context(), f.id, "member:1") }()
 	}
-	for range 2 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
-		}
-	}
-	if f.apiCalls != 1 {
-		t.Fatalf("shared/concurrent lookups = %d", f.apiCalls)
-	}
+	err1, err2 := <-errs, <-errs
+	f.ok(err1 == nil && err2 == nil && f.apiCalls == 1, "concurrent calls=%d", f.apiCalls)
 	for key, sc := range f.scores() {
-		if sc["ip"] != 85 || sc["claude"] != 0 || sc["chatgpt"] != 0 {
-			t.Fatalf("%s: %v", key, sc)
-		}
+		f.ok(sc["ip"] == 85 && sc["claude"] == 0 && sc["chatgpt"] == 0, "%s: %v", key, sc)
 	}
-	if rows, err := f.m.AI.Read(t.Context(), f.id); err != nil || len(rows) != 6 || rows[2].Attempt.HTTPStatus != 401 || !rows[2].Attempt.Reachable || rows[2].Success != nil {
-		t.Fatalf("rows: %d %+v %v", len(rows), rows, err)
-	}
+	rows := f.read()
 	f.now = f.now.Add(time.Hour)
 	f.check()
-	if f.apiCalls != 1 {
-		t.Fatal("check bypassed cache")
-	}
+	f.ok(len(rows) == 6 && rows[2].Attempt.HTTPStatus == 401 && rows[2].Attempt.Reachable && rows[2].Success == nil && f.apiCalls == 1, "cache")
 	f.now = f.now.Add(24 * time.Hour)
 	f.check()
-	if f.apiCalls != 2 || len(f.site.Events("server.ai_check_completed")) != 24 {
-		t.Fatalf("expired cache: calls=%d events=%d", f.apiCalls, len(f.site.Events("server.ai_check_completed")))
-	}
+	f.ok(f.apiCalls == 2 && len(f.site.Events("server.ai_check_completed")) == 24, "expired cache")
 
 	// CIDR-cached response keeps observed exit IP as cache key.
-	f2 := newFixture(t)
-	f2.changeIP("main", "87.121.82.109")
-	f2.changeIP("extra", "87.121.82.110")
-	f2.response = func(string) (int, string) {
+	f.reset()
+	f.changeIP("main", "87.121.82.109")
+	f.changeIP("extra", "87.121.82.110")
+	f.response = func(string) (int, string) {
 		return 200, `{"ip":"87.121.82.209","cidr":"87.121.82.0/24","trust_score":86,"countryCode":"fi"}`
 	}
-	f2.check()
-	if f2.apiCalls != 2 {
-		t.Fatalf("CIDR lookups = %d, want 2", f2.apiCalls)
-	}
-	rows, _ := f2.m.AI.Read(t.Context(), f2.id)
-	for _, row := range rows {
-		if row.Service == aicheck.OpenAIAPI {
-			continue
-		}
-		if want := f2.ips[row.EndpointKey]; !row.Fresh || row.CurrentIP != want || row.Success == nil || row.Success.IP != want {
-			t.Fatalf("CIDR replaced exit: %+v", row)
-		}
-		if sc, ok := row.Score(row.Service); !ok || sc != 86 {
-			t.Fatalf("%s score %v %v", row.Service, sc, ok)
-		}
-	}
-	f2.check()
-	if f2.apiCalls != 2 {
-		t.Fatal("CIDR exact-IP cache missed")
-	}
-}
-
-func TestRefreshFailuresIPChangesAndBackoff(t *testing.T) {
-	f := newFixture(t)
 	f.check()
-	if f.apiCalls != 2 {
-		t.Fatalf("distinct exits shared cache: %d", f.apiCalls)
+	for _, row := range f.read() {
+		if row.Service != aicheck.OpenAIAPI {
+			want := f.ips[row.EndpointKey]
+			sc, ok := row.Score(row.Service)
+			f.ok(row.Fresh && row.CurrentIP == want && row.Success != nil && row.Success.IP == want && ok && sc == 86, "CIDR %+v", row)
+		}
 	}
+	f.check()
+	f.ok(f.apiCalls == 2, "CIDR calls=%d", f.apiCalls)
+
+	// Failed refresh preserves fresh success; IP change invalidates permanently; expiry clears.
+	f.reset()
+	f.check()
+	f.ok(f.apiCalls == 2, "distinct exits: %d", f.apiCalls)
 	f.now = f.now.Add(25 * time.Hour)
 	f.response = func(string) (int, string) { return 200, `{"trust_score":null}` }
 	f.check()
-	if sc, ok := f.scores()["main"]["claude"]; !ok || sc != 85 {
-		t.Fatal("failed refresh lost fresh success")
-	}
+	f.ok(f.scores()["main"]["claude"] == 85, "failed refresh lost score")
 	savedHTTP := f.m.AI.HTTP
 	f.m.AI.HTTP = &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })}
 	f.check()
-	if rows, _ := f.m.AI.Read(t.Context(), f.id); rows[0].Attempt.Error != "reputation request failed" || rows[0].Success == nil || !rows[0].Fresh {
-		t.Fatalf("timeout lost success: %+v", rows[0])
-	}
+	f.ok(f.read()[0].Attempt.Error == "reputation request failed" && f.read()[0].Fresh, "timeout lost success")
 	f.m.AI.HTTP = savedHTTP
-
-	// Changing IP invalidates; returning to old IP or trace failure never resurrects; expiry clears.
-	for _, act := range []func(){
-		func() { f.changeIP("main", "9.9.9.9") },
-		func() { f.changeIP("main", "8.8.8.8") },
-		func() { f.mu.Lock(); f.traceFail = true; f.mu.Unlock() },
-	} {
+	for _, act := range []func(){func() { f.changeIP("main", "9.9.9.9") }, func() { f.changeIP("main", "8.8.8.8") }, func() { f.mu.Lock(); f.traceFail = true; f.mu.Unlock() }} {
 		act()
 		f.check()
-		if _, ok := f.scores()["main"]["claude"]; ok {
-			t.Fatal("score survived or resurrected after IP change")
-		}
+		_, has := f.scores()["main"]["claude"]
+		f.ok(!has, "score survived")
 	}
 	f.now = f.now.Add(24 * time.Hour)
-	if len(f.scores()) != 0 {
-		t.Fatal("stale results served")
-	}
+	f.ok(len(f.scores()) == 0, "stale served")
 
 	// 429 cooldown persists across checks and expires after Retry-After.
-	f2 := newFixture(t)
-	f2.response = func(string) (int, string) { return 429, "" }
-	f2.check()
-	if f2.apiCalls != 1 || len(f2.scores()) != 0 {
-		t.Fatalf("429: calls=%d scores=%v", f2.apiCalls, f2.scores())
-	}
-	f2.now = f2.now.Add(time.Hour)
-	f2.check()
-	if f2.apiCalls != 1 {
-		t.Fatal("cooldown ignored")
-	}
-	f2.now = f2.now.Add(2 * time.Hour)
-	f2.check()
-	if f2.apiCalls != 2 {
-		t.Fatal("cooldown never expired")
-	}
-}
+	f.reset()
+	f.response = func(string) (int, string) { return 429, "" }
+	f.check()
+	f.now = f.now.Add(time.Hour)
+	f.check()
+	f.ok(f.apiCalls == 1 && len(f.scores()) == 0, "cooldown")
+	f.now = f.now.Add(2 * time.Hour)
+	f.check()
+	f.ok(f.apiCalls == 2, "cooldown expired")
 
-func TestDialFailureDisabledUnknownCountryAndIPv6(t *testing.T) {
-	f := newFixture(t)
+	// Unknown country, zero score, IPv6, dial failure, disabled.
+	f.reset()
+	f.changeIP("main", "2606:4700:4700::1111")
+	f.response = func(ip string) (int, string) { return 200, `{"ip":"` + ip + `","trust_score":0,"countryCode":null}` }
+	f.check()
+	sc, r6 := f.scores(), f.read()
+	v, okIP := sc["main"]["ip"]
+	_, okClaude := sc["main"]["claude"]
+	f.ok(okIP && v == 0 && !okClaude && r6[0].Attempt.Family == 6 && r6[0].CurrentIP == "2606:4700:4700::1111" && r6[3].Attempt.Family == 4, "zero/ipv6")
+
+	f.reset()
 	f.m.AI.Dial = func(context.Context, endpoint.Endpoint) (proxy.DialFunc, io.Closer, error) {
 		return nil, nil, fmt.Errorf("failed")
 	}
 	f.check()
-	rows, _ := f.m.AI.Read(t.Context(), f.id)
-	if f.apiCalls != 0 || rows[0].Attempt.Error != "proxy dialer failed" || rows[0].Attempt.Reachable {
-		t.Fatalf("dial failure: calls=%d row=%+v", f.apiCalls, rows[0])
-	}
+	f.ok(f.apiCalls == 0 && f.read()[0].Attempt.Error == "proxy dialer failed" && !f.read()[0].Attempt.Reachable, "dial failure")
 	f.setting(conf.AIEnabled, "false")
-	if err := f.m.AI.Check(t.Context(), f.id, "member:1"); err != aicheck.ErrDisabled {
-		t.Fatal(err)
-	}
-	if _, err := f.m.AI.Queue(t.Context(), f.id, "member:1"); err != aicheck.ErrDisabled || len(f.scores()) != 0 {
-		t.Fatalf("disabled: err=%v scores=%v", err, f.scores())
-	}
-
-	f2 := newFixture(t)
-	f2.changeIP("main", "2606:4700:4700::1111")
-	f2.response = func(ip string) (int, string) { return 200, `{"ip":"` + ip + `","trust_score":0,"countryCode":null}` }
-	f2.check()
-	sc := f2.scores()
-	if v, ok := sc["main"]["ip"]; !ok || v != 0 {
-		t.Fatal("zero reputation lost")
-	}
-	if _, ok := sc["main"]["claude"]; ok {
-		t.Fatal("unknown country passed eligibility")
-	}
-	if rows, _ := f2.m.AI.Read(t.Context(), f2.id); rows[0].Attempt.Family != 6 || rows[0].CurrentIP != "2606:4700:4700::1111" || rows[3].Attempt.Family != 4 {
-		t.Fatalf("families: %+v / %+v", rows[0], rows[3])
-	}
+	_, qerr := f.m.AI.Queue(t.Context(), f.id, "member:1")
+	f.ok(f.m.AI.Check(t.Context(), f.id, "member:1") == aicheck.ErrDisabled && qerr == aicheck.ErrDisabled && len(f.scores()) == 0, "disabled")
 }
 
-func TestInvalidationAndMidFlightRetirement(t *testing.T) {
-	for _, change := range []string{"ip", "endpoint", "address", "retiring", "retired"} {
-		t.Run(change, func(t *testing.T) {
-			f := newFixture(t)
-			f.check()
-			f.write(func(tx *sqlx.Tx) error {
-				var err error
-				switch change {
-				case "ip":
-					_, err = tx.Exec(`UPDATE servers_servers SET ip='9.9.9.9',ip_changed_at=? WHERE id=?`, db.At(f.now.Add(time.Minute)), f.id)
-				case "endpoint":
-					_, err = tx.Exec(`UPDATE servers_endpoints SET port=8443 WHERE server_id=?`, f.id)
-				case "address":
-					_, err = store.InsertAddress(t.Context(), tx, f.id, "9.9.9.9", "extra2.example.test", db.At(f.now))
-				case "retiring":
-					_, err = tx.Exec(`UPDATE servers_servers SET retire_job_id=123 WHERE id=?`, f.id)
-				case "retired":
-					_, err = tx.Exec(`UPDATE servers_servers SET state='retired',health=NULL,retired_at=? WHERE id=?`, db.At(f.now), f.id)
-				}
-				return err
-			})
-			if len(f.scores()) != 0 {
-				t.Fatal("old scores survived change")
-			}
-		})
+func TestInvalidationRetentionDailyAndRanking(t *testing.T) {
+	// Generation changes & retirement invalidate; mid-flight changes don't publish.
+	for _, mut := range []func(*fixture, *sqlx.Tx) error{
+		func(f *fixture, tx *sqlx.Tx) error {
+			_, err := tx.Exec(`UPDATE servers_servers SET ip='9.9.9.9',ip_changed_at=? WHERE id=?`, db.At(f.now.Add(time.Minute)), f.id)
+			return err
+		},
+		func(f *fixture, tx *sqlx.Tx) error {
+			_, err := tx.Exec(`UPDATE servers_endpoints SET port=8443 WHERE server_id=?`, f.id)
+			return err
+		},
+		func(f *fixture, tx *sqlx.Tx) error {
+			_, err := store.InsertAddress(t.Context(), tx, f.id, "9.9.9.9", "extra2.example.test", db.At(f.now))
+			return err
+		},
+		func(f *fixture, tx *sqlx.Tx) error {
+			_, err := tx.Exec(`UPDATE servers_servers SET retire_job_id=123 WHERE id=?`, f.id)
+			return err
+		},
+		func(f *fixture, tx *sqlx.Tx) error {
+			_, err := tx.Exec(`UPDATE servers_servers SET state='retired',health=NULL,retired_at=? WHERE id=?`, db.At(f.now), f.id)
+			return err
+		},
+	} {
+		f := newFixture(t)
+		f.check()
+		f.write(func(tx *sqlx.Tx) error { return mut(f, tx) })
+		f.ok(len(f.scores()) == 0, "old scores survived")
 	}
-
 	f := newFixture(t)
 	changed := false
 	f.response = func(ip string) (int, string) {
@@ -341,9 +288,7 @@ func TestInvalidationAndMidFlightRetirement(t *testing.T) {
 		return 200, `{"ip":"` + ip + `","trust_score":85,"countryCode":"nl"}`
 	}
 	f.check()
-	if len(f.scores()) != 0 {
-		t.Fatal("late result became current")
-	}
+	f.ok(len(f.scores()) == 0, "late result became current")
 
 	f2 := newFixture(t)
 	f2.response = func(ip string) (int, string) {
@@ -351,111 +296,71 @@ func TestInvalidationAndMidFlightRetirement(t *testing.T) {
 		return 200, `{"ip":"` + ip + `","trust_score":85,"countryCode":"nl"}`
 	}
 	f2.check()
-	if f2.site.Count(`SELECT count(*) FROM servers_ai_results`) != 0 {
-		t.Fatal("retirement published results")
-	}
-	if _, err := f2.m.AI.Queue(t.Context(), f2.id, "member:1"); err != aicheck.ErrNotActive {
-		t.Fatalf("retired queue: %v", err)
-	}
-}
+	_, qerr := f2.m.AI.Queue(t.Context(), f2.id, "member:1")
+	f2.ok(f2.site.Count(`SELECT count(*) FROM servers_ai_results`) == 0 && qerr == aicheck.ErrNotActive, "mid-flight retirement")
 
-func TestDefaultOffDailyQueueAndRetention(t *testing.T) {
+	// Default off, daily coalescing, 30d retention prune.
 	plain := servers.New()
 	sitetest.New(t, sitetest.Options{Modules: []module.Module{plain}})
-	if on, err := plain.AI.Enabled(t.Context()); err != nil || on {
-		t.Fatal("integration defaults on")
-	}
-	f := newFixture(t)
-	if err := f.m.AI.Round(t.Context(), "system"); err != nil || f.site.Count(`SELECT count(*) FROM jobs WHERE type=?`, aicheck.JobCheck) != 0 {
-		t.Fatal("daily checks default on")
-	}
-	f.setting(conf.AIDaily, "true")
-	_ = f.m.AI.Round(t.Context(), "system")
-	_ = f.m.AI.Round(t.Context(), "system")
-	if _, err := f.m.AI.Queue(t.Context(), f.id, "member:1"); err != nil || f.site.Count(`SELECT count(*) FROM jobs WHERE type=?`, aicheck.JobCheck) != 1 {
-		t.Fatalf("coalescing failed: %v", err)
-	}
-	f.check()
-	f.now = f.now.Add(31 * 24 * time.Hour)
-	f.setting(conf.AIEnabled, "false")
-	if err := f.m.AI.Round(t.Context(), "system"); err != nil || f.site.Count(`SELECT count(*) FROM servers_ai_results`) != 0 ||
-		f.site.Count(`SELECT count(*) FROM servers_ai_cache`) != 0 || len(f.site.Events("server.ai_history_pruned")) != 1 {
-		t.Fatal("retention prune failed")
-	}
-	if err := f.m.AI.Round(t.Context(), "system"); err != nil || len(f.site.Events("server.ai_history_pruned")) != 1 {
-		t.Fatal("empty cleanup emitted event")
-	}
-}
+	on, err := plain.AI.Enabled(t.Context())
+	f3 := newFixture(t)
+	f3.ok(err == nil && !on && f3.m.AI.Round(t.Context(), "system") == nil && f3.site.Count(`SELECT count(*) FROM jobs WHERE type=?`, aicheck.JobCheck) == 0, "defaults off")
+	f3.setting(conf.AIDaily, "true")
+	_ = f3.m.AI.Round(t.Context(), "system")
+	_ = f3.m.AI.Round(t.Context(), "system")
+	_, qerr = f3.m.AI.Queue(t.Context(), f3.id, "member:1")
+	f3.ok(qerr == nil && f3.site.Count(`SELECT count(*) FROM jobs WHERE type=?`, aicheck.JobCheck) == 1, "coalescing")
+	f3.check()
+	f3.now = f3.now.Add(31 * 24 * time.Hour)
+	f3.setting(conf.AIEnabled, "false")
+	f3.ok(f3.m.AI.Round(t.Context(), "system") == nil && f3.site.Count(`SELECT count(*) FROM servers_ai_results`) == 0 &&
+		f3.site.Count(`SELECT count(*) FROM servers_ai_cache`) == 0 && len(f3.site.Events("server.ai_history_pruned")) == 1 &&
+		f3.m.AI.Round(t.Context(), "system") == nil && len(f3.site.Events("server.ai_history_pruned")) == 1, "prune")
 
-func TestSubscriptionsPagesPermissionsAndRanking(t *testing.T) {
-	f := newFixture(t)
-	f.response = func(ip string) (int, string) {
+	// Subscriptions, pages, permissions, ranking.
+	f4 := newFixture(t)
+	f4.response = func(ip string) (int, string) {
 		score := 30
 		if ip == "1.1.1.1" {
 			score = 90
 		}
 		return 200, fmt.Sprintf(`{"ip":%q,"trust_score":%d,"countryCode":"nl"}`, ip, score)
 	}
-	f.check()
-
-	subID, _ := f.sub.Subs.Create(t.Context(), 1, "Family", "", "", "member:1")
-	_ = f.sub.Subs.AddServers(t.Context(), subID, access.All, []int64{f.id}, "member:1")
-	_, _ = f.sub.Subs.Update(t.Context(), subID, access.All, subs.Settings{Name: "Family", Formats: []string{"uri-plain"}, DefaultFormat: "uri-plain", UpdateHours: 12, ScoreNames: "claude"}, "member:1")
-	beforeAPI := f.apiCalls
-	f.mu.Lock()
-	beforeTrace := f.traceCalls
-	f.mu.Unlock()
+	f4.check()
+	subID, _ := f4.sub.Subs.Create(t.Context(), 1, "Family", "", "", "member:1")
+	_ = f4.sub.Subs.AddServers(t.Context(), subID, access.All, []int64{f4.id}, "member:1")
+	_, _ = f4.sub.Subs.Update(t.Context(), subID, access.All, subs.Settings{Name: "Family", Formats: []string{"uri-plain"}, DefaultFormat: "uri-plain", UpdateHours: 12, ScoreNames: "claude"}, "member:1")
+	beforeAPI, beforeTrace := f4.apiCalls, f4.traceCalls
 	l := links.Link{State: "active", SubscriptionID: subID, Lang: "en"}
-	if resp, err := f.sub.Links.Serve(t.Context(), l, "uri-plain", false); err != nil || !strings.Contains(string(resp.Body), "Claude%2090") || !strings.Contains(string(resp.Body), "Claude%2030") {
-		t.Fatalf("serve: %s %v", resp.Body, err)
-	}
-	if preview, _, err := f.sub.Subs.Preview(t.Context(), subID, access.All, "uri-plain", true); err != nil || len(preview.Lines) != 2 || strings.Contains(strings.Join(preview.Lines, "\n"), "credential") {
-		t.Fatalf("preview: %+v %v", preview.Lines, err)
-	}
-	f.mu.Lock()
-	afterTrace := f.traceCalls
-	f.mu.Unlock()
-	if f.apiCalls != beforeAPI || afterTrace != beforeTrace {
-		t.Fatal("subscription did remote work")
-	}
+	resp, err := f4.sub.Links.Serve(t.Context(), l, "uri-plain", false)
+	pv, _, err2 := f4.sub.Subs.Preview(t.Context(), subID, access.All, "uri-plain", true)
+	f4.ok(err == nil && strings.Contains(string(resp.Body), "Claude%2090") && strings.Contains(string(resp.Body), "Claude%2030") &&
+		err2 == nil && len(pv.Lines) == 2 && !strings.Contains(strings.Join(pv.Lines, "\n"), "credential") &&
+		f4.apiCalls == beforeAPI && f4.traceCalls == beforeTrace, "serve/preview")
 
-	login := f.site.SignIn("")
-	sid := strconv.FormatInt(f.id, 10)
-	if !strings.Contains(login.MustGet("/servers/"+sid+"/health"), "AI services") {
-		t.Fatal("health page missing AI services")
-	}
+	login, sid := f4.site.SignIn(""), strconv.FormatInt(f4.id, 10)
+	f4.ok(strings.Contains(login.MustGet("/servers/"+sid+"/health"), "AI services"), "health page")
 	assertOrder := func(first, second string) {
-		t.Helper()
 		body := login.MustGet("/servers/ai?score=ip")
-		if a, b := strings.Index(body, ">"+first+" · Claude<"), strings.Index(body, ">"+second+" · Claude<"); a < 0 || b < 0 || a >= b {
-			t.Fatalf("order %s/%s: %d, %d", first, second, a, b)
-		}
+		a, b := strings.Index(body, ">"+first+" · Claude<"), strings.Index(body, ">"+second+" · Claude<")
+		f4.ok(a >= 0 && b >= 0 && a < b, "order %s/%s", first, second)
 	}
 	assertOrder("extra", "main")
-	f.now = f.now.Add(25 * time.Hour)
-	f.response = func(ip string) (int, string) {
-		country, score := "nl", 30
+	f4.now = f4.now.Add(25 * time.Hour)
+	f4.response = func(ip string) (int, string) {
+		cc, score := "nl", 30
 		if ip == "1.1.1.1" {
-			country, score = "", 90
+			cc, score = "", 90
 		}
-		return 200, fmt.Sprintf(`{"ip":%q,"trust_score":%d,"countryCode":%q}`, ip, score, country)
+		return 200, fmt.Sprintf(`{"ip":%q,"trust_score":%d,"countryCode":%q}`, ip, score, cc)
 	}
-	f.check()
+	f4.check()
 	assertOrder("main", "extra")
-	if body := login.MustGet("/servers/ai"); strings.Contains(body, "main-credential") || strings.Contains(body, "secret-main") {
-		t.Fatal("ranking revealed secrets")
-	}
-	viewer := f.site.Join("viewer", access.PresetViewer.Grant(), "")
-	for _, path := range []string{"/servers/ai", "/servers/" + sid + "/health"} {
-		if viewer.Get(path).Code != 403 {
-			t.Fatalf("viewer GET %s allowed", path)
-		}
-	}
-	if viewer.Post("/servers/"+sid+"/ai/run", nil).Code != 403 {
-		t.Fatal("viewer POST run allowed")
-	}
-	f.setting(conf.AIEnabled, "false")
-	if resp, err := f.sub.Links.Serve(t.Context(), l, "uri-plain", false); err != nil || strings.Contains(string(resp.Body), "Claude") {
-		t.Fatalf("disabled retained suffix: %s %v", resp.Body, err)
-	}
+	body := login.MustGet("/servers/ai")
+	viewer := f4.site.Join("viewer", access.PresetViewer.Grant(), "")
+	f4.setting(conf.AIEnabled, "false")
+	resp, err = f4.sub.Links.Serve(t.Context(), l, "uri-plain", false)
+	f4.ok(!strings.Contains(body, "main-credential") && !strings.Contains(body, "secret-main") &&
+		viewer.Get("/servers/ai").Code == 403 && viewer.Get("/servers/"+sid+"/health").Code == 403 && viewer.Post("/servers/"+sid+"/ai/run", nil).Code == 403 &&
+		err == nil && !strings.Contains(string(resp.Body), "Claude"), "perms/disable")
 }

@@ -1,0 +1,204 @@
+package pages
+
+import (
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ optSpan(class, text string) {
+	if text != "" {
+		<span class={ class }>{ text }</span>
+	}
+}
+
+templ optP(class, text string) {
+	if text != "" {
+		<p class={ class }>{ text }</p>
+	}
+}
+
+templ setPage(s ui.Shell, pages []ui.SettingsPage, slug, title, note string) {
+	@ui.SettingsLayout(s, pages, slug) {
+		@ui.SetHead(title, note)
+		{ children... }
+	}
+}
+
+templ setSection(id, title, note string) {
+	<section class="set-section" aria-labelledby={ id }>
+		<div class="pc-title"><h2 id={ id }>{ title }</h2>@optSpan("note", note)</div>
+		{ children... }
+	</section>
+}
+
+templ titleRow(id, title, note string) {
+	<div class="pc-title">
+		<h2 id={ id }>{ title }</h2>
+		@optSpan("note", note)
+		<span class="flex1"></span>
+		{ children... }
+	</div>
+}
+
+templ dashBand(titleKey, textKey, actionID, actionLabel, href string) {
+	@ui.Band("gold") {
+		<span class="bold">{ i18n.T(ctx, titleKey) }</span>
+		<span>{ i18n.T(ctx, textKey) }</span>
+		<span class="flex1"></span>
+		@ui.ActionButton(ui.Action{ID: actionID, Label: actionLabel, Method: "GET", Href: href, Small: true})
+	}
+}
+
+templ dashboardPage(s ui.Shell, v dashboardView) {
+	@ui.Layout(s) {
+		@ui.TitleBlock(i18n.T(ctx, "nav.dashboard")) {
+			<div class="status">@optSpan("", pick(v.quiet(), i18n.T(ctx, "dash.quiet"), ""))</div>
+		}
+		if v.NotConfigured {
+			@dashBand("dash.notifications_not_configured", "dash.notifications_not_configured.text", "telegram.configure", "dash.configure_telegram", "/settings/integrations/telegram")
+		}
+		if v.NoChat {
+			@dashBand("dash.no_chat", "dash.no_chat.text", "telegram.choose_chat", "dash.choose_chat", "/settings/notifications")
+		}
+		if len(v.Failed) > 0 {
+			<div id="failed-notifications">
+				@ui.Area(i18n.T(ctx, "dash.failed_notifications"), i18n.T(ctx, "dash.failed_notifications.note")) {
+					for _, n := range v.Failed {
+						<div class="row failed-note">
+							<span>@ui.Status("broken", i18n.T(ctx, "dash.failed"))</span>
+							<span><span class="bold">{ n.Message.Emoji } { n.Message.Title }</span><span class="subtle"> · { n.LastError }</span></span>
+							<span class="subtle">@ui.Time(n.CreatedAt.Time)</span>
+							@ui.ActionButton(ui.Action{ID: "notification.retry", Label: "job.retry", Method: "POST", Href: "/notifications/" + i64(n.ID) + "/retry", Small: true})
+						</div>
+					}
+				}
+			</div>
+		}
+		for _, a := range v.Areas {
+			<section class="area" aria-label={ a.Title }>
+				<div class="pc-title">
+					<h2>{ a.Title }</h2>
+					@optSpan("note", a.Note)
+					<span class="flex1"></span>
+					if a.ActionHref != "" && a.ActionLabel != "" {
+						<a href={ templ.SafeURL(a.ActionHref) } class="sm subtle area-link">{ a.ActionLabel }</a>
+					}
+				</div>
+				@a.Body
+			</section>
+		}
+		if v.quiet() {
+			@ui.EmptyState(i18n.T(ctx, "dash.empty"), i18n.T(ctx, "dash.empty_next"))
+		}
+	}
+}
+
+templ searchHits(hits []ui.SearchHit) {
+	<ul>
+		for _, h := range hits {
+			<li><a href={ templ.SafeURL(h.Href) } data-meta={ h.Meta }>{ h.Label }</a></li>
+		}
+	</ul>
+}
+
+templ jobsPage(s ui.Shell, v jobsView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Title: i18n.T(ctx, "nav.jobs"), Note: i18n.T(ctx, "jobs.note")}) {
+			<div class="actions">
+				@ui.ActionButton(ui.Action{ID: "jobs.demo", Label: "jobs.demo", Method: "POST", Href: "/jobs/demo", Small: true})
+				@ui.ActionButton(ui.Action{ID: "jobs.demo_fail", Label: "jobs.demo_fail", Method: "POST", Href: "/jobs/demo", Fields: map[string]string{"fail": "1"}, Small: true})
+			</div>
+		}
+		@ui.FilterBar(v.Chips, v.Form, v.Clear)
+		if len(v.Rows) == 0 {
+			@ui.EmptyState(i18n.T(ctx, "jobs.empty"), "")
+		} else {
+			<div class="tbl">
+				@ui.ColHead("jobrow", "#", i18n.T(ctx, "jobs.col.job"), i18n.T(ctx, "jobs.col.subject"), i18n.T(ctx, "jobs.col.state"), i18n.T(ctx, "jobs.col.started"), i18n.T(ctx, "jobs.col.took"))
+				for _, r := range v.Rows {
+					<a href={ templ.SafeURL(r.Href) } class="row jobrow pc-row" data-row={ i64(r.ID) } data-href={ r.Href } data-hint={ r.Hint }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span class="muted">{ i64(r.ID) }</span>
+						<span class="col"><span class="bold">{ r.Type }</span><span class="sm subtle">{ r.By }</span></span>
+						<span class="subtle" title={ r.Subject.Label }>{ r.Subject.Label }</span>
+						<span class="col">@ui.Status(r.Kind, r.State)@optSpan("sm subtle", r.Detail)</span>
+						<span class="subtle">{ r.Started }</span>
+						<span class="subtle">{ r.Took }</span>
+					</a>
+				}
+			</div>
+		}
+		@ui.Pager(v.Info, v.Older)
+	}
+}
+
+templ jobHead(v jobView) {
+	<div id="job-head" class="titleblock">
+		<div class="head">
+			@ui.Crumbs(ui.Crumb{Label: i18n.T(ctx, "nav.jobs"), Href: "/jobs"}, ui.Crumb{Label: "#" + i64(v.ID)})
+			<div class="jobtitle"><h1>{ v.Title }</h1>@ui.Status(v.Kind, v.State)@optSpan("sm subtle", v.Note)</div>
+			<p class="subtle">
+				{ v.Meta }
+				if v.RetryOf != 0 {
+					· <a href={ templ.SafeURL(jobHref(v.RetryOf)) }>{ i18n.T(ctx, "job.retry_of", i18n.Args{"id": v.RetryOf}) }</a>
+				}
+			</p>
+			@optP("love", pick(!v.Live, v.Error, ""))
+		</div>
+		<div class="actions">
+			if v.CanRetry || v.Retried {
+				@ui.ActionButton(ui.Action{ID: pick(v.Retried, "job.retry_now", "job.retry"), Label: pick(v.Retried, "job.retry_now", "job.retry"), Method: "POST", Href: jobHref(v.ID) + "/retry", Key: "r", Kind: ui.Primary})
+			}
+			if v.CanStop {
+				@ui.ActionButton(ui.Action{ID: "job.cancel", Label: pick(v.Retried, "job.cancel_retries", "job.cancel"), Method: "POST", Href: jobHref(v.ID) + "/cancel",
+					Confirm: cfm(1, i18n.T(ctx, pick(v.Retried, "job.cancel_retries", "job.cancel")), i18n.T(ctx, "job.cancel_body"), "")})
+			}
+			if v.Subject.Href != "" {
+				@ui.ActionButton(ui.Action{ID: "job.open_subject", Label: "job.open_subject", Method: "GET", Href: v.Subject.Href})
+			}
+		</div>
+	</div>
+}
+
+templ jobPage(s ui.Shell, v jobView) {
+	@ui.Layout(s) {
+		@jobHead(v)
+		<div class="jobcols">
+			<aside class="jobside">
+				<section><div class="pc-title"><h2>{ v.StepsHdr }</h2></div>@ui.JobSteps(v.Steps)</section>
+				if len(v.Attempt) > 0 {
+					<section>
+						<div class="pc-title"><h2>{ i18n.T(ctx, "job.attempts") }</h2></div>
+						<div class="side-body">
+							for _, a := range v.Attempt {
+								<p class="subtle">{ a }</p>
+							}
+						</div>
+					</section>
+				}
+				<section>
+					<div class="pc-title"><h2>{ i18n.T(ctx, "job.payload") }</h2></div>
+					<dl class="payload">
+						for _, p := range v.Payload {
+							<dt class="subtle">{ p.Key }</dt><dd>{ p.Value }</dd>
+						}
+					</dl>
+				</section>
+			</aside>
+			<section class="jobmain" aria-labelledby="lg-h">
+				<div class="pc-title">
+					<h2 id="lg-h">{ i18n.T(ctx, "job.log") }</h2>
+					<span id="job-log-info" class="sm subtle">{ v.LogInfo }</span>
+					<span class="flex1"></span>
+					@ui.LogTools(v.Live)
+					<button type="button" class="pc-btn pc-sm" data-copy-from="#log" data-key="y">{ i18n.T(ctx, "job.copy") }</button>
+					<a class="pc-btn pc-sm" href={ templ.SafeURL(jobHref(v.ID) + "/log.txt") }>{ i18n.T(ctx, "job.download") }</a>
+				</div>
+				if v.Earlier != "" {
+					<a class="pager" href={ templ.SafeURL(v.Earlier) }>{ i18n.T(ctx, "job.earlier") }</a>
+				}
+				@ui.JobLog(v.stream(), false, v.Lines)
+			</section>
+		</div>
+	}
+}

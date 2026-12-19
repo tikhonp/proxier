@@ -67,57 +67,46 @@ type Rule struct {
 	Exact bool
 }
 type Places struct{ Rule, Final, Before int }
-
-type configRow struct {
-	ID          int64   `db:"id"`
-	OwnerID     int64   `db:"owner_id"`
-	Name        string  `db:"name"`
-	ListID      int64   `db:"list_id"`
-	List        string  `db:"list"`
-	Policy      string  `db:"policy"`
-	Enabled     bool    `db:"enabled"`
-	CreatedAt   db.Time `db:"created_at"`
-	LastFetchAt db.Time `db:"last_fetch_at"`
-	LastFetchUA string  `db:"last_fetch_ua"`
-	Version     int     `db:"version"`
-}
-type versionRow struct {
-	Number    int     `db:"number"`
-	Content   string  `db:"content"`
-	Note      string  `db:"note"`
-	CreatedAt db.Time `db:"created_at"`
-}
-type fetchRow struct {
-	ID        int64   `db:"id"`
-	At        db.Time `db:"at"`
-	IP        string  `db:"ip"`
-	UserAgent string  `db:"user_agent"`
-}
-
 type Config struct {
-	ID, OwnerID, ListID    int64
+	ID                     int64
+	OwnerID                int64 `db:"owner_id"`
+	ListID                 int64 `db:"list_id"`
 	Name, List, Policy     string
+	LastFetchUA            string `db:"last_fetch_ua"`
 	Enabled                bool
 	Version, Rules         int
-	CreatedAt, LastFetchAt time.Time
-	LastFetchUA            string
+	CreatedAt, LastFetchAt time.Time `db:"-"`
 }
 
 func (c Config) File() string { return c.Name + ".conf" }
 
+type configRow struct {
+	Config
+	CreatedAt   db.Time `db:"created_at"`
+	LastFetchAt db.Time `db:"last_fetch_at"`
+}
 type Version struct {
 	Number        int
 	Content, Note string
-	CreatedAt     time.Time
+	CreatedAt     time.Time `db:"-"`
+}
+type versionRow struct {
+	Version
+	CreatedAt db.Time `db:"created_at"`
+}
+type Fetch struct {
+	ID        int64
+	At        time.Time `db:"-"`
+	IP        string
+	UserAgent string `db:"user_agent"`
+}
+type fetchRow struct {
+	Fetch
+	At db.Time
 }
 type New struct {
 	Owner, ListID            int64
 	Name, Policy, Base, Note string
-}
-type Fetch struct {
-	ID            int64
-	At            time.Time
-	IP, UserAgent string
 }
 type Deps struct {
 	DB      *db.DB
@@ -131,54 +120,30 @@ type Deps struct {
 }
 type Service struct{ d Deps }
 
-func NewService(d Deps) *Service {
-	if d.Now == nil {
-		d.Now = time.Now
-	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	return &Service{d: d}
-}
-
+func NewService(d Deps) *Service      { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
 func Subject(id int64) events.Subject { return events.IntSubject("shadowrocket", id) }
 func tokenAAD(id int64) string        { return "shadowrocket:" + strconv.FormatInt(id, 10) + ":token" }
-
-func (s *Service) record(ctx context.Context, tx *sqlx.Tx, typ string, id int64, actor string, p map[string]any) error {
-	return store.Record(ctx, tx, s.d.Events, s.d.Now, typ, Subject(id), actor, p)
-}
-
 func toConfig(r configRow) Config {
-	return Config{
-		ID: r.ID, OwnerID: r.OwnerID, Name: r.Name, ListID: r.ListID, List: r.List, Policy: r.Policy, Enabled: r.Enabled, Version: r.Version,
-		CreatedAt: r.CreatedAt.Time, LastFetchAt: r.LastFetchAt.Time, LastFetchUA: r.LastFetchUA,
-	}
+	out := r.Config
+	out.CreatedAt, out.LastFetchAt = r.CreatedAt.Time, r.LastFetchAt.Time
+	return out
 }
-
+func (s *Service) rec(w *store.Tx, typ string, id int64, actor string, p map[string]any) {
+	w.Record(s.d.Events, s.d.Now, typ, Subject(id), actor, p)
+}
 func getConfig(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (configRow, error) {
-	r, err := db.Get[configRow](ctx, q, configSelect+` WHERE c.id = ? AND ? IN (0, c.owner_id)`, id, scope)
-	return store.NotFound(r, err, ErrNotFound)
+	return store.Get[configRow](ctx, q, ErrNotFound, configSelect+` WHERE c.id = ? AND ? IN (0, c.owner_id)`, id, scope)
 }
-
 func getVersionRow(ctx context.Context, q sqlx.QueryerContext, configID int64, number int) (versionRow, error) {
-	if number == 0 {
-		return db.Get[versionRow](ctx, q, `SELECT number, content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? ORDER BY number DESC LIMIT 1`, configID)
-	}
-	return db.Get[versionRow](ctx, q, `SELECT number, content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? AND number = ?`, configID, number)
+	return db.Get[versionRow](ctx, q, `SELECT number, content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? AND (? = 0 OR number = ?) ORDER BY number DESC LIMIT 1`, configID, number, number)
 }
-
-func insertVersion(ctx context.Context, tx *sqlx.Tx, configID int64, number int, content, note string, at db.Time) error {
-	return db.Exec(ctx, tx, `INSERT INTO routing_shadowrocket_versions (config_id, number, content, note, created_at) VALUES (?, ?, ?, ?, ?)`, configID, number, content, note, at)
+func insertVersion(w *store.Tx, configID int64, number int, content, note string, at db.Time) {
+	w.Exec(`INSERT INTO routing_shadowrocket_versions (config_id, number, content, note, created_at) VALUES (?, ?, ?, ?, ?)`, configID, number, content, note, at)
 }
-
 func CleanName(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
-	if nameShape.MatchString(n) {
-		return n
-	}
-	return selector.Slug(n)
+	return store.Pick(nameShape.MatchString(n), n, selector.Slug(n))
 }
-
 func CheckName(ctx context.Context, q sqlx.QueryerContext, name string, except int64, field string, fe store.FieldErrors) error {
 	if !nameShape.MatchString(name) {
 		fe[field] = "shadowrocket.err.name"
@@ -190,7 +155,6 @@ func CheckName(ctx context.Context, q sqlx.QueryerContext, name string, except i
 	}
 	return err
 }
-
 func checkPolicy(policy string, fe store.FieldErrors) string {
 	policy = strings.TrimSpace(policy)
 	if n := utf8.RuneCountInString(policy); n < 1 || n > MaxPolicy || strings.ContainsAny(policy, ",\r\n") {
@@ -198,18 +162,11 @@ func checkPolicy(policy string, fe store.FieldErrors) string {
 	}
 	return policy
 }
-
 func checkBase(base string, fe store.FieldErrors) {
-	switch err := Validate([]byte(base)); {
-	case errors.Is(err, ErrNoRule):
-		fe["base"] = "shadowrocket.err.no_rule"
-	case errors.Is(err, ErrTooBig):
-		fe["base"] = "shadowrocket.err.too_big"
-	case errors.Is(err, ErrNotUTF8):
-		fe["base"] = "shadowrocket.err.utf8"
+	if k := store.ErrKey(Validate([]byte(base)), "", store.ErrMap{Err: ErrNoRule, Key: "shadowrocket.err.no_rule"}, store.ErrMap{Err: ErrTooBig, Key: "shadowrocket.err.too_big"}, store.ErrMap{Err: ErrNotUTF8, Key: "shadowrocket.err.utf8"}); k != "" {
+		fe["base"] = k
 	}
 }
-
 func checkNote(note string, fe store.FieldErrors) string {
 	if note = strings.TrimSpace(note); utf8.RuneCountInString(note) > MaxNote {
 		fe["note"] = "shadowrocket.err.note"
@@ -217,65 +174,44 @@ func checkNote(note string, fe store.FieldErrors) string {
 	return note
 }
 
-func checkList(ctx context.Context, q sqlx.QueryerContext, listID int64, scope access.Scope, fe store.FieldErrors) (store.List, error) {
-	l, err := store.GetList(ctx, q, listID, scope.Writable())
-	if errors.Is(err, store.ErrNotFound) {
-		fe["list"] = "shadowrocket.err.list"
-		return l, nil
-	}
-	return l, err
-}
-
-func (s *Service) Create(ctx context.Context, w access.Who, n New, actor string) (int64, error) {
+func (s *Service) Create(ctx context.Context, w access.Who, n New, actor string) (id int64, err error) {
 	n.Owner = w.Member
-	var id int64
-	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		var err error
-		id, err = s.CreateTx(ctx, tx, w.Scope(access.Routing), n, actor)
-		return err
-	})
+	return id, s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, err = s.CreateTx(ctx, tx, w.Scope(access.Routing), n, actor); return err })
 }
 
 func (s *Service) CreateTx(ctx context.Context, tx *sqlx.Tx, scope access.Scope, n New, actor string) (int64, error) {
 	fe, name := store.FieldErrors{}, CleanName(n.Name)
-	if err := CheckName(ctx, tx, name, 0, "name", fe); err != nil {
-		return 0, err
-	}
+	err := CheckName(ctx, tx, name, 0, "name", fe)
 	policy, note := checkPolicy(n.Policy, fe), checkNote(n.Note, fe)
 	checkBase(n.Base, fe)
-	l, err := checkList(ctx, tx, n.ListID, scope, fe)
-	if err != nil {
+	l := store.Load(&err, func() (store.List, error) {
+		return store.CheckList(ctx, tx, n.ListID, scope, fe, "list", "shadowrocket.err.list")
+	})
+	if err = store.FieldErr(fe, err); err != nil {
 		return 0, err
-	}
-	if len(fe) > 0 {
-		return 0, fe
 	}
 	token := vault.NewToken()
-	lookup, now := s.d.Vault.Lookup(token), db.At(s.d.Now())
-	id, err := db.Insert(ctx, tx, `INSERT INTO routing_shadowrocket (owner_id, name, list_id, policy, token, token_lookup, enabled, created_at) VALUES (?, ?, ?, ?, X'', ?, 1, ?)`,
+	lookup, now, w := s.d.Vault.Lookup(token), db.At(s.d.Now()), &store.Tx{Ctx: ctx, Tx: tx}
+	id := w.Insert(`INSERT INTO routing_shadowrocket (owner_id, name, list_id, policy, token, token_lookup, enabled, created_at) VALUES (?, ?, ?, ?, X'', ?, 1, ?)`,
 		n.Owner, name, l.ID, policy, lookup, now)
-	if err != nil {
-		if db.Unique(err, "routing_shadowrocket.name") {
-			return 0, store.FieldErrors{"name": "shadowrocket.err.name_taken"}
-		}
-		return 0, err
+	if db.Unique(w.Err, "routing_shadowrocket.name") {
+		return 0, store.FieldErrors{"name": "shadowrocket.err.name_taken"}
 	}
-	if err := db.Exec(ctx, tx, `UPDATE routing_shadowrocket SET token = ?, token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(token, tokenAAD(id)), lookup, id); err != nil {
-		return 0, err
-	}
-	if err := insertVersion(ctx, tx, id, 1, n.Base, note, now); err != nil {
-		return 0, err
-	}
-	return id, s.record(ctx, tx, "routing.shadowrocket_created", id, actor, map[string]any{"name": name, "list": l.Name, "policy": policy})
+	w.Exec(`UPDATE routing_shadowrocket SET token = ?, token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(token, tokenAAD(id)), lookup, id)
+	insertVersion(w, id, 1, n.Base, note, now)
+	s.rec(w, "routing.shadowrocket_created", id, actor, map[string]any{"name": name, "list": l.Name, "policy": policy})
+	return id, w.Err
+}
+
+func (s *Service) blocks(ctx context.Context, listID int64) ([]Block, error) {
+	v, err := s.d.Lists.View(ctx, listID, nil)
+	return Rules(v), err
 }
 
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Config, error) {
 	r, err := getConfig(ctx, s.d.DB.R, id, scope)
-	if err != nil {
-		return Config{}, err
-	}
+	blocks := store.Load(&err, func() ([]Block, error) { return s.blocks(ctx, r.ListID) })
 	c := toConfig(r)
-	blocks, err := s.blocks(ctx, c.ListID)
 	c.Rules = Count(blocks)
 	return c, err
 }
@@ -288,41 +224,30 @@ func (s *Service) List(ctx context.Context, scope access.Scope) ([]Config, error
 	counts := map[int64]int{}
 	return store.MapErr(rows, func(r configRow) (Config, error) {
 		c := toConfig(r)
-		n, ok := counts[c.ListID]
-		if !ok {
+		if _, ok := counts[c.ListID]; !ok {
 			blocks, err := s.blocks(ctx, c.ListID)
 			if err != nil {
 				return Config{}, err
 			}
-			n, counts[c.ListID] = Count(blocks), Count(blocks)
+			counts[c.ListID] = Count(blocks)
 		}
-		c.Rules = n
+		c.Rules = counts[c.ListID]
 		return c, nil
 	})
 }
 
-func (s *Service) blocks(ctx context.Context, listID int64) ([]Block, error) {
-	v, err := s.d.Lists.View(ctx, listID, nil)
-	return Rules(v), err
-}
-
 func (s *Service) URL(ctx context.Context, id int64, scope access.Scope) (string, error) {
 	c, err := getConfig(ctx, s.d.DB.R, id, scope)
-	if err != nil {
-		return "", err
-	}
-	blob, err := db.Get[[]byte](ctx, s.d.DB.R, `SELECT token FROM routing_shadowrocket WHERE id = ?`, id)
-	if blob, err = store.NotFound(blob, err, ErrNotFound); err != nil {
-		return "", err
-	}
-	token, err := s.d.Vault.OpenString(blob, tokenAAD(id))
-	return s.base() + "/r/" + token + "/" + c.Name + ".conf", err
+	blob := store.Load(&err, func() ([]byte, error) {
+		return store.Get[[]byte](ctx, s.d.DB.R, ErrNotFound, `SELECT token FROM routing_shadowrocket WHERE id = ?`, id)
+	})
+	tok := store.Load(&err, func() (string, error) { return s.d.Vault.OpenString(blob, tokenAAD(id)) })
+	return s.base() + "/r/" + tok + "/" + c.Name + ".conf", err
 }
 
 func (s *Service) MaskedURL(name string) string {
 	return s.base() + "/r/" + strings.Repeat("•", 16) + "/" + name + ".conf"
 }
-
 func (s *Service) base() string {
 	if s.d.BaseURL == nil {
 		return ""
@@ -330,139 +255,105 @@ func (s *Service) base() string {
 	return strings.TrimSuffix(s.d.BaseURL.String(), "/")
 }
 
-func (s *Service) change(ctx context.Context, id int64, scope access.Scope, fn func(tx *sqlx.Tx, c configRow) error) error {
-	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		c, err := getConfig(ctx, tx, id, scope)
-		if err != nil {
-			return err
-		}
-		if !scope.Writes(c.OwnerID) {
-			return access.Forbidden(access.Routing)
-		}
-		return fn(tx, c)
-	})
+func (s *Service) change(ctx context.Context, id int64, scope access.Scope, fn func(w *store.Tx, c configRow)) error {
+	return store.WriteOwned(ctx, s.d.DB, scope, func(q sqlx.QueryerContext) (configRow, int64, error) {
+		c, err := getConfig(ctx, q, id, scope)
+		return c, c.OwnerID, err
+	}, fn)
 }
 
-func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, listID int64, policy, actor string) (bool, error) {
-	changed := false
-	return changed, s.change(ctx, id, scope, func(tx *sqlx.Tx, c configRow) error {
+func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, listID int64, policy, actor string) (changed bool, err error) {
+	return changed, s.change(ctx, id, scope, func(w *store.Tx, c configRow) {
 		fe := store.FieldErrors{}
 		policy = checkPolicy(policy, fe)
-		l, err := checkList(ctx, tx, listID, scope, fe)
-		if err != nil {
-			return err
+		l, err := store.CheckList(ctx, w.Tx, listID, scope, fe, "list", "shadowrocket.err.list")
+		if w.Fail(store.FieldErr(fe, err)) {
+			return
 		}
-		if len(fe) > 0 {
-			return fe
-		}
-		var changes []string
-		payload := map[string]any{}
+		changes, payload := []string(nil), map[string]any{}
 		if l.ID != c.ListID {
-			changes = append(changes, "list")
-			payload["from"], payload["to"] = c.List, l.Name
+			changes, payload["from"], payload["to"] = append(changes, "list"), c.List, l.Name
 		}
 		if policy != c.Policy {
-			changes = append(changes, "policy")
-			payload["policy_from"], payload["policy"] = c.Policy, policy
+			changes, payload["policy_from"], payload["policy"] = append(changes, "policy"), c.Policy, policy
 		}
 		if len(changes) == 0 {
-			return nil
+			return
 		}
 		changed = true
-		if err := db.Exec(ctx, tx, `UPDATE routing_shadowrocket SET list_id = ?, policy = ? WHERE id = ?`, l.ID, policy, id); err != nil {
-			return err
-		}
+		w.Exec(`UPDATE routing_shadowrocket SET list_id = ?, policy = ? WHERE id = ?`, l.ID, policy, id)
 		payload["changes"] = strings.Join(changes, ", ")
-		return s.record(ctx, tx, "routing.shadowrocket_updated", id, actor, payload)
+		s.rec(w, "routing.shadowrocket_updated", id, actor, payload)
 	})
 }
 
 func (s *Service) RegenerateToken(ctx context.Context, id int64, scope access.Scope, actor string) error {
 	token := vault.NewToken()
-	return s.change(ctx, id, scope, func(tx *sqlx.Tx, _ configRow) error {
-		if err := db.Exec(ctx, tx, `UPDATE routing_shadowrocket SET token = ?, token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(token, tokenAAD(id)), s.d.Vault.Lookup(token), id); err != nil {
-			return err
-		}
-		return s.record(ctx, tx, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": "token"})
+	return s.change(ctx, id, scope, func(w *store.Tx, _ configRow) {
+		w.Exec(`UPDATE routing_shadowrocket SET token = ?, token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(token, tokenAAD(id)), s.d.Vault.Lookup(token), id)
+		s.rec(w, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": "token"})
 	})
 }
 
 func (s *Service) SetEnabled(ctx context.Context, id int64, scope access.Scope, enabled bool, actor string) error {
-	return s.change(ctx, id, scope, func(tx *sqlx.Tx, c configRow) error {
-		if c.Enabled == enabled {
-			return nil
+	return s.change(ctx, id, scope, func(w *store.Tx, c configRow) {
+		if c.Enabled != enabled {
+			w.SetCol("routing_shadowrocket", "enabled", enabled, id)
+			s.rec(w, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": store.Pick(enabled, "enabled", "disabled")})
 		}
-		if err := store.SetCol(ctx, tx, "routing_shadowrocket", "enabled", enabled, id); err != nil {
-			return err
-		}
-		word := "disabled"
-		if enabled {
-			word = "enabled"
-		}
-		return s.record(ctx, tx, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": word})
 	})
 }
 
 func (s *Service) Delete(ctx context.Context, id int64, scope access.Scope, actor string) error {
-	return s.change(ctx, id, scope, func(tx *sqlx.Tx, c configRow) error {
-		if err := s.record(ctx, tx, "routing.shadowrocket_deleted", id, actor, map[string]any{"name": c.Name, "list": c.List}); err != nil {
-			return err
-		}
-		return store.DeleteByID(ctx, tx, "routing_shadowrocket", id)
+	return s.change(ctx, id, scope, func(w *store.Tx, c configRow) {
+		s.rec(w, "routing.shadowrocket_deleted", id, actor, map[string]any{"name": c.Name, "list": c.List})
+		w.DeleteByID("routing_shadowrocket", id)
 	})
 }
 
 func (s *Service) Output(ctx context.Context, id int64, scope access.Scope) ([]byte, error) {
+	return s.renderConfig(ctx, id, scope, nil)
+}
+func (s *Service) OutputOf(ctx context.Context, id int64, base string) ([]byte, error) {
+	return s.renderConfig(ctx, id, access.All, &base)
+}
+func (s *Service) renderConfig(ctx context.Context, id int64, scope access.Scope, base *string) ([]byte, error) {
 	r, err := getConfig(ctx, s.d.DB.R, id, scope)
 	if err != nil {
 		return nil, err
 	}
-	return s.render(ctx, r)
+	return s.renderRow(ctx, r, base)
 }
-
-func (s *Service) OutputOf(ctx context.Context, id int64, base string) ([]byte, error) {
-	r, err := getConfig(ctx, s.d.DB.R, id, access.All)
+func (s *Service) renderRow(ctx context.Context, r configRow, base *string) ([]byte, error) {
+	var err error
+	var text string
+	if base != nil {
+		text = *base
+	} else {
+		text = store.Load(&err, func() (versionRow, error) { return getVersionRow(ctx, s.d.DB.R, r.ID, 0) }).Content
+	}
+	blocks := store.Load(&err, func() ([]Block, error) { return s.blocks(ctx, r.ListID) })
 	if err != nil {
 		return nil, err
 	}
-	return s.renderBase(ctx, r, base)
-}
-
-func (s *Service) render(ctx context.Context, r configRow) ([]byte, error) {
-	v, err := getVersionRow(ctx, s.d.DB.R, r.ID, 0)
-	if err != nil {
-		return nil, err
-	}
-	return s.renderBase(ctx, r, v.Content)
-}
-
-func (s *Service) renderBase(ctx context.Context, r configRow, base string) ([]byte, error) {
-	blocks, err := s.blocks(ctx, r.ListID)
-	if err != nil {
-		return nil, err
-	}
-	return Render([]byte(base), r.List, blocks, r.Policy, s.d.Now())
+	return Render([]byte(text), r.List, blocks, r.Policy, s.d.Now())
 }
 
 func (s *Service) ImportBase(ctx context.Context, rawURL string) (string, error) {
-	rawURL = strings.TrimSpace(rawURL)
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if rawURL = strings.TrimSpace(rawURL); !store.IsHTTPURL(rawURL) {
 		return "", ErrBadURL
 	}
 	ctx, cancel := context.WithTimeout(ctx, Interactive)
 	defer cancel()
 	status, body, err := s.d.Fetch.Get(ctx, rawURL, MaxBase)
-	if errors.Is(err, sources.ErrTooBig) {
+	switch {
+	case errors.Is(err, sources.ErrTooBig):
 		return "", ErrTooBig
-	}
-	if err != nil {
+	case err != nil:
 		return "", err
-	}
-	if status != 200 {
+	case status != 200:
 		return "", &HTTPError{Status: status}
-	}
-	if !utf8.Valid(body) {
+	case !utf8.Valid(body):
 		return "", ErrNotUTF8
 	}
 	return string(body), nil
@@ -482,31 +373,21 @@ func (s *Service) SaveBaseIn(ctx context.Context, id int64, scope access.Scope, 
 	return s.newVersion(ctx, id, scope, basedOn, content, note, actor, in)
 }
 
-func (s *Service) newVersion(ctx context.Context, id int64, scope access.Scope, basedOn int, content, note, actor string, in func(tx *sqlx.Tx, changed bool) error) (int, bool, error) {
-	var version int
-	changed := false
-	err := s.change(ctx, id, scope, func(tx *sqlx.Tx, _ configRow) error {
-		cur, err := getVersionRow(ctx, tx, id, 0)
-		if err != nil {
-			return err
-		}
-		if basedOn > 0 && cur.Number != basedOn {
-			return ErrBaseChanged
+func (s *Service) newVersion(ctx context.Context, id int64, scope access.Scope, basedOn int, content, note, actor string, in func(tx *sqlx.Tx, changed bool) error) (version int, changed bool, err error) {
+	err = s.change(ctx, id, scope, func(w *store.Tx, _ configRow) {
+		cur, err := getVersionRow(ctx, w.Tx, id, 0)
+		if w.Fail(err) || (basedOn > 0 && cur.Number != basedOn && w.Fail(ErrBaseChanged)) {
+			return
 		}
 		version = cur.Number
 		if cur.Content != content {
 			version, changed = cur.Number+1, true
-			if err := insertVersion(ctx, tx, id, version, content, note, db.At(s.d.Now())); err != nil {
-				return err
-			}
-			if err := s.record(ctx, tx, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": "base", "version": version}); err != nil {
-				return err
-			}
+			insertVersion(w, id, version, content, note, db.At(s.d.Now()))
+			s.rec(w, "routing.shadowrocket_updated", id, actor, map[string]any{"changes": "base", "version": version})
 		}
 		if in != nil {
-			return in(tx, changed)
+			w.Do(func() error { return in(w.Tx, changed) })
 		}
-		return nil
 	})
 	if err != nil {
 		return 0, false, err
@@ -525,23 +406,20 @@ func (s *Service) Restore(ctx context.Context, id int64, scope access.Scope, num
 
 func (s *Service) Versions(ctx context.Context, id int64) ([]Version, error) {
 	rows, err := db.Select[versionRow](ctx, s.d.DB.R, `SELECT number, '' AS content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? ORDER BY number DESC`, id)
-	return store.Map(rows, func(r versionRow) Version {
-		return Version{Number: r.Number, Note: r.Note, CreatedAt: r.CreatedAt.Time}
-	}), err
+	return store.Map(rows, func(r versionRow) Version { out := r.Version; out.CreatedAt = r.CreatedAt.Time; return out }), err
 }
 
 func (s *Service) Version(ctx context.Context, id int64, number int) (Version, error) {
 	r, err := getVersionRow(ctx, s.d.DB.R, id, number)
 	r, err = store.NotFound(r, err, ErrNoVersion)
-	return Version{Number: r.Number, Content: r.Content, Note: r.Note, CreatedAt: r.CreatedAt.Time}, err
+	out := r.Version
+	out.CreatedAt = r.CreatedAt.Time
+	return out, err
 }
 
 func (s *Service) Fetches(ctx context.Context, id, before int64, limit int) ([]Fetch, error) {
-	if before <= 0 {
-		before = 1 << 62
-	}
-	rows, err := db.Select[fetchRow](ctx, s.d.DB.R, `SELECT id, at, ip, user_agent FROM routing_shadowrocket_fetches WHERE config_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, id, before, limit)
-	return store.Map(rows, func(r fetchRow) Fetch { return Fetch{ID: r.ID, At: r.At.Time, IP: r.IP, UserAgent: r.UserAgent} }), err
+	rows, err := db.Select[fetchRow](ctx, s.d.DB.R, `SELECT id, at, ip, user_agent FROM routing_shadowrocket_fetches WHERE config_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, id, store.Pick(before <= 0, int64(1<<62), before), limit)
+	return store.Map(rows, func(r fetchRow) Fetch { out := r.Fetch; out.At = r.At.Time; return out }), err
 }
 
 func (s *Service) Prune(ctx context.Context) (int64, error) {
@@ -567,7 +445,7 @@ func (s *Service) serve(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	body, err := s.render(ctx, r)
+	body, err := s.renderRow(ctx, r, nil)
 	if err != nil {
 		return err
 	}
@@ -576,15 +454,10 @@ func (s *Service) serve(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	}
 	ua := []rune(c.Request().UserAgent())
-	if len(ua) > MaxUA {
-		ua = ua[:MaxUA]
-	}
-	at, uas := db.At(s.d.Now()), string(ua)
-	if err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := db.Exec(ctx, tx, `INSERT INTO routing_shadowrocket_fetches (config_id, at, ip, user_agent) VALUES (?, ?, ?, ?)`, r.ID, at, c.RealIP(), uas); err != nil {
-			return err
-		}
-		return db.Exec(ctx, tx, `UPDATE routing_shadowrocket SET last_fetch_at = ?, last_fetch_ua = ? WHERE id = ?`, at, uas, r.ID)
+	at, uas := db.At(s.d.Now()), string(ua[:min(len(ua), MaxUA)])
+	if err := store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		w.Exec(`INSERT INTO routing_shadowrocket_fetches (config_id, at, ip, user_agent) VALUES (?, ?, ?, ?)`, r.ID, at, c.RealIP(), uas)
+		w.Exec(`UPDATE routing_shadowrocket SET last_fetch_at = ?, last_fetch_ua = ? WHERE id = ?`, at, uas, r.ID)
 	}); err != nil {
 		s.d.Log.Error("routing: record a Shadowrocket fetch", "config", r.ID, "error", err)
 	}
@@ -594,13 +467,12 @@ func (s *Service) serve(c *echo.Context) error {
 // ---- Pure Shadowrocket rendering --------------------------------------------
 
 func Validate(base []byte) error {
-	if len(base) > MaxBase {
+	switch {
+	case len(base) > MaxBase:
 		return ErrTooBig
-	}
-	if !utf8.Valid(base) {
+	case !utf8.Valid(base):
 		return ErrNotUTF8
-	}
-	if ruleStart(slices.Collect(strings.Lines(string(base)))) < 0 {
+	case ruleStart(slices.Collect(strings.Lines(string(base)))) < 0:
 		return ErrNoRule
 	}
 	return nil
@@ -627,10 +499,7 @@ func places(lines []string) (start, end, final, at int) {
 			break
 		}
 	}
-	at = end
-	if final >= 0 {
-		at = final
-	}
+	at = store.Pick(final >= 0, final, end)
 	for at > start+1 && strings.TrimSpace(lines[at-1]) == "" {
 		at--
 	}
@@ -643,11 +512,7 @@ func Where(base []byte) Places {
 	if start < 0 {
 		return Places{}
 	}
-	p := Places{Rule: start + 1, Final: final + 1}
-	if at < len(lines) {
-		p.Before = at + 1
-	}
-	return p
+	return Places{Rule: start + 1, Final: final + 1, Before: store.Pick(at < len(lines), at+1, 0)}
 }
 
 func Render(base []byte, list string, blocks []Block, policy string, at time.Time) ([]byte, error) {
@@ -656,10 +521,7 @@ func Render(base []byte, list string, blocks []Block, policy string, at time.Tim
 	if start < 0 {
 		return nil, ErrNoRule
 	}
-	nl := "\n"
-	if strings.HasSuffix(lines[0], "\r\n") {
-		nl = "\r\n"
-	}
+	nl := store.Pick(strings.HasSuffix(lines[0], "\r\n"), "\r\n", "\n")
 	var b strings.Builder
 	b.Grow(len(base) + 64*len(blocks))
 	for _, l := range lines[:at0] {
@@ -672,18 +534,11 @@ func Render(base []byte, list string, blocks []Block, policy string, at time.Tim
 	for _, bl := range blocks {
 		b.WriteString(nl + "# " + bl.Tag + nl)
 		for _, r := range bl.Rules {
-			kind := "DOMAIN-SUFFIX,"
-			if r.Exact {
-				kind = "DOMAIN,"
-			}
-			b.WriteString(kind + r.Name + "," + policy + nl)
+			b.WriteString(store.Pick(r.Exact, "DOMAIN,", "DOMAIN-SUFFIX,") + r.Name + "," + policy + nl)
 		}
 	}
 	if final < 0 {
-		b.WriteString("FINAL,DIRECT" + nl)
-		if at0 == end && end < len(lines) {
-			b.WriteString(nl)
-		}
+		b.WriteString("FINAL,DIRECT" + nl + store.Pick(at0 == end && end < len(lines), nl, ""))
 	}
 	for _, l := range lines[at0:] {
 		b.WriteString(l)
@@ -691,7 +546,7 @@ func Render(base []byte, list string, blocks []Block, policy string, at time.Tim
 	return []byte(b.String()), nil
 }
 
-func Rules(v lists.View) []Block {
+func Rules(v lists.View) (out []Block) {
 	suffixes := map[string]bool{}
 	for _, o := range v.Result.Services {
 		for _, n := range o.Suffix {
@@ -701,7 +556,6 @@ func Rules(v lists.View) []Block {
 	under := func(n string) bool {
 		return slices.ContainsFunc(domain.Parents(n), func(p string) bool { return suffixes[p] })
 	}
-	var out []Block
 	for _, o := range v.Result.Services {
 		b := Block{Tag: o.Tag}
 		for _, n := range o.Suffix {
@@ -721,8 +575,7 @@ func Rules(v lists.View) []Block {
 	return out
 }
 
-func Count(blocks []Block) int {
-	n := 0
+func Count(blocks []Block) (n int) {
 	for _, b := range blocks {
 		n += len(b.Rules)
 	}

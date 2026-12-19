@@ -49,12 +49,10 @@ type Block struct {
 	Entries []Entry
 }
 type Part struct {
-	Tag         string
-	Remove      bool
-	Part, Parts int
-	Continued   bool
-	Domains     int
-	Entries     []Entry
+	Tag                  string
+	Remove, Continued    bool
+	Part, Parts, Domains int
+	Entries              []Entry
 }
 type File struct {
 	Name    string
@@ -92,44 +90,36 @@ var (
 	badLine     = regexp.MustCompile(`(?i)syntax error|failure|expected|no such item|does not match|bad command|invalid|not enough permissions`)
 	reRemoveDNS = regexp.MustCompile(`^/ip dns static remove \[find comment="((?:[^"\\]|\\.)*)" address-list="([A-Za-z0-9._-]+)"\]$`)
 	reAddDNS    = regexp.MustCompile(`^/ip dns static add name=(\S+) type=FWD match-subdomain=(yes|no) forward-to=([A-Za-z0-9._-]+) address-list=([A-Za-z0-9._-]+) comment="((?:[^"\\]|\\.)*)"$`)
-	patterns    = func() []pattern {
-		mk := func(kind, tmpl string) pattern {
-			p := pattern{kind: kind, tmpl: tmpl}
+	patterns    = func() (out []pattern) {
+		for _, spec := range [][2]string{
+			{"check", tmplCheck}, {"read-dns", tmplReadDNS}, {"read-list", tmplReadList},
+			{"end-jobs", tmplEndJobs}, {"import", tmplImport}, {"remove-file", tmplRemoveFile}, {"remove-sync-files", tmplRemoveSyncFiles},
+		} {
+			p := pattern{kind: spec[0], tmpl: spec[1]}
 			var b strings.Builder
 			b.WriteByte('^')
-			for group, rest := 0, tmpl; ; {
+			for group, rest := 0, spec[1]; ; {
 				before, after, ok := strings.Cut(rest, "%[")
 				b.WriteString(regexp.QuoteMeta(before))
 				if !ok {
 					break
 				}
 				group++
-				switch after[0] {
-				case '1':
-					if p.list == 0 {
-						p.list = group
-					}
-					b.WriteString(`([A-Za-z0-9._-]{1,63})`)
-				case '2':
-					p.fwd = group
-					b.WriteString(`([A-Za-z0-9._-]{1,63})`)
-				case '3':
-					p.file = group
-					b.WriteString(`([A-Za-z0-9._-]{1,120})`)
-				case '4':
-					p.user = group
-					b.WriteString(`([A-Za-z0-9._-]{1,64})`)
+				slot := map[byte]struct {
+					dst *int
+					re  string
+				}{'1': {&p.list, `([A-Za-z0-9._-]{1,63})`}, '2': {&p.fwd, `([A-Za-z0-9._-]{1,63})`}, '3': {&p.file, `([A-Za-z0-9._-]{1,120})`}, '4': {&p.user, `([A-Za-z0-9._-]{1,64})`}}[after[0]]
+				if *slot.dst == 0 {
+					*slot.dst = group
 				}
+				b.WriteString(slot.re)
 				rest = after[3:]
 			}
 			b.WriteByte('$')
 			p.re = regexp.MustCompile(b.String())
-			return p
+			out = append(out, p)
 		}
-		return []pattern{
-			mk("check", tmplCheck), mk("read-dns", tmplReadDNS), mk("read-list", tmplReadList),
-			mk("end-jobs", tmplEndJobs), mk("import", tmplImport), mk("remove-file", tmplRemoveFile), mk("remove-sync-files", tmplRemoveSyncFiles),
-		}
+		return out
 	}()
 )
 
@@ -157,17 +147,15 @@ func Sort(e []Entry) {
 func EntriesHash(e []Entry) string {
 	c := slices.Clone(e)
 	Sort(c)
-	var b strings.Builder
+	h := sha256.New()
 	for _, x := range c {
+		pre := "+"
 		if x.Exact {
-			b.WriteByte('=')
-		} else {
-			b.WriteByte('+')
+			pre = "="
 		}
-		b.WriteString(x.Name + "\n")
+		_, _ = h.Write([]byte(pre + x.Name + "\n"))
 	}
-	sum := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func Counts(e []Entry) (suffix, exact int) {
@@ -182,9 +170,7 @@ func Counts(e []Entry) (suffix, exact int) {
 }
 
 func KeyCommands(user, key string) string {
-	return "/user group add name=" + Group + " policy=read,write,ftp,ssh\n" +
-		"/user add name=" + user + " group=" + Group + " password=" + RandomPassword + "\n" +
-		`/user ssh-keys add user=` + user + ` key="` + strings.TrimSpace(key) + `"`
+	return "/user group add name=" + Group + " policy=read,write,ftp,ssh\n/user add name=" + user + " group=" + Group + " password=" + RandomPassword + "\n/user ssh-keys add user=" + user + ` key="` + strings.TrimSpace(key) + `"`
 }
 
 func Quote(s string) string {
@@ -268,10 +254,10 @@ func (p Part) Last() bool { return p.Part == p.Parts }
 
 func (p Part) Describe() string {
 	tag := Quote(p.Tag)
-	switch {
-	case p.Remove:
+	if p.Remove {
 		return "remove " + tag
-	case p.Parts > 1:
+	}
+	if p.Parts > 1 {
 		return fmt.Sprintf("update %s (part %d/%d, +%d)", tag, p.Part, p.Parts, p.Domains)
 	}
 	return fmt.Sprintf("update %s (+%d)", tag, p.Domains)
@@ -310,8 +296,7 @@ func Files(n Names, job, header string, blocks []Block) []File {
 
 	out := make([]File, len(files))
 	for i, parts := range files {
-		f := File{Name: FileName(job, i+1), Parts: parts}
-		desc := make([]string, len(parts))
+		f, desc := File{Name: FileName(job, i+1), Parts: parts}, make([]string, len(parts))
 		for j, p := range parts {
 			f.Domains += p.Domains
 			desc[j] = p.Describe()
@@ -324,9 +309,7 @@ func Files(n Names, job, header string, blocks []Block) []File {
 			if !p.Remove {
 				ls = ServiceBlock(n, p.Tag, p.Entries, p.Continued)
 			}
-			for _, l := range ls {
-				b.WriteString(l + "\n")
-			}
+			b.WriteString(strings.Join(ls, "\n") + "\n")
 		}
 		f.Body = []byte(b.String())
 		out[i] = f
@@ -352,34 +335,22 @@ func CmdEndJobs(user string) string    { return cmd(tmplEndJobs, Names{}, "", us
 func CmdRemoveSyncFiles() string       { return tmplRemoveSyncFiles }
 
 func Parse(c string) (Call, bool) {
+	pick := func(m []string, i int) string {
+		if i > 0 {
+			return m[i]
+		}
+		return ""
+	}
 	for _, p := range patterns {
-		m := p.re.FindStringSubmatch(c)
-		if m == nil {
-			continue
+		if m := p.re.FindStringSubmatch(c); m != nil {
+			call := Call{Kind: p.kind, Names: Names{List: pick(m, p.list), Forwarder: pick(m, p.fwd)}, File: pick(m, p.file), User: pick(m, p.user)}
+			return call, cmd(p.tmpl, call.Names, call.File, call.User) == c
 		}
-		call := Call{Kind: p.kind}
-		if p.list > 0 {
-			call.Names.List = m[p.list]
-		}
-		if p.fwd > 0 {
-			call.Names.Forwarder = m[p.fwd]
-		}
-		if p.file > 0 {
-			call.File = m[p.file]
-		}
-		if p.user > 0 {
-			call.User = m[p.user]
-		}
-		if cmd(p.tmpl, call.Names, call.File, call.User) != c {
-			return Call{}, false
-		}
-		return call, true
 	}
 	return Call{}, false
 }
 
-func lines(out []byte) []string {
-	var res []string
+func lines(out []byte) (res []string) {
 	for raw := range strings.Lines(string(out)) {
 		if l := strings.TrimRight(raw, "\r\n"); strings.TrimSpace(l) != "" {
 			res = append(res, l)
@@ -388,36 +359,23 @@ func lines(out []byte) []string {
 	return res
 }
 
-func ParseCheck(out []byte) (Check, error) {
-	var c Check
+func ParseCheck(out []byte) (c Check, err error) {
+	strs := map[string]*string{"version": &c.Version, "board": &c.Board, "identity": &c.Identity}
+	ints := map[string]*int{"forwarder": &c.Forwarder, "pin": &c.Pin, "entries": &c.Entries}
 	seen := map[string]bool{}
 	for _, l := range lines(out) {
 		k, v, ok := strings.Cut(l, "|")
 		if !ok {
 			continue
 		}
-		v = strings.TrimSpace(v)
-		var err error
-		switch k {
-		case "version":
-			c.Version = v
-		case "board":
-			c.Board = v
-		case "identity":
-			c.Identity = v
-		case "forwarder":
-			c.Forwarder, err = strconv.Atoi(v)
-		case "pin":
-			c.Pin, err = strconv.Atoi(v)
-		case "entries":
-			c.Entries, err = strconv.Atoi(v)
-		default:
-			continue
+		if v = strings.TrimSpace(v); strs[k] != nil {
+			*strs[k], seen[k] = v, true
+		} else if p := ints[k]; p != nil {
+			if *p, err = strconv.Atoi(v); err != nil {
+				return Check{}, fmt.Errorf("routeros: %s is %q, not a number", k, v)
+			}
+			seen[k] = true
 		}
-		if err != nil {
-			return Check{}, fmt.Errorf("routeros: %s is %q, not a number", k, v)
-		}
-		seen[k] = true
 	}
 	for _, k := range []string{"version", "board", "forwarder", "pin", "entries"} {
 		if !seen[k] {
@@ -427,8 +385,7 @@ func ParseCheck(out []byte) (Check, error) {
 	return c, nil
 }
 
-func ParseDNS(out []byte) ([]DNSEntry, error) {
-	var res []DNSEntry
+func ParseDNS(out []byte) (res []DNSEntry, err error) {
 	for _, l := range lines(out) {
 		f := strings.Split(l, "|")
 		if len(f) < 5 {
@@ -448,8 +405,7 @@ func ParseDNS(out []byte) ([]DNSEntry, error) {
 	return res, nil
 }
 
-func ParseList(out []byte) ([]ListEntry, error) {
-	var res []ListEntry
+func ParseList(out []byte) (res []ListEntry, err error) {
 	for _, l := range lines(out) {
 		i := strings.LastIndexByte(l, '|')
 		if i < 0 {
@@ -486,17 +442,15 @@ func ScanImport(exitCode int, out []byte) error {
 	return nil
 }
 
-func ParseScript(body []byte) ([]Op, error) {
+func ParseScript(body []byte) (ops []Op, err error) {
 	var src []string
 	for _, l := range lines(body) {
 		if !strings.HasPrefix(l, "#") {
 			src = append(src, l)
 		}
 	}
-	var ops []Op
 	for i := 0; i < len(src); {
-		switch l := src[i]; {
-		case l == "{":
+		if l := src[i]; l == "{" {
 			end := slices.Index(src[i:], "}")
 			if end < 0 {
 				return nil, fmt.Errorf("routeros: block at line %d never ends", i+1)
@@ -506,14 +460,13 @@ func ParseScript(body []byte) ([]Op, error) {
 				return nil, err
 			}
 			ops, i = append(ops, op), i+end+1
-		case reRemoveDNS.MatchString(l):
-			m := reRemoveDNS.FindStringSubmatch(l)
+		} else if m := reRemoveDNS.FindStringSubmatch(l); m != nil {
 			n, tag := Names{List: m[2]}, Unquote(m[1])
 			if i+1 >= len(src) || src[i+1] != RemovalBlock(n, tag)[1] {
 				return nil, fmt.Errorf("routeros: removal of %s without its address-list line", tag)
 			}
 			ops, i = append(ops, Op{Kind: "remove", Tag: tag, Names: n}), i+2
-		default:
+		} else {
 			return nil, fmt.Errorf("routeros: unexpected line %q", l)
 		}
 	}

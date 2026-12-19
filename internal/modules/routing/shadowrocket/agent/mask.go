@@ -6,6 +6,8 @@ import (
 	"iter"
 	"regexp"
 	"strings"
+
+	"github.com/tikhonp/proxier/internal/modules/routing/store"
 )
 
 // Masked stands in for every hidden value the agent reads.
@@ -17,34 +19,29 @@ var (
 	errMaskOut  = errors.New(Masked + " is outside a hidden value")
 )
 
-// Spot is one hidden value: where it is and under which key.
 type Spot struct {
 	Section string `json:"section"`
 	Key     string `json:"key"`
 	Line    int    `json:"line"`
 }
-
 type line struct {
 	text, end, section, key string
 	eq                      int
 }
 
-func (l line) value() string { return l.text[l.eq+1:] }
+func (l line) value() string            { return l.text[l.eq+1:] }
+func sectionName(section string) string { return store.Pick(section == "mitm", "MITM", "Proxy") }
+func spotKey(section, key string) string {
+	return section + "\x00" + store.Pick(section == "mitm", strings.ToLower(key), key)
+}
 
 func splitLines(body string) iter.Seq2[int, line] {
 	return func(yield func(int, line) bool) {
 		section, idx := "", 0
 		for raw := range strings.Lines(body) {
 			idx++
-			var l line
-			switch {
-			case strings.HasSuffix(raw, "\r\n"):
-				l.text, l.end = raw[:len(raw)-2], "\r\n"
-			case strings.HasSuffix(raw, "\n"):
-				l.text, l.end = raw[:len(raw)-1], "\n"
-			default:
-				l.text = raw
-			}
+			end := store.Pick(strings.HasSuffix(raw, "\r\n"), "\r\n", store.Pick(strings.HasSuffix(raw, "\n"), "\n", ""))
+			l := line{text: raw[:len(raw)-len(end)], end: end}
 			t := strings.TrimSpace(l.text)
 			if m := sectionLine.FindStringSubmatch(t); m != nil {
 				section = strings.ToLower(strings.TrimSpace(m[1]))
@@ -52,8 +49,7 @@ func splitLines(body string) iter.Seq2[int, line] {
 			l.section = section
 			comment := strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") || strings.HasPrefix(t, "//")
 			if eq := strings.IndexByte(l.text, '='); eq > 0 && !comment && strings.TrimSpace(l.text[eq+1:]) != "" {
-				key := strings.TrimSpace(l.text[:eq])
-				if section == "proxy" || section == "mitm" && mitmKeys[strings.ToLower(key)] {
+				if key := strings.TrimSpace(l.text[:eq]); section == "proxy" || section == "mitm" && mitmKeys[strings.ToLower(key)] {
 					l.key, l.eq = key, eq
 				}
 			}
@@ -64,23 +60,7 @@ func splitLines(body string) iter.Seq2[int, line] {
 	}
 }
 
-func spotKey(section, key string) string {
-	if section == "mitm" {
-		key = strings.ToLower(key)
-	}
-	return section + "\x00" + key
-}
-
-func sectionName(section string) string {
-	if section == "mitm" {
-		return "MITM"
-	}
-	return "Proxy"
-}
-
-// Spots lists the base's hidden values.
-func Spots(body string) []Spot {
-	var out []Spot
+func Spots(body string) (out []Spot) {
 	for i, l := range splitLines(body) {
 		if l.key != "" {
 			out = append(out, Spot{Section: sectionName(l.section), Key: l.key, Line: i})
@@ -98,8 +78,7 @@ func maskBody(body string) string {
 			continue
 		}
 		v := l.value()
-		lead := v[:len(v)-len(strings.TrimLeft(v, " \t"))]
-		b.WriteString(l.text[:l.eq+1] + lead + Masked + l.end)
+		b.WriteString(l.text[:l.eq+1] + v[:len(v)-len(strings.TrimLeft(v, " \t"))] + Masked + l.end)
 	}
 	return b.String()
 }
@@ -126,12 +105,11 @@ func unmask(body, stored string) (string, error) {
 			continue
 		}
 		k := spotKey(l.section, l.key)
-		vals := kept[k]
-		if len(vals) == 0 {
+		if len(kept[k]) == 0 {
 			return "", fmt.Errorf("%s on %s in [%s] holds no hidden value", Masked, l.key, sectionName(l.section))
 		}
-		kept[k] = vals[1:]
-		b.WriteString(l.text[:l.eq+1] + vals[0] + l.end)
+		b.WriteString(l.text[:l.eq+1] + kept[k][0] + l.end)
+		kept[k] = kept[k][1:]
 	}
 	return b.String(), nil
 }

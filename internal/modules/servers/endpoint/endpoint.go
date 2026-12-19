@@ -18,7 +18,6 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/render"
 )
 
-// Endpoint is a rendered endpoint of a server, ready to use.
 type Endpoint struct {
 	Key, Type, Host, Credential string
 	Port                        int
@@ -26,14 +25,12 @@ type Endpoint struct {
 	DisplayName                 string
 }
 
-// ProxyOptions change how a client config is built; zero values connect directly.
 type ProxyOptions struct {
 	Address string
 	Port    int
-	PinCert string // SHA-256 (hex) of the certificate to trust in tests
+	PinCert string
 }
 
-// Type is one kind of endpoint.
 type Type struct {
 	Name        string
 	Check       func(e render.RenderedEndpoint) []string
@@ -42,43 +39,41 @@ type Type struct {
 	Mask        func(e Endpoint) Endpoint
 }
 
-// Masked stands in for a secret on screen.
-const Masked = "••••••••"
-
-// VlessXHTTPTLS is the manifest name of the first endpoint type.
-const VlessXHTTPTLS = "vless-xhttp-tls"
+const (
+	Masked        = "••••••••"
+	VlessXHTTPTLS = "vless-xhttp-tls"
+)
 
 var (
 	xhttpModes   = []string{"auto", "packet-up", "stream-up", "stream-one"}
 	fingerprints = []string{"chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "randomizednoalpn"}
 	pathPattern  = regexp.MustCompile(`^/[A-Za-z0-9._~\-/]*$`)
-	registry     = map[string]Type{
-		VlessXHTTPTLS: {Name: VlessXHTTPTLS, Check: checkVlessXHTTP, URI: uriVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP},
-	}
-	maskedUnesc = strings.NewReplacer(url.QueryEscape(Masked), Masked, url.PathEscape(Masked), Masked)
+	registry     = map[string]Type{VlessXHTTPTLS: {Name: VlessXHTTPTLS, Check: checkVlessXHTTP, URI: uriVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP}}
+	maskedUnesc  = strings.NewReplacer(url.QueryEscape(Masked), Masked, url.PathEscape(Masked), Masked)
 )
 
-// Lookup finds a type by its manifest name.
-func Lookup(name string) (Type, bool) {
-	t, ok := registry[name]
-	return t, ok
-}
+func Lookup(name string) (Type, bool) { t, ok := registry[name]; return t, ok }
 
-// URI is the connection URI of e through its type.
-func URI(e Endpoint) (string, error) {
+func lookupOrErr(e Endpoint) (Type, error) {
 	t, ok := Lookup(e.Type)
 	if !ok {
-		return "", fmt.Errorf("endpoint %s: unknown type %q", e.Key, e.Type)
+		return t, fmt.Errorf("endpoint %s: unknown type %q", e.Key, e.Type)
+	}
+	return t, nil
+}
+
+func URI(e Endpoint) (string, error) {
+	t, err := lookupOrErr(e)
+	if err != nil {
+		return "", err
 	}
 	return t.URI(e), nil
 }
 
-// MaskedURI is the URI of the masked endpoint, with percent-encoded bullets
-// turned back into Masked so it reads as a hidden value.
 func MaskedURI(e Endpoint) (string, error) {
-	t, ok := Lookup(e.Type)
-	if !ok {
-		return "", fmt.Errorf("endpoint %s: unknown type %q", e.Key, e.Type)
+	t, err := lookupOrErr(e)
+	if err != nil {
+		return "", err
 	}
 	if t.Mask != nil {
 		e = t.Mask(e)
@@ -86,30 +81,22 @@ func MaskedURI(e Endpoint) (string, error) {
 	return maskedUnesc.Replace(t.URI(e)), nil
 }
 
-// Check is validate.EndpointFields: the fields of any registered type.
 func Check(e render.RenderedEndpoint) []string {
-	t, ok := Lookup(e.Type)
-	if !ok {
-		return nil
+	if t, ok := Lookup(e.Type); ok {
+		return t.Check(e)
 	}
-	return t.Check(e)
+	return nil
 }
 
-// DisplayName is "{flag} {country name} {number}", plus " · {key}" when many.
 func DisplayName(flag, countryName string, number int, key string, many bool) string {
-	var b strings.Builder
+	s := countryName + " " + strconv.Itoa(number)
 	if flag != "" {
-		b.WriteString(flag)
-		b.WriteByte(' ')
+		s = flag + " " + s
 	}
-	b.WriteString(countryName)
-	b.WriteByte(' ')
-	b.WriteString(strconv.Itoa(number))
 	if many {
-		b.WriteString(" · ")
-		b.WriteString(key)
+		s += " · " + key
 	}
-	return b.String()
+	return s
 }
 
 func maskVlessXHTTP(e Endpoint) Endpoint {
@@ -129,8 +116,7 @@ func checkVlessXHTTP(e render.RenderedEndpoint) []string {
 	if e.Host == "" {
 		out = append(out, "the host is empty")
 	}
-	path := e.Params["path"]
-	switch {
+	switch path := e.Params["path"]; {
 	case path == "":
 		out = append(out, "params.path is missing")
 	case !strings.HasPrefix(path, "/"):
@@ -155,13 +141,10 @@ func checkVlessXHTTP(e render.RenderedEndpoint) []string {
 
 func xhttpHost(e Endpoint) string { return cmp.Or(e.Params["host"], e.Host) }
 
-// uriVlessXHTTP preserves setup.sh's parameter order and encoding.
 func uriVlessXHTTP(e Endpoint) string {
 	q := url.QueryEscape
-	u := fmt.Sprintf(
-		"vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=%s&host=%s&alpn=%s&type=xhttp&path=%s&mode=%s",
-		e.Credential, e.Host, e.Port, q(e.Params["sni"]), q(e.Params["fp"]), q(xhttpHost(e)), q(e.Params["alpn"]), q(e.Params["path"]), q(e.Params["mode"]),
-	)
+	u := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=%s&host=%s&alpn=%s&type=xhttp&path=%s&mode=%s",
+		e.Credential, e.Host, e.Port, q(e.Params["sni"]), q(e.Params["fp"]), q(xhttpHost(e)), q(e.Params["alpn"]), q(e.Params["path"]), q(e.Params["mode"]))
 	if e.DisplayName != "" {
 		u += "#" + url.PathEscape(e.DisplayName)
 	}

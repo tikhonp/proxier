@@ -14,32 +14,29 @@ var today []byte
 
 func Today() []byte { return bytes.Clone(today) }
 
-func afterLine(b []byte, pat string) int {
+func insertAt(b []byte, pat, s string, after bool) []byte {
 	loc := regexp.MustCompile(pat).FindIndex(b)
 	if loc == nil {
 		panic("paramstest: no match for " + pat)
 	}
-	return loc[1]
+	i := loc[0]
+	if after {
+		i = loc[1]
+	}
+	return bytes.Join([][]byte{b[:i], []byte(s), b[i:]}, nil)
 }
 
 func WithEnd(b []byte) []byte {
-	i := afterLine(b, `(?m)^:local dohForwarder .*\n`)
-	return bytes.Join([][]byte{b[:i], []byte("# END PARAMETERS\n"), b[i:]}, nil)
+	return insertAt(b, `(?m)^:local dohForwarder .*\n`, "# END PARAMETERS\n", true)
 }
 
 func Annotated() []byte {
 	b := Annotate(Annotate(Annotate(Today(), "subUrl", "@fill subscription-link"), "vpnList", "@fill routing-address-list"), "dohForwarder", "@fill routing-doh-forwarder")
-	i := afterLine(b, `(?m)^:local dohForwarder .*\n`)
-	key := "\n# Proxier's public key: the proxier user logs in with it\n# @fill proxier-ssh-key\n:local proxierKey \"\"\n# END PARAMETERS\n"
-	return bytes.Join([][]byte{b[:i], []byte(key), b[i:]}, nil)
+	return insertAt(b, `(?m)^:local dohForwarder .*\n`, "\n# Proxier's public key: the proxier user logs in with it\n# @fill proxier-ssh-key\n:local proxierKey \"\"\n# END PARAMETERS\n", true)
 }
 
 func Annotate(b []byte, name, comment string) []byte {
-	loc := regexp.MustCompile(`(?m)^:local ` + regexp.QuoteMeta(name) + `[ \t]`).FindIndex(b)
-	if loc == nil {
-		panic("paramstest: no :local " + name + " line")
-	}
-	return bytes.Join([][]byte{b[:loc[0]], []byte("# " + comment + "\n"), b[loc[0]:]}, nil)
+	return insertAt(b, `(?m)^:local `+regexp.QuoteMeta(name)+`[ \t]`, "# "+comment+"\n", false)
 }
 
 func Replace(b []byte, old, new string) []byte {

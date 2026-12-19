@@ -37,20 +37,14 @@ import (
 )
 
 const (
-	MaxResults     = 200
-	lookupChunk    = 500
-	MatchExact     = "exact"
-	MatchSuffix    = "suffix"
-	MatchAbove     = "above"
-	JobRefresh     = "routing.catalog_refresh"
-	FailingAfter   = 3
-	archiveMax     = 32 << 20
-	unpackedMax    = 128 << 20
-	commitAnswer   = 4 << 10
-	exportMax      = 16 << 20
-	exportTemplate = "{group}|{site}|{data}"
-	writeBatch     = 5000
-	stmtBatch      = 1000
+	MaxResults                            = 200
+	lookupChunk                           = 500
+	MatchExact, MatchSuffix, MatchAbove   = "exact", "suffix", "above"
+	JobRefresh                            = "routing.catalog_refresh"
+	FailingAfter                          = 3
+	archiveMax, unpackedMax, commitAnswer = 32 << 20, 128 << 20, 4 << 10
+	exportMax, writeBatch, stmtBatch      = 16 << 20, 5000, 1000
+	exportTemplate                        = "{group}|{site}|{data}"
 
 	sourceCols  = `source, generation, refreshed_at, revision, entries, failures, failing_since, last_error, notified`
 	liveEntries = `routing_catalog_entries e JOIN routing_catalog_sources s ON s.source = e.source AND s.generation = e.generation`
@@ -67,12 +61,9 @@ var (
 )
 
 type Entry struct {
-	Source  string `db:"source"`
-	Kind    string `db:"kind"`
-	Name    string `db:"name"`
-	Group   string `db:"grp"`
-	Sites   int    `db:"sites"`
-	Domains int    `db:"domains"`
+	Source, Kind, Name string
+	Group              string `db:"grp"`
+	Sites, Domains     int
 }
 type Result struct {
 	Entry
@@ -119,33 +110,26 @@ type Deps struct {
 type Service struct{ d Deps }
 
 type sourceRow struct {
-	Source       string  `db:"source"`
-	Generation   int64   `db:"generation"`
-	RefreshedAt  db.Time `db:"refreshed_at"`
-	Revision     string  `db:"revision"`
-	Entries      int     `db:"entries"`
-	Failures     int     `db:"failures"`
-	FailingSince db.Time `db:"failing_since"`
-	LastError    string  `db:"last_error"`
-	Notified     bool    `db:"notified"`
+	Source, Revision  string
+	LastError         string `db:"last_error"`
+	Generation        int64
+	Entries, Failures int
+	Notified          bool
+	RefreshedAt       db.Time `db:"refreshed_at"`
+	FailingSince      db.Time `db:"failing_since"`
 }
 type entryRow struct {
 	Entry
-	Generation int64 `db:"generation"`
+	Generation int64
 }
 type domainRow struct {
-	Source     string `db:"source"`
-	Generation int64  `db:"generation"`
-	Name       string `db:"name"`
-	Domain     string `db:"domain"`
-	Exact      bool   `db:"exact"`
-	Attrs      string `db:"attrs"`
+	Source, Name, Domain, Attrs string
+	Generation                  int64
+	Exact                       bool
 }
 type includeRow struct {
-	Generation int64  `db:"generation"`
-	List       string `db:"list"`
-	Included   string `db:"included"`
-	Filter     string `db:"filter"`
+	List, Included, Filter string
+	Generation             int64
 }
 type generation struct {
 	source, revision string
@@ -158,60 +142,48 @@ type catalogPayload struct {
 	Failed map[string]bool `json:"failed,omitempty"`
 }
 
-func New(d Deps) *Service {
-	if d.Now == nil {
-		d.Now = time.Now
-	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	return &Service{d: d}
-}
-
+func New(d Deps) *Service           { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
 func portalOf(source string) string { p, _ := strings.CutPrefix(source, "iplist:"); return p }
-
 func (s *Service) sources(ctx context.Context, q sqlx.QueryerContext) ([]sourceRow, error) {
 	return db.Select[sourceRow](ctx, q, `SELECT `+sourceCols+` FROM routing_catalog_sources ORDER BY CASE source WHEN 'v2fly' THEN 0 WHEN 'iplist:main' THEN 1 WHEN 'iplist:beta' THEN 2 ELSE 3 END`)
 }
 func (s *Service) getSource(ctx context.Context, source string) (sourceRow, error) {
 	return db.Get[sourceRow](ctx, s.d.DB.R, `SELECT `+sourceCols+` FROM routing_catalog_sources WHERE source = ?`, source)
 }
-
 func (s *Service) Status(ctx context.Context) ([]SourceStatus, error) {
 	rows, err := s.sources(ctx, s.d.DB.R)
 	return store.Map(rows, func(r sourceRow) SourceStatus {
 		return SourceStatus{Source: r.Source, RefreshedAt: r.RefreshedAt.Time, Entries: r.Entries, Failures: r.Failures, FailingSince: r.FailingSince.Time, LastError: r.LastError}
 	}), err
 }
-
 func (s *Service) Counts(ctx context.Context) (map[string]int, error) {
 	return db.SelectMap[string, int](ctx, s.d.DB.R, `SELECT e.source AS k, count(*) AS v FROM `+liveEntries+` GROUP BY e.source`)
 }
-
-func (s *Service) Matches(ctx context.Context, q Query) (v2fly, iplist int, err error) {
+func (s *Service) Matches(ctx context.Context, q Query) (int, int, error) {
 	text := strings.ToLower(strings.TrimSpace(q.Q))
 	if text == "" {
 		return 0, 0, nil
 	}
-	if v2fly, err = db.Count(ctx, s.d.DB.R, `SELECT count(*) FROM `+liveEntries+` WHERE instr(e.name, ?) > 0 AND e.source = 'v2fly'`, text); err != nil {
-		return 0, 0, err
-	}
-	iplist, err = db.Count(ctx, s.d.DB.R, `SELECT count(*) FROM `+liveEntries+` WHERE instr(e.name, ?) > 0 AND e.source LIKE 'iplist:%'`, text)
-	return v2fly, iplist, err
+	c, err := db.Get[struct{ V, I int }](ctx, s.d.DB.R, `SELECT coalesce(sum(e.source = 'v2fly'), 0) AS v, coalesce(sum(e.source LIKE 'iplist:%'), 0) AS i FROM `+liveEntries+` WHERE instr(e.name, ?) > 0`, text)
+	return c.V, c.I, err
 }
 
 func (s *Service) servicesBySelector(ctx context.Context, scope access.Scope) (map[string]services.Row, error) {
 	svcs, err := s.d.Services.List(ctx, scope, services.Filter{})
-	if err != nil {
-		return nil, err
-	}
 	bySel := make(map[string]services.Row, len(svcs))
 	for _, r := range svcs {
 		if r.Selector != "" {
 			bySel[r.Selector] = r
 		}
 	}
-	return bySel, nil
+	return bySel, err
+}
+func attachService(bySel map[string]services.Row, sel string) (*services.Item, []string) {
+	if row, ok := bySel[sel]; ok {
+		it := row.Item
+		return &it, row.Lists
+	}
+	return nil, nil
 }
 
 func (s *Service) Search(ctx context.Context, q Query) (results []Result, more int, err error) {
@@ -219,67 +191,56 @@ func (s *Service) Search(ctx context.Context, q Query) (results []Result, more i
 	if text == "" {
 		return nil, 0, nil
 	}
-	limit := q.Limit
-	if limit <= 0 || limit > MaxResults {
-		limit = MaxResults
-	}
+	limit := store.Pick(q.Limit > 0 && q.Limit <= MaxResults, q.Limit, MaxResults)
 	where, args := []string{"instr(e.name, ?) > 0"}, []any{text}
-	switch q.Source {
-	case "v2fly":
-		where = append(where, "e.source = 'v2fly'")
-	case "iplist":
-		where = append(where, "e.source LIKE 'iplist:%'")
+	if q.Source == "v2fly" || q.Source == "iplist" {
+		where = append(where, store.Pick(q.Source == "v2fly", "e.source = 'v2fly'", "e.source LIKE 'iplist:%'"))
 	}
-	if q.Kind == "list" || q.Kind == "site" || q.Kind == "group" {
+	if slices.Contains([]string{"list", "site", "group"}, q.Kind) {
 		where, args = append(where, "e.kind = ?"), append(args, q.Kind)
 	}
 	if slices.Contains(selector.Portals, q.Portal) {
 		where, args = append(where, "e.source = ?"), append(args, "iplist:"+q.Portal)
 	}
 	from := ` FROM ` + liveEntries + ` WHERE ` + strings.Join(where, " AND ")
-	total, err := db.Count(ctx, s.d.DB.R, `SELECT count(*)`+from, args...)
-	if err != nil {
-		return nil, 0, err
-	}
 	type searchRow struct {
 		Entry
 		RefreshedAt db.Time `db:"refreshed_at"`
 	}
-	rows, err := db.Select[searchRow](ctx, s.d.DB.R, `SELECT e.source, e.kind, e.name, e.grp, e.sites, e.domains, s.refreshed_at`+from+
-		` ORDER BY CASE e.kind WHEN 'list' THEN 0 WHEN 'group' THEN 1 ELSE 2 END, e.name, CASE e.source WHEN 'iplist:main' THEN 1 WHEN 'iplist:beta' THEN 2 WHEN 'iplist:russia' THEN 3 ELSE 0 END LIMIT ?`, append(args, limit)...)
-	if err != nil {
-		return nil, 0, err
-	}
-	var names []string
-	for _, r := range rows {
-		if r.Source != "v2fly" {
-			names = append(names, r.Name)
-		}
-	}
-	sp, err := s.speller(ctx, names)
-	if err != nil {
-		return nil, 0, err
-	}
-	bySel, err := s.servicesBySelector(ctx, q.Scope)
+	total := store.Load(&err, func() (int, error) { return db.Count(ctx, s.d.DB.R, `SELECT count(*)`+from, args...) })
+	rows := store.Load(&err, func() ([]searchRow, error) {
+		return db.Select[searchRow](ctx, s.d.DB.R, `SELECT e.source, e.kind, e.name, e.grp, e.sites, e.domains, s.refreshed_at`+from+
+			` ORDER BY CASE e.kind WHEN 'list' THEN 0 WHEN 'group' THEN 1 ELSE 2 END, e.name, CASE e.source WHEN 'iplist:main' THEN 1 WHEN 'iplist:beta' THEN 2 WHEN 'iplist:russia' THEN 3 ELSE 0 END LIMIT ?`, append(args, limit)...)
+	})
+	sp := store.Load(&err, func() (*speller, error) {
+		return s.speller(ctx, iplistNames(rows, func(r searchRow) (string, string) { return r.Source, r.Name }))
+	})
+	bySel := store.Load(&err, func() (map[string]services.Row, error) { return s.servicesBySelector(ctx, q.Scope) })
 	if err != nil {
 		return nil, 0, err
 	}
 	now := s.d.Now()
 	for _, r := range rows {
-		res := Result{
-			Entry: r.Entry, Portal: portalOf(r.Source), Selector: sp.selectorFor(r.Source, r.Name),
-			Selectable: r.Source == "v2fly" || sp.selectable(portalOf(r.Source), r.Kind, r.Name),
-		}
+		p := portalOf(r.Source)
+		res := Result{Entry: r.Entry, Portal: p, Selector: sp.selectorFor(r.Source, r.Name), Selectable: r.Source == "v2fly" || sp.selectable(p, r.Kind, r.Name)}
 		if !r.RefreshedAt.IsZero() {
 			res.Age = now.Sub(r.RefreshedAt.Time)
 		}
-		if row, ok := bySel[res.Selector]; ok && res.Selectable {
-			it := row.Item
-			res.Service, res.Lists = &it, row.Lists
+		if res.Selectable {
+			res.Service, res.Lists = attachService(bySel, res.Selector)
 		}
 		results = append(results, res)
 	}
 	return results, total - len(results), nil
+}
+
+func iplistNames[T any](rows []T, fn func(T) (source, name string)) (out []string) {
+	for _, r := range rows {
+		if src, name := fn(r); src != "v2fly" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func Spell(portal, name string, has func(portal, name string) bool) string {
@@ -299,11 +260,7 @@ type speller struct{ any, site map[[2]string]bool }
 func (s *Service) speller(ctx context.Context, names []string) (*speller, error) {
 	sp := &speller{any: map[[2]string]bool{}, site: map[[2]string]bool{}}
 	for i := 0; i < len(names); i += lookupChunk {
-		rows, err := db.SelectIn[struct {
-			Source string `db:"source"`
-			Kind   string `db:"kind"`
-			Name   string `db:"name"`
-		}](ctx, s.d.DB.R, `SELECT e.source, e.kind, e.name FROM `+liveEntries+` WHERE e.source LIKE 'iplist:%' AND e.name IN (?)`, names[i:min(i+lookupChunk, len(names))])
+		rows, err := db.SelectIn[struct{ Source, Kind, Name string }](ctx, s.d.DB.R, `SELECT e.source, e.kind, e.name FROM `+liveEntries+` WHERE e.source LIKE 'iplist:%' AND e.name IN (?)`, names[i:min(i+lookupChunk, len(names))])
 		if err != nil {
 			return nil, err
 		}
@@ -317,29 +274,23 @@ func (s *Service) speller(ctx context.Context, names []string) (*speller, error)
 	}
 	return sp, nil
 }
-
 func (sp *speller) has(portal, name string) bool     { return sp.any[[2]string{portal, name}] }
 func (sp *speller) spell(portal, name string) string { return Spell(portal, name, sp.has) }
 func (sp *speller) selectable(portal, kind, name string) bool {
 	return kind != "group" || !sp.site[[2]string{portal, name}]
 }
 func (sp *speller) selectorFor(source, name string) string {
-	if source == "v2fly" {
-		return "v2fly:" + name
-	}
-	return sp.spell(portalOf(source), name)
+	return store.Pick(source == "v2fly", "v2fly:"+name, sp.spell(portalOf(source), name))
 }
 
-func (s *Service) Offers(ctx context.Context, tag string) ([]string, error) {
-	var out []string
-	if ok, err := db.Exists(ctx, s.d.DB.R, `SELECT count(*) FROM `+liveEntries+` WHERE e.source = 'v2fly' AND e.kind = 'list' AND e.name = ?`, tag); err != nil {
-		return nil, err
-	} else if ok {
-		out = append(out, "v2fly:"+tag)
-	}
-	sp, err := s.speller(ctx, []string{tag})
+func (s *Service) Offers(ctx context.Context, tag string) (out []string, err error) {
+	ok, err := db.Exists(ctx, s.d.DB.R, `SELECT count(*) FROM `+liveEntries+` WHERE e.source = 'v2fly' AND e.kind = 'list' AND e.name = ?`, tag)
+	sp := store.Load(&err, func() (*speller, error) { return s.speller(ctx, []string{tag}) })
 	if err != nil {
 		return nil, err
+	}
+	if ok {
+		out = append(out, "v2fly:"+tag)
 	}
 	for _, p := range selector.Portals {
 		if sp.has(p, tag) {
@@ -350,47 +301,30 @@ func (s *Service) Offers(ctx context.Context, tag string) ([]string, error) {
 }
 
 func (s *Service) WhereAre(ctx context.Context, names []string, except string) ([]Holder, time.Time, error) {
-	srcs, err := s.sources(ctx, s.d.DB.R)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	refreshed := make(map[string]time.Time, len(srcs))
-	for _, r := range srcs {
-		refreshed[r.Source] = r.RefreshedAt.Time
-	}
 	type holding struct {
-		Source string `db:"source"`
-		Name   string `db:"name"`
-		Domain string `db:"domain"`
+		Source, Name, Domain string
+		RefreshedAt          db.Time `db:"refreshed_at"`
 	}
-	var sites []string
 	var rows []holding
-	for i := 0; i < len(names); i += lookupChunk {
-		part, err := db.SelectIn[holding](ctx, s.d.DB.R, `SELECT DISTINCT d.source, d.name, d.domain FROM `+liveDomains+` WHERE d.domain IN (?)`, names[i:min(i+lookupChunk, len(names))])
-		if err != nil {
-			return nil, time.Time{}, err
-		}
-		rows = append(rows, part...)
-		for _, r := range part {
-			if r.Source != "v2fly" {
-				sites = append(sites, r.Name)
-			}
-		}
+	var err error
+	for i := 0; i < len(names) && err == nil; i += lookupChunk {
+		part, perr := db.SelectIn[holding](ctx, s.d.DB.R, `SELECT DISTINCT d.source, d.name, d.domain, s.refreshed_at FROM `+liveDomains+` WHERE d.domain IN (?)`, names[i:min(i+lookupChunk, len(names))])
+		rows, err = append(rows, part...), perr
 	}
-	sp, err := s.speller(ctx, sites)
+	sp := store.Load(&err, func() (*speller, error) {
+		return s.speller(ctx, iplistNames(rows, func(r holding) (string, string) { return r.Source, r.Name }))
+	})
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	held, source := map[string]map[string]bool{}, map[string]string{}
+	held, refreshed := map[string]map[string]bool{}, map[string]time.Time{}
 	for _, r := range rows {
-		sel := sp.selectorFor(r.Source, r.Name)
-		if sel == except {
-			continue
+		if sel := sp.selectorFor(r.Source, r.Name); sel != except {
+			if held[sel] == nil {
+				held[sel] = map[string]bool{}
+			}
+			held[sel][r.Domain], refreshed[sel] = true, r.RefreshedAt.Time
 		}
-		if held[sel] == nil {
-			held[sel] = map[string]bool{}
-		}
-		held[sel][r.Domain], source[sel] = true, r.Source
 	}
 	out := make([]Holder, 0, len(held))
 	for sel, n := range held {
@@ -402,7 +336,7 @@ func (s *Service) WhereAre(ctx context.Context, names []string, except string) (
 	if len(out) == 0 {
 		return nil, time.Time{}, nil
 	}
-	return out, refreshed[source[out[0].Selector]], nil
+	return out, refreshed[out[0].Selector], nil
 }
 
 func (s *Service) Lookup(ctx context.Context, host, registrable string) ([]Suggestion, error) {
@@ -413,55 +347,36 @@ func (s *Service) Lookup(ctx context.Context, host, registrable string) ([]Sugge
 		}
 		on = append(on, p)
 	}
-	rows, err := db.SelectIn[struct {
-		Source  string `db:"source"`
-		Name    string `db:"name"`
-		Domain  string `db:"domain"`
-		Exact   bool   `db:"exact"`
-		Attrs   string `db:"attrs"`
-		Domains int    `db:"domains"`
-	}](ctx, s.d.DB.R, `SELECT d.source, d.name, d.domain, d.exact, d.attrs, coalesce(e.domains, 0) AS domains FROM `+liveDomains+
-		` LEFT JOIN routing_catalog_entries e ON e.source = d.source AND e.generation = d.generation AND e.kind = CASE d.source WHEN 'v2fly' THEN 'list' ELSE 'site' END AND e.name = d.name WHERE d.domain IN (?)`,
-		append(slices.Clone(on), domain.Parents(registrable)...))
+	type lrow struct {
+		Source, Name, Domain, Attrs string
+		Exact                       bool
+		Domains                     int
+	}
+	var err error
+	rows := store.Load(&err, func() ([]lrow, error) {
+		return db.SelectIn[lrow](ctx, s.d.DB.R, `SELECT d.source, d.name, d.domain, d.exact, d.attrs, coalesce(e.domains, 0) AS domains FROM `+liveDomains+
+			` LEFT JOIN routing_catalog_entries e ON e.source = d.source AND e.generation = d.generation AND e.kind = CASE d.source WHEN 'v2fly' THEN 'list' ELSE 'site' END AND e.name = d.name WHERE d.domain IN (?)`,
+			append(slices.Clone(on), domain.Parents(registrable)...))
+	})
+	sp := store.Load(&err, func() (*speller, error) {
+		return s.speller(ctx, iplistNames(rows, func(r lrow) (string, string) { return r.Source, r.Name }))
+	})
+	bySel := store.Load(&err, func() (map[string]services.Row, error) { return s.servicesBySelector(ctx, access.All) })
 	if err != nil {
 		return nil, err
 	}
-	var sites []string
+	rank, best, attrs := map[string]int{MatchExact: 0, MatchSuffix: 1, MatchAbove: 2}, map[string]Suggestion{}, map[string]string{}
 	for _, r := range rows {
-		if r.Source != "v2fly" {
-			sites = append(sites, r.Name)
-		}
-	}
-	sp, err := s.speller(ctx, sites)
-	if err != nil {
-		return nil, err
-	}
-	rank := map[string]int{MatchExact: 0, MatchSuffix: 1, MatchAbove: 2}
-	best, attrs := map[string]Suggestion{}, map[string]string{}
-	for _, r := range rows {
-		var match string
-		switch {
-		case slices.Contains(on, r.Domain) && r.Exact:
-			match = MatchExact
-		case slices.Contains(on, r.Domain):
-			match = MatchSuffix
-		case !r.Exact:
-			match = MatchAbove
-		default:
+		match := MatchAbove
+		if slices.Contains(on, r.Domain) {
+			match = store.Pick(r.Exact, MatchExact, MatchSuffix)
+		} else if r.Exact {
 			continue
 		}
-		sg := Suggestion{Selector: sp.selectorFor(r.Source, r.Name), Kind: "list", Portal: portalOf(r.Source), Match: match, Name: r.Domain, Domains: r.Domains}
-		if r.Source != "v2fly" {
-			sg.Kind = "site"
+		sg := Suggestion{Selector: sp.selectorFor(r.Source, r.Name), Kind: store.Pick(r.Source == "v2fly", "list", "site"), Portal: portalOf(r.Source), Match: match, Name: r.Domain, Domains: r.Domains}
+		if b, ok := best[sg.Selector]; !ok || rank[match] < rank[b.Match] {
+			best[sg.Selector], attrs[sg.Selector] = sg, r.Attrs
 		}
-		if b, ok := best[sg.Selector]; ok && rank[b.Match] <= rank[match] {
-			continue
-		}
-		best[sg.Selector], attrs[sg.Selector] = sg, r.Attrs
-	}
-	bySel, err := s.servicesBySelector(ctx, access.All)
-	if err != nil {
-		return nil, err
 	}
 	out := make([]Suggestion, 0, len(best))
 	for sel, sg := range best {
@@ -470,27 +385,19 @@ func (s *Service) Lookup(ctx context.Context, host, registrable string) ([]Sugge
 				return nil, err
 			}
 		}
-		if row, ok := bySel[sel]; ok {
-			it := row.Item
-			sg.Service, sg.Lists = &it, row.Lists
-		}
+		sg.Service, sg.Lists = attachService(bySel, sel)
 		out = append(out, sg)
 	}
 	slices.SortFunc(out, func(a, b Suggestion) int {
-		b2i := func(v bool) int {
-			if v {
-				return 1
-			}
-			return 0
-		}
-		return cmp.Or(cmp.Compare(b2i(a.Match == MatchAbove), b2i(b.Match == MatchAbove)), cmp.Compare(b2i(a.Kind != "list"), b2i(b.Kind != "list")), cmp.Compare(a.Domains, b.Domains), strings.Compare(a.Selector, b.Selector))
+		return cmp.Or(cmp.Compare(store.Rank(a.Match != MatchAbove), store.Rank(b.Match != MatchAbove)),
+			cmp.Compare(store.Rank(a.Kind == "list"), store.Rank(b.Kind == "list")),
+			cmp.Compare(a.Domains, b.Domains), strings.Compare(a.Selector, b.Selector))
 	})
 	return out, nil
 }
 
-func (s *Service) includers(ctx context.Context, list, attrs string) ([]string, error) {
+func (s *Service) includers(ctx context.Context, list, attrs string) (out []string, err error) {
 	have, seen, next := strings.Fields(attrs), map[string]bool{list: true}, []string{list}
-	var out []string
 	for len(next) > 0 {
 		rows, err := db.SelectIn[includeRow](ctx, s.d.DB.R, `SELECT i.generation, i.list, i.included, i.filter FROM routing_catalog_includes i JOIN routing_catalog_sources s ON s.source = 'v2fly' AND s.generation = i.generation WHERE i.included IN (?)`, next)
 		if err != nil {
@@ -499,8 +406,7 @@ func (s *Service) includers(ctx context.Context, list, attrs string) ([]string, 
 		next = nil
 		for _, r := range rows {
 			if !seen[r.List] && takes(r.Filter, have) {
-				seen[r.List] = true
-				out, next = append(out, r.List), append(next, r.List)
+				seen[r.List], out, next = true, append(out, r.List), append(next, r.List)
 			}
 		}
 	}
@@ -509,19 +415,23 @@ func (s *Service) includers(ctx context.Context, list, attrs string) ([]string, 
 }
 
 func takes(filter string, attrs []string) bool {
-	for _, f := range strings.Fields(filter) {
+	return !slices.ContainsFunc(strings.Fields(filter), func(f string) bool {
 		if a, ok := strings.CutPrefix(f, "@-"); ok {
-			if slices.Contains(attrs, "@"+a) {
-				return false
-			}
-		} else if !slices.Contains(attrs, f) {
-			return false
+			return slices.Contains(attrs, "@"+a)
 		}
-	}
-	return true
+		return !slices.Contains(attrs, f)
+	})
 }
 
 // ---- Fetching, writing & refresh job ----------------------------------------
+
+func (s *Service) fetchBody(ctx context.Context, u string, max int64) ([]byte, error) {
+	status, body, err := s.d.Fetch.Get(ctx, u, max)
+	if err == nil && status != http.StatusOK {
+		err = &sources.HTTPError{URL: u, Status: status}
+	}
+	return body, err
+}
 
 func (s *Service) fetchV2fly(ctx context.Context, cur sourceRow) (generation, error) {
 	ep, hdr := s.d.Endpoints, http.Header{"Accept": {"application/vnd.github.sha"}}
@@ -540,19 +450,8 @@ func (s *Service) fetchV2fly(ctx context.Context, cur sourceRow) (generation, er
 	if commit != "" && commit == cur.Revision && cur.Generation > 0 {
 		return generation{}, errUnchanged
 	}
-	ref := commit
-	if ref == "" {
-		ref = "master"
-	}
-	u := ep.Codeload + "v2fly/domain-list-community/tar.gz/" + ref
-	status, body, err := s.d.Fetch.Get(ctx, u, archiveMax)
-	if err != nil {
-		return generation{}, err
-	}
-	if status != http.StatusOK {
-		return generation{}, &sources.HTTPError{URL: u, Status: status}
-	}
-	files, err := unpack(body)
+	body, err := s.fetchBody(ctx, ep.Codeload+"v2fly/domain-list-community/tar.gz/"+cmp.Or(commit, "master"), archiveMax)
+	files := store.Load(&err, func() (map[string]string, error) { return unpack(body) })
 	if err != nil {
 		return generation{}, err
 	}
@@ -608,8 +507,7 @@ func build(files map[string]string) generation {
 		}
 		g.entries = append(g.entries, entryRow{Entry: Entry{Source: "v2fly", Kind: "list", Name: name, Domains: count}})
 		for _, e := range l.Entries {
-			attrs := store.Map(e.Attrs, func(a string) string { return "@" + a })
-			g.domains = append(g.domains, domainRow{Source: "v2fly", Name: name, Domain: e.Name, Exact: e.Exact, Attrs: strings.Join(attrs, " ")})
+			g.domains = append(g.domains, domainRow{Source: "v2fly", Name: name, Domain: e.Name, Exact: e.Exact, Attrs: strings.Join(store.Map(e.Attrs, func(a string) string { return "@" + a }), " ")})
 		}
 		for _, inc := range l.Includes {
 			g.includes = append(g.includes, includeRow{List: name, Included: inc.Name, Filter: inc.Filter()})
@@ -619,13 +517,9 @@ func build(files map[string]string) generation {
 }
 
 func (s *Service) fetchIplist(ctx context.Context, p sources.Portal, cur sourceRow) (generation, error) {
-	u := p.Base + "?format=custom&data=domains&wildcard=1&template=" + url.QueryEscape(exportTemplate)
-	status, body, err := s.d.Fetch.Get(ctx, u, exportMax)
+	body, err := s.fetchBody(ctx, p.Base+"?format=custom&data=domains&wildcard=1&template="+url.QueryEscape(exportTemplate), exportMax)
 	if err != nil {
 		return generation{}, err
-	}
-	if status != http.StatusOK {
-		return generation{}, &sources.HTTPError{URL: u, Status: status}
 	}
 	sum := sha256.Sum256(body)
 	rev := hex.EncodeToString(sum[:])
@@ -642,8 +536,7 @@ func parseExport(source, body string) generation {
 		group   string
 		domains map[string]bool
 	}
-	sites, groups := map[string]*site{}, map[string]map[string]bool{}
-	var order []string
+	sites, gSites, gDom, order := map[string]*site{}, map[string]map[string]bool{}, map[string]map[string]bool{}, []string(nil)
 	for line := range strings.Lines(body) {
 		parts := strings.SplitN(strings.TrimSpace(line), "|", 3)
 		if len(parts) != 3 {
@@ -656,21 +549,14 @@ func parseExport(source, body string) generation {
 		if sites[sn] == nil {
 			sites[sn], order = &site{group: g, domains: map[string]bool{}}, append(order, sn)
 		}
-		sites[sn].domains[d] = true
-		if groups[g] == nil {
-			groups[g] = map[string]bool{}
+		if gSites[g] == nil {
+			gSites[g], gDom[g] = map[string]bool{}, map[string]bool{}
 		}
-		groups[g][sn] = true
+		sites[sn].domains[d], gSites[g][sn], gDom[g][d] = true, true, true
 	}
 	gen := generation{source: source}
-	for g, ss := range groups {
-		names := map[string]bool{}
-		for sn := range ss {
-			for d := range sites[sn].domains {
-				names[d] = true
-			}
-		}
-		gen.entries = append(gen.entries, entryRow{Entry: Entry{Source: source, Kind: "group", Name: g, Sites: len(ss), Domains: len(names)}})
+	for g, ss := range gSites {
+		gen.entries = append(gen.entries, entryRow{Entry: Entry{Source: source, Kind: "group", Name: g, Sites: len(ss), Domains: len(gDom[g])}})
 	}
 	for _, sn := range order {
 		st := sites[sn]
@@ -684,10 +570,10 @@ func parseExport(source, body string) generation {
 
 func (s *Service) write(ctx context.Context, g generation) error {
 	cur, err := s.getSource(ctx, g.source)
-	if err != nil {
-		return err
+	if err == nil {
+		err = s.deleteStale(ctx, g.source, cur.Generation, false)
 	}
-	if err := s.deleteStale(ctx, g.source, cur.Generation, false); err != nil {
+	if err != nil {
 		return err
 	}
 	gen := cur.Generation + 1
@@ -700,17 +586,16 @@ func (s *Service) write(ctx context.Context, g generation) error {
 	for i := range g.includes {
 		g.includes[i].Generation = gen
 	}
-	if err := insertBatches(ctx, s.d.DB, `INSERT OR IGNORE INTO routing_catalog_entries (source, generation, kind, name, grp, sites, domains) VALUES (:source, :generation, :kind, :name, :grp, :sites, :domains)`, g.entries); err != nil {
+	if err = insertBatches(ctx, s.d.DB, `INSERT OR IGNORE INTO routing_catalog_entries (source, generation, kind, name, grp, sites, domains) VALUES (:source, :generation, :kind, :name, :grp, :sites, :domains)`, g.entries); err != nil {
 		return err
 	}
-	if err := insertBatches(ctx, s.d.DB, `INSERT INTO routing_catalog_domains (source, generation, name, domain, exact, attrs) VALUES (:source, :generation, :name, :domain, :exact, :attrs)`, g.domains); err != nil {
+	if err = insertBatches(ctx, s.d.DB, `INSERT INTO routing_catalog_domains (source, generation, name, domain, exact, attrs) VALUES (:source, :generation, :name, :domain, :exact, :attrs)`, g.domains); err != nil {
 		return err
 	}
-	if err := insertBatches(ctx, s.d.DB, `INSERT OR IGNORE INTO routing_catalog_includes (generation, list, included, filter) VALUES (:generation, :list, :included, :filter)`, g.includes); err != nil {
+	if err = insertBatches(ctx, s.d.DB, `INSERT OR IGNORE INTO routing_catalog_includes (generation, list, included, filter) VALUES (:generation, :list, :included, :filter)`, g.includes); err != nil {
 		return err
 	}
-	if err := store.WriteExec(ctx, s.d.DB, `UPDATE routing_catalog_sources SET generation = ?, refreshed_at = ?, revision = ?, entries = ?, failures = 0, last_error = '', failing_since = NULL, notified = 0 WHERE source = ?`,
-		gen, db.At(s.d.Now()), g.revision, len(g.entries), g.source); err != nil {
+	if err = store.WriteExec(ctx, s.d.DB, `UPDATE routing_catalog_sources SET generation = ?, refreshed_at = ?, revision = ?, entries = ?, failures = 0, last_error = '', failing_since = NULL, notified = 0 WHERE source = ?`, gen, db.At(s.d.Now()), g.revision, len(g.entries), g.source); err != nil {
 		return err
 	}
 	return s.deleteStale(ctx, g.source, gen, false)
@@ -719,14 +604,7 @@ func (s *Service) write(ctx context.Context, g generation) error {
 func insertBatches[T any](ctx context.Context, d *db.DB, query string, rows []T) error {
 	for i := 0; i < len(rows); i += writeBatch {
 		part := rows[i:min(i+writeBatch, len(rows))]
-		if err := d.Write(ctx, func(tx *sqlx.Tx) error {
-			for j := 0; j < len(part); j += stmtBatch {
-				if _, err := sqlx.NamedExecContext(ctx, tx, query, part[j:min(j+stmtBatch, len(part))]); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
+		if err := d.Write(ctx, func(tx *sqlx.Tx) error { return store.InsertBatch(ctx, tx, query, part, stmtBatch) }); err != nil {
 			return err
 		}
 	}
@@ -734,10 +612,7 @@ func insertBatches[T any](ctx context.Context, d *db.DB, query string, rows []T)
 }
 
 func (s *Service) deleteStale(ctx context.Context, source string, keep int64, olderOnly bool) error {
-	op := "<>"
-	if olderOnly {
-		op = "<"
-	}
+	op := store.Pick(olderOnly, "<", "<>")
 	for _, tbl := range []string{"routing_catalog_domains", "routing_catalog_entries"} {
 		if _, err := db.PruneBatches(ctx, s.d.DB, store.PruneBatch, `DELETE FROM `+tbl+` WHERE rowid IN (SELECT rowid FROM `+tbl+` WHERE source = ? AND generation `+op+` ? LIMIT ?)`, source, keep); err != nil {
 			return err
@@ -752,19 +627,13 @@ func (s *Service) deleteStale(ctx context.Context, source string, keep int64, ol
 
 func (s *Service) Prune(ctx context.Context) error {
 	id, err := s.ActiveJob(ctx)
-	if err != nil {
-		return err
-	}
-	srcs, err := s.sources(ctx, s.d.DB.R)
-	if err != nil {
-		return err
-	}
+	srcs := store.Load(&err, func() ([]sourceRow, error) { return s.sources(ctx, s.d.DB.R) })
 	for _, src := range srcs {
-		if err := s.deleteStale(ctx, src.Source, src.Generation, id != 0); err != nil {
-			return err
+		if err == nil {
+			err = s.deleteStale(ctx, src.Source, src.Generation, id != 0)
 		}
 	}
-	return nil
+	return err
 }
 
 func (s *Service) request(actor string) jobs.Request {
@@ -783,66 +652,53 @@ func (s *Service) ActiveJob(ctx context.Context) (int64, error) {
 }
 func (s *Service) JobTypes() []jobs.Type {
 	return []jobs.Type{{Name: JobRefresh, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{
-		{Name: "v2fly", Run: s.runV2fly}, {Name: "iplist", Run: s.runIplist}, {Name: "finish", Run: s.runFinish},
+		{Name: "v2fly", Run: s.step(true, s.runV2fly)}, {Name: "iplist", Run: s.step(true, s.runIplist)}, {Name: "finish", Run: s.step(false, s.runFinish)},
 	}}}
 }
 func (s *Service) Schedules() []jobs.Schedule {
-	return []jobs.Schedule{{
-		Name: JobRefresh, At: "04:30", Setting: conf.CatalogAt, Jitter: 5 * time.Minute,
-		Request: func(context.Context) (jobs.Request, error) { return s.request(""), nil },
-	}}
+	return []jobs.Schedule{{Name: JobRefresh, At: "04:30", Setting: conf.CatalogAt, Jitter: 5 * time.Minute, Request: func(context.Context) (jobs.Request, error) { return s.request(""), nil }}}
 }
 
-func (s *Service) payload(r *jobs.Run) (catalogPayload, error) {
-	var p catalogPayload
-	if err := r.Payload(&p); err != nil {
-		return p, jobs.Permanent(err)
-	}
-	if p.Wrote == nil {
-		p.Wrote = map[string]int{}
-	}
-	if p.Failed == nil {
-		p.Failed = map[string]bool{}
-	}
-	return p, nil
-}
-
-func (s *Service) runV2fly(ctx context.Context, r *jobs.Run) error {
-	p, err := s.payload(r)
-	if err != nil {
-		return err
-	}
-	cur, err := s.getSource(ctx, "v2fly")
-	if err != nil {
-		return err
-	}
-	g, ferr := s.fetchV2fly(ctx, cur)
-	if err := s.settle(ctx, r, &p, "v2fly", g, ferr); err != nil {
-		return err
-	}
-	return r.SavePayload(ctx, p)
-}
-
-func (s *Service) runIplist(ctx context.Context, r *jobs.Run) error {
-	p, err := s.payload(r)
-	if err != nil {
-		return err
-	}
-	for _, portal := range s.d.Endpoints.Portals {
-		source := "iplist:" + portal.Name
-		cur, err := s.getSource(ctx, source)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
+func (s *Service) step(save bool, fn func(context.Context, *jobs.Run, *catalogPayload) error) func(context.Context, *jobs.Run) error {
+	return func(ctx context.Context, r *jobs.Run) error {
+		p, err := store.Payload[catalogPayload](r)
 		if err != nil {
 			return err
 		}
-		g, ferr := s.fetchIplist(ctx, portal, cur)
-		if err := s.settle(ctx, r, &p, source, g, ferr); err != nil {
+		if p.Wrote == nil {
+			p.Wrote = map[string]int{}
+		}
+		if p.Failed == nil {
+			p.Failed = map[string]bool{}
+		}
+		if err := fn(ctx, r, &p); err != nil || !save {
+			return err
+		}
+		return r.SavePayload(ctx, p)
+	}
+}
+
+func (s *Service) refreshSource(ctx context.Context, r *jobs.Run, p *catalogPayload, source string, fetch func(sourceRow) (generation, error)) error {
+	cur, err := s.getSource(ctx, source)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	g, ferr := fetch(cur)
+	return s.settle(ctx, r, p, source, g, ferr)
+}
+func (s *Service) runV2fly(ctx context.Context, r *jobs.Run, p *catalogPayload) error {
+	return s.refreshSource(ctx, r, p, "v2fly", func(cur sourceRow) (generation, error) { return s.fetchV2fly(ctx, cur) })
+}
+func (s *Service) runIplist(ctx context.Context, r *jobs.Run, p *catalogPayload) error {
+	for _, portal := range s.d.Endpoints.Portals {
+		if err := s.refreshSource(ctx, r, p, "iplist:"+portal.Name, func(cur sourceRow) (generation, error) { return s.fetchIplist(ctx, portal, cur) }); err != nil {
 			return err
 		}
 	}
-	return r.SavePayload(ctx, p)
+	return nil
 }
 
 func (s *Service) settle(ctx context.Context, r *jobs.Run, p *catalogPayload, source string, g generation, ferr error) error {
@@ -867,47 +723,27 @@ func (s *Service) settle(ctx context.Context, r *jobs.Run, p *catalogPayload, so
 	return nil
 }
 
-func (s *Service) runFinish(ctx context.Context, r *jobs.Run) error {
-	p, err := s.payload(r)
-	if err != nil {
-		return err
-	}
+func (s *Service) runFinish(ctx context.Context, r *jobs.Run, p *catalogPayload) error {
 	actor := r.Info().Actor()
-	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		srcs, err := s.sources(ctx, tx)
-		if err != nil {
-			return err
+	return store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		srcs, err := s.sources(ctx, w.Tx)
+		if w.Fail(err) {
+			return
 		}
 		if len(p.Wrote)+len(p.Failed) > 0 {
 			payload := make(map[string]any, len(srcs))
 			for _, src := range srcs {
-				n := src.Entries
-				if p.Failed[src.Source] {
-					n = -1
-				}
-				payload[strings.ReplaceAll(src.Source, ":", "_")] = n
+				payload[strings.ReplaceAll(src.Source, ":", "_")] = store.Pick(p.Failed[src.Source], -1, src.Entries)
 			}
-			if err := store.Record(ctx, tx, s.d.Events, s.d.Now, "routing.catalog_refreshed", Subject, actor, payload); err != nil {
-				return err
-			}
+			w.Record(s.d.Events, s.d.Now, "routing.catalog_refreshed", Subject, actor, payload)
 		}
 		for _, src := range srcs {
 			if src.Failures < FailingAfter || src.Notified {
 				continue
 			}
-			if err := db.Exec(ctx, tx, `UPDATE routing_catalog_sources SET notified = 1 WHERE source = ?`, src.Source); err != nil {
-				return err
-			}
-			since := ""
-			if !src.FailingSince.IsZero() {
-				since = src.FailingSince.UTC().Format(db.TimeLayout)
-			}
-			if err := store.Record(ctx, tx, s.d.Events, s.d.Now, "routing.catalog_refresh_failed", Subject, actor, map[string]any{
-				"source": src.Source, "error": src.LastError, "since": since,
-			}); err != nil {
-				return err
-			}
+			w.Exec(`UPDATE routing_catalog_sources SET notified = 1 WHERE source = ?`, src.Source)
+			since := store.Pick(src.FailingSince.IsZero(), "", src.FailingSince.UTC().Format(db.TimeLayout))
+			w.Record(s.d.Events, s.d.Now, "routing.catalog_refresh_failed", Subject, actor, map[string]any{"source": src.Source, "error": src.LastError, "since": since})
 		}
-		return nil
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/routing/routeros"
+	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/platform/sshx/sshxtest"
 	"golang.org/x/crypto/ssh"
 )
@@ -88,10 +89,7 @@ func (r *Router) handle(s *sshxtest.Session) int {
 	switch call.Kind {
 	case "check":
 		r.lock(func() {
-			fwd, pin, entries := 0, 0, 0
-			if r.forwarders[call.Names.Forwarder] {
-				fwd = 1
-			}
+			fwd, pin, entries := store.Pick(r.forwarders[call.Names.Forwarder], 1, 0), 0, 0
 			for _, e := range r.list {
 				if e.List == call.Names.List && !e.Dynamic {
 					entries++
@@ -141,10 +139,7 @@ func (r *Router) handle(s *sshxtest.Session) int {
 		if forget {
 			s.Freeze()
 		}
-		if lose {
-			return sshxtest.NoExitStatus
-		}
-		return 0
+		return store.Pick(lose, sshxtest.NoExitStatus, 0)
 	case "remove-file":
 		_ = os.Remove(filepath.Join(r.Server.Dir(), call.File))
 	case "remove-sync-files":
@@ -203,22 +198,23 @@ func (r *Router) runImport(file, user string) string {
 	if err != nil {
 		return "failure: no such file " + file + "\r\n"
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ops, err := routeros.ParseScript(body)
-	if err != nil {
-		return "syntax error (line 1 column 1)\r\n"
-	}
-	if f, ok := r.failAt[n]; ok {
-		for _, op := range ops[:min(max(f.k-1, 0), len(ops))] {
+	var out string
+	r.lock(func() {
+		ops, perr := routeros.ParseScript(body)
+		if perr != nil {
+			out = "syntax error (line 1 column 1)\r\n"
+			return
+		}
+		limit, tail := len(ops), routeros.Success
+		if f, ok := r.failAt[n]; ok {
+			limit, tail = min(max(f.k-1, 0), len(ops)), f.out
+		}
+		for _, op := range ops[:limit] {
 			r.apply(op)
 		}
-		return f.out + "\r\n"
-	}
-	for _, op := range ops {
-		r.apply(op)
-	}
-	return routeros.Success + "\r\n"
+		out = tail + "\r\n"
+	})
+	return out
 }
 
 func (r *Router) apply(op routeros.Op) {
@@ -242,9 +238,7 @@ func (r *Router) apply(op routeros.Op) {
 		r.dns = append(r.dns, dnsRow{List: l, DNSEntry: routeros.DNSEntry{Comment: op.Tag, Name: e.Name, Type: "FWD", ForwardTo: op.Names.Forwarder, Subdomain: !e.Exact}})
 		if r.dropAdds[op.Tag] > 0 {
 			r.dropAdds[op.Tag]--
-			continue
-		}
-		if !slices.ContainsFunc(r.list, func(x listRow) bool { return x.List == l && x.Address == e.Name }) {
+		} else if !slices.ContainsFunc(r.list, func(x listRow) bool { return x.List == l && x.Address == e.Name }) {
 			r.list = append(r.list, listRow{List: l, Address: e.Name, Comment: op.Tag})
 		}
 	}
@@ -307,10 +301,7 @@ func (r *Router) Tag(tag string) (dns []routeros.DNSEntry, list []routeros.ListE
 }
 func (r *Router) Names(tag string) []string {
 	dns, _ := r.Tag(tag)
-	out := make([]string, len(dns))
-	for i, d := range dns {
-		out[i] = d.Name
-	}
+	out := store.Map(dns, func(d routeros.DNSEntry) string { return d.Name })
 	slices.Sort(out)
 	return out
 }
@@ -325,41 +316,31 @@ func (r *Router) Tags() []string {
 	})
 	return slices.Sorted(maps.Keys(seen))
 }
-func (r *Router) Untagged() int {
-	dns, list := r.Tag("")
-	return len(dns) + len(list)
-}
-func (r *Router) Holds(name string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.ContainsFunc(r.dns, func(d dnsRow) bool { return d.Name == name })
+func (r *Router) Untagged() int { dns, list := r.Tag(""); return len(dns) + len(list) }
+func (r *Router) Holds(name string) (ok bool) {
+	r.lock(func() { ok = slices.ContainsFunc(r.dns, func(d dnsRow) bool { return d.Name == name }) })
+	return ok
 }
 func (r *Router) Files() []string {
 	entries, err := os.ReadDir(r.Server.Dir())
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	out := make([]string, len(entries))
-	for i, e := range entries {
-		out[i] = e.Name()
-	}
+	out := store.Map(entries, func(e os.DirEntry) string { return e.Name() })
 	slices.Sort(out)
 	return out
 }
-func (r *Router) Imports() []string { r.mu.Lock(); defer r.mu.Unlock(); return slices.Clone(r.imports) }
-func (r *Router) Commands() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.commands)
-}
-func (r *Router) Ended() []int { r.mu.Lock(); defer r.mu.Unlock(); return slices.Clone(r.ended) }
-func (r *Router) Import(n int) []byte {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if n < 1 || n > len(r.bodies) {
-		r.t.Fatalf("routerostest: no import %d (%d so far)", n, len(r.bodies))
-	}
-	return r.bodies[n-1]
+func (r *Router) Imports() (out []string)  { r.lock(func() { out = slices.Clone(r.imports) }); return }
+func (r *Router) Commands() (out []string) { r.lock(func() { out = slices.Clone(r.commands) }); return }
+func (r *Router) Ended() (out []int)       { r.lock(func() { out = slices.Clone(r.ended) }); return }
+func (r *Router) Import(n int) (b []byte) {
+	r.lock(func() {
+		if n < 1 || n > len(r.bodies) {
+			r.t.Fatalf("routerostest: no import %d (%d so far)", n, len(r.bodies))
+		}
+		b = r.bodies[n-1]
+	})
+	return b
 }
 func (r *Router) OnImport(fn func(n int)) { r.lock(func() { r.onImport = fn }) }
 func (r *Router) FailAtBlock(n, k int, out string) {

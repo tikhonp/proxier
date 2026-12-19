@@ -180,7 +180,7 @@ func (s *Site) StartDispatcher() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.App.Dispatcher.Start(ctx)
+		_ = s.App.Dispatcher.Start(ctx)
 	}()
 	var once sync.Once
 	s.stopDis = func() { once.Do(func() { cancel(); <-done; s.stopDis = nil }) }

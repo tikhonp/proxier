@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,7 +21,6 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/provision"
 	"github.com/tikhonp/proxier/internal/modules/servers/proxy"
-	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
@@ -49,72 +47,58 @@ var (
 type (
 	FieldErrors = provision.FieldErrors
 	Msg         = provision.Msg
+	Seams       struct {
+		ProxyTest    func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result
+		ProxyOptions func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Options
+		Attempts     int
+		Gap          time.Duration
+	}
+	Health interface {
+		ResetForIPChange(ctx context.Context, tx *sqlx.Tx, id int64, actor string) error
+		QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64, actor string) error
+	}
+	Deps struct {
+		DB           *db.DB
+		Events       *events.Catalog
+		Vault        *vault.Vault
+		Jobs         *jobs.System
+		SSH          *sshx.SSH
+		Settings     *settings.Store
+		Log          *slog.Logger
+		Health       Health
+		ProxyTestURL func(ctx context.Context, serverID int64) (string, error)
+		StackNamesIP func(ctx context.Context, serverID int64, ip string) (bool, error)
+		DNS          func() dns.Driver
+		Waiter       func() dns.Waiter
+		Seams        func() Seams
+	}
+	Service struct {
+		Deps
+		Now func() time.Time
+	}
+	Form struct {
+		IP          string
+		Keep, Force bool
+	}
+	payload struct {
+		ServerID int64  `json:"server_id"`
+		From     string `json:"from"`
+		To       string `json:"to"`
+		Keep     bool   `json:"keep,omitempty"`
+		Force    bool   `json:"force,omitempty"`
+	}
 )
-
-type Seams struct {
-	ProxyTest    func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Result
-	ProxyOptions func(ctx context.Context, e endpoint.Endpoint, o proxy.Options) proxy.Options
-	Attempts     int
-	Gap          time.Duration
-}
-
-type Health interface {
-	ResetForIPChange(ctx context.Context, tx *sqlx.Tx, id int64, actor string) error
-	QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64, actor string) error
-}
-
-type Deps struct {
-	DB           *db.DB
-	Events       *events.Catalog
-	Vault        *vault.Vault
-	Jobs         *jobs.System
-	SSH          *sshx.SSH
-	Settings     *settings.Store
-	Log          *slog.Logger
-	Health       Health
-	ProxyTestURL func(ctx context.Context, serverID int64) (string, error)
-	StackNamesIP func(ctx context.Context, serverID int64, ip string) (bool, error)
-	DNS          func() dns.Driver
-	Waiter       func() dns.Waiter
-	Seams        func() Seams
-}
-
-type Service struct {
-	Deps
-	Now func() time.Time
-}
 
 func New(d Deps) *Service { return &Service{Deps: d, Now: time.Now} }
 
-type Form struct {
-	IP          string
-	Keep, Force bool
-}
-
-type payload struct {
-	ServerID int64  `json:"server_id"`
-	From     string `json:"from"`
-	To       string `json:"to"`
-	Keep     bool   `json:"keep,omitempty"`
-	Force    bool   `json:"force,omitempty"`
-}
-
-func serverKey(id int64) string { return "server:" + strconv.FormatInt(id, 10) }
-
-// Check validates f for srv and returns the canonical IPv4 target.
 func (s *Service) Check(ctx context.Context, srv store.Server, f Form) (string, error) {
 	if srv.State != "active" || srv.Retiring() {
 		return "", ErrNotActive
 	}
-	ip := strings.TrimSpace(f.IP)
-	addr, err := netip.ParseAddr(ip)
-	switch {
-	case ip == "":
-		return "", FieldErrors{"ip": {Key: "servers.err.ip_required"}}
-	case err != nil || !addr.Is4() || addr.Is4In6():
-		return "", FieldErrors{"ip": {Key: "servers.err.ip_v4"}}
+	ip, key := provision.ParseIPv4(strings.TrimSpace(f.IP))
+	if key != "" {
+		return "", FieldErrors{"ip": {Key: key}}
 	}
-	ip = addr.String()
 	if ip == srv.IP {
 		return "", FieldErrors{"ip": {Key: "servers.ip.err.same", Args: map[string]any{"name": srv.Name}}}
 	}
@@ -135,10 +119,8 @@ func (s *Service) Check(ctx context.Context, srv store.Server, f Form) (string, 
 	return ip, nil
 }
 
-// Change queues the IP change job without altering the server yet.
-func (s *Service) Change(ctx context.Context, serverID int64, f Form, actor string) (int64, error) {
-	var id int64
-	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+func (s *Service) Change(ctx context.Context, serverID int64, f Form, actor string) (id int64, err error) {
+	return id, provision.WriteKick(ctx, s.DB, s.Jobs, func(tx *sqlx.Tx) error {
 		srv, err := store.GetServer(ctx, tx, serverID)
 		if err != nil {
 			return err
@@ -148,27 +130,37 @@ func (s *Service) Change(ctx context.Context, serverID int64, f Form, actor stri
 			return err
 		}
 		e, err := s.Jobs.Enqueue(ctx, tx, jobs.Request{
-			Type: JobType, ResourceKey: serverKey(srv.ID), CreatedBy: actor,
+			Type: JobType, ResourceKey: provision.ServerKey(srv.ID), CreatedBy: actor,
 			Payload: payload{ServerID: srv.ID, From: srv.IP, To: ip, Keep: f.Keep, Force: f.Force},
 		})
 		id = e.ID
 		return err
 	})
-	if err == nil {
-		s.Jobs.Kick()
-	}
-	return id, err
 }
 
 func (s *Service) JobType() jobs.Type {
+	step := func(name string, fn func(context.Context, *jobs.Run, payload, store.Server) error) jobs.Step {
+		return jobs.CancellableStep(name, func(ctx context.Context, r *jobs.Run) error {
+			var p payload
+			if err := r.Payload(&p); err != nil {
+				return err
+			}
+			srv, err := store.GetServer(ctx, s.DB.R, p.ServerID)
+			if err != nil {
+				return err
+			}
+			if srv.State != "active" || srv.Retiring() {
+				return jobs.Permanent(errors.New("the server is not active any more"))
+			}
+			if srv.IP != p.From && srv.IP != p.To {
+				return jobs.Permanent(fmt.Errorf("%s moved to %s meanwhile", srv.Name, srv.IP))
+			}
+			return fn(ctx, r, p, srv)
+		})
+	}
 	return jobs.Type{
 		Name: JobType, Queue: jobs.Provisioning, MaxAttempts: 1,
-		Steps: []jobs.Step{
-			jobs.CancellableStep(StepConnect, s.connect),
-			jobs.CancellableStep(StepProxyTest, s.proxyTest),
-			jobs.CancellableStep(StepDNS, s.dnsStep),
-			jobs.CancellableStep(StepWaitDNS, s.waitDNS),
-		},
+		Steps:       []jobs.Step{step(StepConnect, s.connect), step(StepProxyTest, s.proxyTest), step(StepDNS, s.dnsStep), step(StepWaitDNS, s.waitDNS)},
 		OnSucceeded: s.onSucceeded,
 		OnFailed: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
 			return s.stopped(ctx, tx, j, cause.Error(), false)
@@ -179,37 +171,11 @@ func (s *Service) JobType() jobs.Type {
 	}
 }
 
-func (s *Service) load(ctx context.Context, r *jobs.Run) (payload, store.Server, error) {
-	var p payload
-	if err := r.Payload(&p); err != nil {
-		return p, store.Server{}, err
-	}
-	srv, err := store.GetServer(ctx, s.DB.R, p.ServerID)
-	if err != nil {
-		return p, srv, err
-	}
-	if srv.State != "active" || srv.Retiring() {
-		return p, srv, jobs.Permanent(errors.New("the server is not active any more"))
-	}
-	if srv.IP != p.From && srv.IP != p.To {
-		return p, srv, jobs.Permanent(fmt.Errorf("%s moved to %s meanwhile", srv.Name, srv.IP))
-	}
-	return p, srv, nil
-}
-
-func (s *Service) connect(ctx context.Context, r *jobs.Run) error {
-	p, srv, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) connect(ctx context.Context, r *jobs.Run, p payload, srv store.Server) error {
 	port := strconv.Itoa(srv.SSHPort)
-	target := sshx.Target{
-		Hop:          sshx.Hop{Address: net.JoinHostPort(p.To, port), User: srv.LoginUser(), Subject: serverKey(srv.ID)},
-		FirstContact: sshx.PinOnFirstContact,
-		SameKeyAs:    net.JoinHostPort(p.From, port),
-	}
-	if srv.SSHIP != "" {
-		target.Address, target.SameKeyAs = net.JoinHostPort(srv.ConnectIP(), port), ""
+	target := provision.SSHTarget(srv, srv.LoginUser(), "")
+	if srv.SSHIP == "" {
+		target.Address, target.SameKeyAs = net.JoinHostPort(p.To, port), net.JoinHostPort(p.From, port)
 	}
 	c, err := s.SSH.Connect(ctx, target, r.Log())
 	if err != nil {
@@ -231,16 +197,8 @@ func (s *Service) connect(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-func (s *Service) proxyTest(ctx context.Context, r *jobs.Run) error {
-	p, srv, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
-	rows, err := store.Endpoints(ctx, s.DB.R, srv.ID)
-	if err != nil {
-		return err
-	}
-	eps, err := sealed.OpenEndpoints(s.Vault, rows)
+func (s *Service) proxyTest(ctx context.Context, r *jobs.Run, p payload, srv store.Server) error {
+	eps, err := provision.OpenEndpoints(ctx, s.DB.R, s.Vault, srv.ID)
 	if err != nil {
 		return err
 	}
@@ -256,7 +214,13 @@ func (s *Service) proxyTest(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	sm := s.seams()
+	var sm Seams
+	if s.Seams != nil {
+		sm = s.Seams()
+	}
+	if sm.ProxyTest == nil {
+		sm.ProxyTest = proxy.Test
+	}
 	for _, e := range eps {
 		if slices.ContainsFunc(addrs, func(a store.Address) bool { return a.Hostname == e.Host }) {
 			r.Log().Info("Skipped %s: it is on an additional address, which this change leaves as it is", e.Key)
@@ -268,58 +232,21 @@ func (s *Service) proxyTest(ctx context.Context, r *jobs.Run) error {
 		if sm.ProxyOptions != nil {
 			opts = sm.ProxyOptions(ctx, e, opts)
 		}
-		var last proxy.Result
-		for attempt := 1; attempt <= sm.Attempts; attempt++ {
-			r.Log().Info("Proxy test through %s at %s, attempt %d of %d", e.Key, p.To, attempt, sm.Attempts)
-			if last = sm.ProxyTest(ctx, e, opts); last.OK {
-				r.Log().Info("Proxy test passed: first byte after %d ms, %d kbit/s", last.FirstByteMS, last.ThroughputKbps)
-				break
+		last, err := proxy.TestWithRetry(ctx, cmp.Or(sm.Attempts, 3), cmp.Or(sm.Gap, 20*time.Second), e.Key+" at "+p.To, r.Log(), func() proxy.Result { return sm.ProxyTest(ctx, e, opts) })
+		if err != nil {
+			return err
+		}
+		if !last.OK {
+			if !p.Force {
+				return jobs.Permanent(fmt.Errorf("the proxy test through %s at %s failed from home too (%s: %s); nothing was changed", e.Key, p.To, last.Class, last.Error))
 			}
-			r.Log().Warn("Proxy test failed (%s): %s", last.Class, last.Error)
-			if attempt < sm.Attempts {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(sm.Gap):
-				}
-			}
+			r.Log().Warn("Switching anyway, as asked")
 		}
-		if last.OK {
-			continue
-		}
-		if !p.Force {
-			return jobs.Permanent(fmt.Errorf("the proxy test through %s at %s failed from home too (%s: %s); nothing was changed", e.Key, p.To, last.Class, last.Error))
-		}
-		r.Log().Warn("Switching anyway, as asked")
 	}
 	return nil
 }
 
-func (s *Service) seams() Seams {
-	var sm Seams
-	if s.Seams != nil {
-		sm = s.Seams()
-	}
-	if sm.ProxyTest == nil {
-		sm.ProxyTest = proxy.Test
-	}
-	sm.Attempts = cmp.Or(sm.Attempts, 3)
-	sm.Gap = cmp.Or(sm.Gap, 20*time.Second)
-	return sm
-}
-
-func hostnames(srv store.Server) []string {
-	if srv.ProxyHostname != srv.ManagementHostname {
-		return []string{srv.ManagementHostname, srv.ProxyHostname}
-	}
-	return []string{srv.ManagementHostname}
-}
-
-func (s *Service) dnsStep(ctx context.Context, r *jobs.Run) error {
-	p, srv, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) dnsStep(ctx context.Context, r *jobs.Run, p payload, srv store.Server) error {
 	if srv.IP == p.To {
 		r.Log().Info("%s is at %s already", srv.Name, p.To)
 		return nil
@@ -327,7 +254,7 @@ func (s *Service) dnsStep(ctx context.Context, r *jobs.Run) error {
 	var recs []dns.Record
 	if srv.ManualDNS {
 		w := s.Waiter()
-		for _, name := range hostnames(srv) {
+		for _, name := range provision.Hostnames(srv) {
 			found, err := w.Check(ctx, name, p.To)
 			if err != nil {
 				return fmt.Errorf("check the record of %s: %w", name, err)
@@ -339,7 +266,7 @@ func (s *Service) dnsStep(ctx context.Context, r *jobs.Run) error {
 		}
 	} else {
 		drv := s.DNS()
-		for _, name := range hostnames(srv) {
+		for _, name := range provision.Hostnames(srv) {
 			rec, err := drv.Ensure(ctx, name, p.To, srv.Name, false)
 			var conflict *dns.ConflictError
 			if errors.As(err, &conflict) {
@@ -355,31 +282,27 @@ func (s *Service) dnsStep(ctx context.Context, r *jobs.Run) error {
 	actor, at := r.Info().Actor(), db.At(s.Now())
 	if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		for _, rec := range recs {
-			if err := store.UpsertDNSRecord(ctx, tx, store.DNSRecord{
-				ServerID: srv.ID, Provider: rec.Provider, ZoneID: rec.ZoneID, Zone: rec.Zone, Name: rec.Name, Type: rec.Type, Content: rec.Content, RecordID: rec.RecordID,
-			}, at); err != nil {
+			if err := provision.StoreDNSRecord(ctx, tx, srv.ID, rec, at); err != nil {
 				return err
 			}
 		}
 		back, err := store.DeletePreviousIP(ctx, tx, srv.ID, p.To)
-		if err != nil {
-			return err
+		if err == nil {
+			err = store.SetServerIP(ctx, tx, srv.ID, p.To, at)
 		}
-		if err := store.SetServerIP(ctx, tx, srv.ID, p.To, at); err != nil {
-			return err
+		if err == nil && p.Keep {
+			err = store.AddPreviousIP(ctx, tx, srv.ID, p.From, at)
 		}
-		if p.Keep {
-			if err := store.AddPreviousIP(ctx, tx, srv.ID, p.From, at); err != nil {
-				return err
-			}
+		if err == nil {
+			_, err = s.Events.Record(ctx, tx, events.Event{
+				Type: "server.ip_changed", Subject: store.ServerSubject(srv.ID), Actor: actor,
+				Payload: map[string]any{"from": p.From, "to": p.To, "kept": p.Keep, "back": back, "forced": p.Force},
+			})
 		}
-		if _, err := s.Events.Record(ctx, tx, events.Event{
-			Type: "server.ip_changed", Subject: store.ServerSubject(srv.ID), Actor: actor,
-			Payload: map[string]any{"from": p.From, "to": p.To, "kept": p.Keep, "back": back, "forced": p.Force},
-		}); err != nil {
-			return err
+		if err == nil {
+			err = s.Health.ResetForIPChange(ctx, tx, srv.ID, actor)
 		}
-		return s.Health.ResetForIPChange(ctx, tx, srv.ID, actor)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -415,11 +338,7 @@ func (s *Service) forgetPin(ctx context.Context, srv store.Server, ip, actor str
 	}
 }
 
-func (s *Service) waitDNS(ctx context.Context, r *jobs.Run) error {
-	_, srv, err := s.load(ctx, r)
-	if err != nil {
-		return err
-	}
+func (s *Service) waitDNS(ctx context.Context, r *jobs.Run, _ payload, srv store.Server) error {
 	recs, err := store.DNSRecords(ctx, s.DB.R, srv.ID)
 	if err != nil {
 		return err
@@ -429,7 +348,7 @@ func (s *Service) waitDNS(ctx context.Context, r *jobs.Run) error {
 		zones[rec.Name] = rec.Zone
 	}
 	w := s.Waiter()
-	for _, name := range hostnames(srv) {
+	for _, name := range provision.Hostnames(srv) {
 		if srv.ManualDNS {
 			zones[name] = w.Apex(ctx, name)
 		}
@@ -460,10 +379,7 @@ func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, errText
 	if err := j.DecodePayload(&p); err != nil {
 		return err
 	}
-	if len(errText) > maxError {
-		errText = errText[:maxError]
-	}
-	pl := map[string]any{"to": p.To, "step": j.Step, "error": errText}
+	pl := map[string]any{"to": p.To, "step": j.Step, "error": errText[:min(len(errText), maxError)]}
 	if cancelled {
 		pl["cancelled"] = true
 	}
@@ -471,7 +387,6 @@ func (s *Service) stopped(ctx context.Context, tx *sqlx.Tx, j jobs.Info, errText
 	return err
 }
 
-// Forget removes a previous IP, its results, and its pinned host key.
 func (s *Service) Forget(ctx context.Context, serverID, previousID int64, actor string) error {
 	var srv store.Server
 	var ip string
@@ -494,9 +409,7 @@ func (s *Service) Forget(ctx context.Context, serverID, previousID int64, actor 
 		if _, err := store.DeletePreviousIP(ctx, tx, serverID, prev.IP); err != nil {
 			return err
 		}
-		_, err = s.Events.Record(ctx, tx, events.Event{
-			Type: "server.previous_ip_forgotten", Subject: store.ServerSubject(serverID), Actor: actor, Payload: map[string]any{"ip": prev.IP},
-		})
+		_, err = s.Events.Record(ctx, tx, events.Event{Type: "server.previous_ip_forgotten", Subject: store.ServerSubject(serverID), Actor: actor, Payload: map[string]any{"ip": prev.IP}})
 		return err
 	}); err != nil {
 		return err

@@ -3,7 +3,6 @@ package events_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +17,16 @@ import (
 
 var ctx = context.Background()
 
+func must1[T any](v T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
 type fixture struct {
 	t *testing.T
 	d *db.DB
@@ -31,26 +40,27 @@ func newFixture(t *testing.T) *fixture {
 	x := events.NewDispatcher(d, dbtest.Discard)
 	x.Poll, x.RetryDelay = func() time.Duration { return 5 * time.Millisecond }, 5*time.Millisecond
 	f := &fixture{t, d, c, x}
-	f.must(c.Declare(
-		events.Type{Name: "server.created", Module: "servers"},
-		events.Type{Name: "server.activated", Module: "servers", Notify: true},
-	))
+	f.must(c.Declare(events.Type{Name: "server.created", Module: "servers"}, events.Type{Name: "server.activated", Module: "servers", Notify: true}))
 	return f
 }
-
-func (f *fixture) must(err error) {
+func (f *fixture) must(err error) { f.t.Helper(); f.check(err == nil, "%v", err) }
+func (f *fixture) check(ok bool, msg string, args ...any) {
 	f.t.Helper()
-	if err != nil {
-		f.t.Fatal(err)
+	if !ok {
+		f.t.Fatalf(msg, args...)
 	}
 }
-func (f *fixture) record(typ, id string) (eid int64) {
+func (f *fixture) rec(e events.Event) (eid int64) {
 	f.t.Helper()
-	f.must(f.d.Write(ctx, func(tx *sqlx.Tx) (err error) {
-		eid, err = f.c.Record(ctx, tx, events.Event{Type: typ, Actor: events.ActorSystem, Subject: events.Subject{Type: "server", ID: id}})
-		return err
-	}))
+	f.must(f.d.Write(ctx, func(tx *sqlx.Tx) (err error) { eid, err = f.c.Record(ctx, tx, e); return err }))
 	return eid
+}
+func (f *fixture) record(typ, id string) int64 {
+	return f.rec(events.Event{Type: typ, Actor: events.ActorSystem, Subject: events.Subject{Type: "server", ID: id}})
+}
+func (f *fixture) list(fl events.Filter) []events.Event {
+	f.t.Helper()
+	return must1(events.List(ctx, f.d.R, fl))(f.t)
 }
 func (f *fixture) start(subs ...events.Subscriber) {
 	f.t.Helper()
@@ -66,9 +76,7 @@ func (f *fixture) start(subs ...events.Subscriber) {
 		}
 	}()
 	f.t.Cleanup(func() { cancel(); <-done })
-	dbtest.WaitFor(f.t, 5*time.Second, "cursors", func() bool {
-		return dbtest.Count(f.t, f.d, `SELECT count(*) FROM event_cursors`) >= len(subs)
-	})
+	dbtest.WaitFor(f.t, 5*time.Second, "cursors", func() bool { return dbtest.Count(f.t, f.d, `SELECT count(*) FROM event_cursors`) >= len(subs) })
 }
 func (f *fixture) cursor(name string) (id int64) {
 	_ = f.d.R.Get(&id, `SELECT last_event_id FROM event_cursors WHERE subscriber = ?`, name)
@@ -78,115 +86,68 @@ func (f *fixture) cursor(name string) (id int64) {
 func TestCatalogRecordAndList(t *testing.T) {
 	f := newFixture(t)
 	for _, bad := range []events.Type{{Name: "server.created", Module: "servers"}, {Name: "nodot", Module: "x"}, {Name: "a.b"}} {
-		if f.c.Declare(bad) == nil {
-			t.Errorf("accepted %+v", bad)
-		}
+		f.check(f.c.Declare(bad) != nil, "accepted %+v", bad)
 	}
-	if types := f.c.Types(); len(types) != 2 || types[0].Name != "server.activated" || !types[0].Notify {
-		t.Fatalf("Types = %+v", types)
-	}
+	types := f.c.Types()
+	f.check(len(types) == 2 && types[0].Name == "server.activated" && types[0].Notify, "Types = %+v", types)
 
-	if err := f.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := f.c.Record(ctx, tx, events.Event{Type: "server.creted", Actor: events.MemberActor(1)})
-		return err
-	}); !errors.Is(err, events.ErrUnknownType) {
-		t.Fatalf("unknown type: %v", err)
-	}
-	if err := f.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := f.c.Record(ctx, tx, events.Event{Type: "server.created"})
-		return err
-	}); err == nil {
-		t.Fatal("missing actor accepted")
+	recErr := func(ev events.Event, extra error) error {
+		return f.d.Write(ctx, func(tx *sqlx.Tx) error { _, err := f.c.Record(ctx, tx, ev); return errors.Join(err, extra) })
 	}
 	boom := errors.New("boom")
-	if err := f.d.Write(ctx, func(tx *sqlx.Tx) error {
-		_, _ = f.c.Record(ctx, tx, events.Event{Type: "server.created", Actor: events.MemberActor(1)})
-		return boom
-	}); !errors.Is(err, boom) {
-		t.Fatal(err)
-	}
-	if got, _ := events.After(ctx, f.d.R, 0, 10); len(got) != 0 {
-		t.Fatalf("rolled-back event stored: %v", got)
-	}
+	f.check(errors.Is(recErr(events.Event{Type: "server.creted", Actor: events.MemberActor(1)}, nil), events.ErrUnknownType) &&
+		recErr(events.Event{Type: "server.created"}, nil) != nil &&
+		errors.Is(recErr(events.Event{Type: "server.created", Actor: events.MemberActor(1)}, boom), boom) &&
+		len(must1(events.After(ctx, f.d.R, 0, 10))(t)) == 0, "record errors/rollback")
 
-	var id int64
-	f.must(f.d.Write(ctx, func(tx *sqlx.Tx) (err error) {
-		id, err = f.c.Record(ctx, tx, events.Event{
-			Type: "server.created", Subject: events.Subject{Type: "server", ID: "12"},
-			Actor: events.JobActor(7), Payload: map[string]any{"ip": "203.0.113.7", "template_version": 3},
-		})
-		return err
-	}))
-	got, err := events.After(ctx, f.d.R, 0, 10)
-	if err != nil || len(got) != 1 || got[0].ID != id || got[0].Module != "servers" || got[0].Subject.String() != "server:12" ||
-		got[0].Actor != "job:7" || got[0].Payload["ip"] != "203.0.113.7" || got[0].Payload["template_version"] != float64(3) || got[0].Time.IsZero() {
-		t.Fatalf("After: %+v %v", got, err)
-	}
-	if more, _ := events.After(ctx, f.d.R, id, 10); len(more) != 0 {
-		t.Fatalf("After(last) = %v", more)
-	}
+	id := f.rec(events.Event{Type: "server.created", Subject: events.Subject{Type: "server", ID: "12"}, Actor: events.JobActor(7), Payload: map[string]any{"ip": "203.0.113.7", "template_version": 3}})
+	got := must1(events.After(ctx, f.d.R, 0, 10))(t)
+	f.check(len(got) == 1 && got[0].ID == id && got[0].Module == "servers" && got[0].Subject.String() == "server:12" &&
+		got[0].Actor == "job:7" && got[0].Payload["ip"] == "203.0.113.7" && got[0].Payload["template_version"] == float64(3) &&
+		!got[0].Time.IsZero() && len(must1(events.After(ctx, f.d.R, id, 10))(t)) == 0, "After")
 
-	// List filters & legacy admin alias.
 	f2 := newFixture(t)
 	f2.record("server.created", "1")
 	f2.record("server.activated", "1")
 	f2.record("server.created", "2")
 	last := f2.record("server.activated", "2")
-	list := func(fl events.Filter) []events.Event {
-		out, err := events.List(ctx, f2.d.R, fl)
-		f2.must(err)
-		return out
-	}
-	if all := list(events.Filter{}); len(all) != 4 || all[0].ID != last ||
-		len(list(events.Filter{Type: "server.created"})) != 2 || len(list(events.Filter{Subject: events.Subject{Type: "server", ID: "2"}})) != 2 ||
-		len(list(events.Filter{Module: "servers", Actor: "system", Limit: 3})) != 3 ||
-		len(list(events.Filter{Since: time.Now().Add(time.Hour)})) != 0 {
-		t.Fatal("filter mismatch")
-	}
-	if page := list(events.Filter{Limit: 2, Before: last}); len(page) != 2 || page[0].ID != last-1 {
-		t.Fatalf("paging: %+v", page)
-	}
+	all, page := f2.list(events.Filter{}), f2.list(events.Filter{Limit: 2, Before: last})
+	f2.check(len(all) == 4 && all[0].ID == last && len(f2.list(events.Filter{Type: "server.created"})) == 2 &&
+		len(f2.list(events.Filter{Subject: events.Subject{Type: "server", ID: "2"}})) == 2 &&
+		len(f2.list(events.Filter{Module: "servers", Actor: "system", Limit: 3})) == 3 &&
+		len(f2.list(events.Filter{Since: time.Now().Add(time.Hour)})) == 0 && len(page) == 2 && page[0].ID == last-1, "filters/paging")
 
 	f3 := newFixture(t)
 	for _, actor := range []string{"admin", events.MemberActor(1), events.MemberActor(2), events.ActorSystem} {
-		_ = f3.d.Write(ctx, func(tx *sqlx.Tx) error {
-			_, err := f3.c.Record(ctx, tx, events.Event{Type: "server.created", Actor: actor, Subject: events.Subject{Type: "server", ID: "1"}})
-			return err
-		})
+		f3.rec(events.Event{Type: "server.created", Actor: actor, Subject: events.Subject{Type: "server", ID: "1"}})
 	}
 	for actor, want := range map[string]string{"member:1": "member:1 admin", "admin": "member:1 admin", "member:2": "member:2", "system": "system", "member:9": ""} {
-		out, _ := events.List(ctx, f3.d.R, events.Filter{Actor: actor})
 		var actors []string
-		for _, e := range out {
+		for _, e := range f3.list(events.Filter{Actor: actor}) {
 			actors = append(actors, e.Actor)
 		}
-		if strings.Join(actors, " ") != want {
-			t.Errorf("actor %s: %q, want %q", actor, strings.Join(actors, " "), want)
-		}
+		f3.check(strings.Join(actors, " ") == want, "actor %s: %q want %q", actor, strings.Join(actors, " "), want)
 	}
 }
 
 func TestDispatcherDeliveryRetryTxFilterAndHealth(t *testing.T) {
 	f := newFixture(t)
-	for i := 1; i <= 2; i++ {
-		f.record("server.created", fmt.Sprint(i)) // history must not be replayed
-	}
+	f.record("server.created", "1")
+	f.record("server.created", "2")
 	var mu sync.Mutex
 	var ordered, filtered, retried []string
-	retryFailed, txFailed := false, false
+	var retryFailed, txFailed bool
+	push := func(dst *[]string) func(context.Context, *sqlx.Tx, events.Event) error {
+		return func(_ context.Context, _ *sqlx.Tx, e events.Event) error {
+			mu.Lock()
+			*dst = append(*dst, e.Subject.ID)
+			mu.Unlock()
+			return nil
+		}
+	}
 	f.start(
-		events.Subscriber{Name: "test.order", Handle: func(_ context.Context, _ *sqlx.Tx, e events.Event) error {
-			mu.Lock()
-			ordered = append(ordered, e.Subject.ID)
-			mu.Unlock()
-			return nil
-		}},
-		events.Subscriber{Name: "test.filter", Types: []string{"server.activated"}, Handle: func(_ context.Context, _ *sqlx.Tx, e events.Event) error {
-			mu.Lock()
-			filtered = append(filtered, e.Subject.ID)
-			mu.Unlock()
-			return nil
-		}},
+		events.Subscriber{Name: "test.order", Handle: push(&ordered)},
+		events.Subscriber{Name: "test.filter", Types: []string{"server.activated"}, Handle: push(&filtered)},
 		events.Subscriber{Name: "test.retry", Types: []string{"server.created"}, Handle: func(_ context.Context, _ *sqlx.Tx, e events.Event) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -220,25 +181,20 @@ func TestDispatcherDeliveryRetryTxFilterAndHealth(t *testing.T) {
 		return f.cursor("test.order") > last && f.cursor("test.filter") > last && f.cursor("test.retry") >= last && f.cursor("test.tx") >= last
 	})
 	mu.Lock()
-	if !slices.Equal(retried, []string{"a", "b", "b", "c"}) || !slices.Equal(filtered, []string{"tx"}) ||
-		dbtest.Count(t, f.d, `SELECT count(*) FROM events WHERE type = 'server.activated'`) != 1 || len(ordered) != 4 || ordered[0] != "a" {
-		t.Fatalf("retried=%v filtered=%v ordered=%v", retried, filtered, ordered)
-	}
+	f.check(slices.Equal(retried, []string{"a", "b", "b", "c"}) && slices.Equal(filtered, []string{"tx"}) &&
+		dbtest.Count(t, f.d, `SELECT count(*) FROM events WHERE type = 'server.activated'`) == 1 && len(ordered) == 4 && ordered[0] == "a",
+		"retried=%v filtered=%v ordered=%v", retried, filtered, ordered)
 	mu.Unlock()
 
 	f2 := newFixture(t)
 	nop := func(context.Context, *sqlx.Tx, events.Event) error { return nil }
 	f2.must(f2.x.Subscribe(events.Subscriber{Name: "a.b", Handle: nop}))
-	if f2.x.Subscribe(events.Subscriber{Name: "a.b", Handle: nop}) == nil || f2.x.Subscribe(events.Subscriber{Name: "a.c"}) == nil {
-		t.Fatal("bad subscriber accepted")
-	}
+	f2.check(f2.x.Subscribe(events.Subscriber{Name: "a.b", Handle: nop}) != nil && f2.x.Subscribe(events.Subscriber{Name: "a.c"}) != nil, "bad sub accepted")
 	clk := dbtest.NewClock(time.Now())
 	f2.x.Now, f2.x.Poll = clk.Now, func() time.Duration { return time.Hour }
 	f2.start()
 	dbtest.WaitFor(t, 5*time.Second, "tick", func() bool { return f2.x.Health() == nil })
 	time.Sleep(50 * time.Millisecond)
 	clk.Advance(time.Minute)
-	if f2.x.Health() == nil {
-		t.Fatal("stalled subscriber passed health")
-	}
+	f2.check(f2.x.Health() != nil, "stalled subscriber passed health")
 }

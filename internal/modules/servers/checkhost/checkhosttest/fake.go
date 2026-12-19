@@ -17,54 +17,47 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/servers/checkhost"
 )
 
-// Answer is what a node says about a host.
-type Answer struct {
-	MS      int    // connect time when Error is empty
-	Error   string // "Connection timed out", "Connection refused"
-	Pending bool   // never answers (stays null)
-}
+type (
+	Answer struct {
+		MS      int
+		Error   string
+		Pending bool
+	}
+	Check struct {
+		HostPort string
+		Nodes    []string
+	}
+	request struct {
+		check Check
+		polls int
+	}
+	Fake struct {
+		URL     string
+		mu      sync.Mutex
+		nodes   []checkhost.Node
+		answers map[string]Answer
+		polls   int
+		status  int
+		checks  []Check
+		reqs    map[string]*request
+		nextID  int
+		blocked bool
+	}
+)
 
-// Check is a recorded request.
-type Check struct {
-	HostPort string
-	Nodes    []string
-}
-
-// Fake is the service.
-type Fake struct {
-	URL string
-
-	mu      sync.Mutex
-	nodes   []checkhost.Node
-	answers map[string]Answer // "host|node"
-	polls   int               // result polls answering null before answering
-	status  int
-	checks  []Check
-	reqs    map[string]*request
-	nextID  int
-	blocked bool
-}
-
-type request struct {
-	check Check
-	polls int
-}
-
-// New starts the fake with a few Russian nodes and a few abroad.
 func New(t testing.TB) *Fake {
 	f := &Fake{
-		answers: map[string]Answer{},
-		reqs:    map[string]*request{},
-		nodes: []checkhost.Node{
-			{Name: "ru1.node.check-host.net", Country: "ru", City: "Moscow"},
-			{Name: "ru2.node.check-host.net", Country: "ru", City: "Moscow"},
-			{Name: "ru3.node.check-host.net", Country: "ru", City: "Saint Petersburg"},
-			{Name: "de1.node.check-host.net", Country: "de", City: "Nuremberg"},
-			{Name: "de2.node.check-host.net", Country: "de", City: "Langen"},
-			{Name: "nl1.node.check-host.net", Country: "nl", City: "Amsterdam"},
-			{Name: "se1.node.check-host.net", Country: "se", City: "Stockholm"},
-			{Name: "us1.node.check-host.net", Country: "us", City: "Los Angeles"},
-		},
+		answers: map[string]Answer{}, reqs: map[string]*request{},
+		nodes: func() (out []checkhost.Node) {
+			for _, s := range []string{
+				"ru1|ru|Moscow", "ru2|ru|Moscow", "ru3|ru|Saint Petersburg", "de1|de|Nuremberg",
+				"de2|de|Langen", "nl1|nl|Amsterdam", "se1|se|Stockholm", "us1|us|Los Angeles",
+			} {
+				p := strings.Split(s, "|")
+				out = append(out, checkhost.Node{Name: p[0] + ".node.check-host.net", Country: p[1], City: p[2]})
+			}
+			return out
+		}(),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
@@ -72,7 +65,6 @@ func New(t testing.TB) *Fake {
 	return f
 }
 
-// Client is a client for the fake with fast polling; direct dials fail while Blocked.
 func (f *Fake) Client() *checkhost.Client {
 	dialer := &net.Dialer{}
 	direct := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -87,26 +79,15 @@ func (f *Fake) Client() *checkhost.Client {
 	return &checkhost.Client{BaseURL: f.URL, HTTP: &http.Client{Transport: direct}, Poll: time.Millisecond, Wait: 60 * time.Millisecond}
 }
 
-// Addr is the fake's listening address, where a route around the block dials.
-func (f *Fake) Addr() string { return strings.TrimPrefix(f.URL, "http://") }
-
-// Block makes direct dials fail (true) or succeed (false).
+func (f *Fake) Addr() string  { return strings.TrimPrefix(f.URL, "http://") }
 func (f *Fake) Block(on bool) { f.mu.Lock(); f.blocked = on; f.mu.Unlock() }
-
-// Set makes node answer a for hostPort.
 func (f *Fake) Set(hostPort, node string, a Answer) {
 	f.mu.Lock()
 	f.answers[hostPort+"|"+node] = a
 	f.mu.Unlock()
 }
-
-// PollsBeforeAnswer makes the first n result polls answer null.
 func (f *Fake) PollsBeforeAnswer(n int) { f.mu.Lock(); f.polls = n; f.mu.Unlock() }
-
-// Fail makes every request answer with status; 0 lifts it.
-func (f *Fake) Fail(status int) { f.mu.Lock(); f.status = status; f.mu.Unlock() }
-
-// Checks lists the TCP checks asked for, in order.
+func (f *Fake) Fail(status int)         { f.mu.Lock(); f.status = status; f.mu.Unlock() }
 func (f *Fake) Checks() []Check {
 	f.mu.Lock()
 	defer f.mu.Unlock()

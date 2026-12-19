@@ -5,72 +5,55 @@ import (
 	"time"
 )
 
-func TestHOTPMatchesRFC6238(t *testing.T) {
-	secret := []byte("12345678901234567890")
-	for _, c := range []struct {
-		unix int64
-		want string
-	}{
-		{59, "94287082"}, {1111111109, "07081804"}, {1111111111, "14050471"},
-		{1234567890, "89005924"}, {2000000000, "69279037"}, {20000000000, "65353130"},
-	} {
-		if got := hotp(secret, uint64(totpStep(time.Unix(c.unix, 0))), 8); got != c.want {
-			t.Errorf("T=%d: %s, want %s", c.unix, got, c.want)
-		}
+func CodeAt(secretBase32 string, at time.Time) string {
+	raw, err := b32.DecodeString(secretBase32)
+	if err != nil {
+		panic(err)
 	}
+	return hotp(raw, uint64(totpStep(at)), totpDigits)
 }
 
-func TestTOTPAcceptsOneStepOfDriftAndNoReuse(t *testing.T) {
+func TestHOTPDriftAndEphemeral(t *testing.T) {
 	secret := []byte("12345678901234567890")
+	for unix, want := range map[int64]string{
+		59: "94287082", 1111111109: "07081804", 1111111111: "14050471",
+		1234567890: "89005924", 2000000000: "69279037", 20000000000: "65353130",
+	} {
+		if got := hotp(secret, uint64(totpStep(time.Unix(unix, 0))), 8); got != want {
+			t.Errorf("T=%d: %s, want %s", unix, got, want)
+		}
+	}
+
 	now := time.Unix(1_800_000_000, 0)
 	cur := totpStep(now)
 	code := func(step int64) string { return hotp(secret, uint64(step), totpDigits) }
-	for _, d := range []int64{-1, 0, 1} {
-		if step, ok := matchTOTP(secret, code(cur+d), now, 0); !ok || step != cur+d {
-			t.Errorf("drift %d: step %d ok %v", d, step, ok)
+	for _, tc := range []struct {
+		code string
+		last int64
+		want int64
+		ok   bool
+	}{
+		{code(cur - 1), 0, cur - 1, true}, {code(cur), 0, cur, true}, {code(cur + 1), 0, cur + 1, true},
+		{code(cur - 2), 0, 0, false}, {code(cur + 2), 0, 0, false}, {code(cur), cur, 0, false}, {code(cur - 1), cur, 0, false},
+		{code(cur)[:3] + " " + code(cur)[3:], 0, cur, true}, {"", 0, 0, false},
+	} {
+		if step, ok := matchTOTP(secret, tc.code, now, tc.last); ok != tc.ok || step != tc.want {
+			t.Errorf("match(%q, last=%d) = %d,%v want %d,%v", tc.code, tc.last, step, ok, tc.want, tc.ok)
 		}
 	}
-	for _, d := range []int64{-2, 2} {
-		if _, ok := matchTOTP(secret, code(cur+d), now, 0); ok {
-			t.Errorf("drift %d accepted", d)
-		}
-	}
-	if _, ok := matchTOTP(secret, code(cur), now, cur); ok {
-		t.Error("the code of the last used step was accepted again")
-	}
-	if _, ok := matchTOTP(secret, code(cur-1), now, cur); ok {
-		t.Error("a code older than the last used one was accepted")
-	}
-	if _, ok := matchTOTP(secret, code(cur)[:3]+" "+code(cur)[3:], now, 0); !ok {
-		t.Error("a code typed with a space was refused")
-	}
-	if _, ok := matchTOTP(secret, "", now, 0); ok {
-		t.Error("an empty code was accepted")
-	}
-}
 
-func TestEphemeralIsSingleUseExpiresAndStaysBounded(t *testing.T) {
-	now := time.Unix(0, 0)
-	e := newEphemeral[int](time.Minute, 3)
-	a := e.put(now, 1)
-	if v, _, ok := e.take(a, now); !ok || v != 1 {
-		t.Fatal("a fresh entry was not found")
-	}
-	if _, _, ok := e.take(a, now); ok {
-		t.Error("an entry was taken twice")
-	}
-	b := e.put(now, 2)
-	if _, _, ok := e.take(b, now.Add(time.Minute)); ok {
-		t.Error("an expired entry was taken")
-	}
-	first := e.put(now, 1)
+	e := &ephemeral[int]{ttl: time.Minute, max: 3, items: map[string]ephemeralItem[int]{}}
+	a := e.put(time.Unix(0, 0), 1)
+	v, _, ok1 := e.take(a, time.Unix(0, 0))
+	_, _, ok2 := e.take(a, time.Unix(0, 0))
+	b := e.put(time.Unix(0, 0), 2)
+	_, _, ok3 := e.take(b, time.Unix(60, 0))
+	first := e.put(time.Unix(0, 0), 1)
 	for i := range 3 {
-		e.put(now.Add(time.Duration(i+1)*time.Second), i)
+		e.put(time.Unix(int64(i+1), 0), i)
 	}
-	if len(e.items) != 3 {
-		t.Errorf("%d entries, want the cap of 3", len(e.items))
-	}
-	if _, _, ok := e.take(first, now); ok {
-		t.Error("the oldest entry survived past the cap")
+	_, _, ok4 := e.take(first, time.Unix(0, 0))
+	if !ok1 || v != 1 || ok2 || ok3 || len(e.items) != 3 || ok4 {
+		t.Fatalf("ephemeral: %v %v %v %v %d %v", ok1, v, ok2, ok3, len(e.items), ok4)
 	}
 }

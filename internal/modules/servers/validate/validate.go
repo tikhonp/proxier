@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"regexp"
@@ -34,11 +33,19 @@ const (
 	MaxVersion = 10 << 20
 )
 
-type Input struct {
-	Slug     string
-	Files    map[string][]byte
-	Previous *manifest.Manifest
-}
+type (
+	Input struct {
+		Slug     string
+		Files    map[string][]byte
+		Previous *manifest.Manifest
+	}
+	composeCache struct {
+		done    bool
+		project *types.Project
+		path    string
+		fs      []finding.Finding
+	}
+)
 
 var (
 	XrayConfig     func(rendered []byte) error
@@ -47,14 +54,12 @@ var (
 	envRef         = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
-// Validate runs every check and returns findings sorted by file, line, severity.
 func Validate(ctx context.Context, in Input) finding.Report {
 	var fs []finding.Finding
 	total := 0
 	for _, p := range slices.Sorted(maps.Keys(in.Files)) {
 		n := len(in.Files[p])
-		total += n
-		if n > MaxFile {
+		if total += n; n > MaxFile {
 			fs = append(fs, finding.Errorf("size", p, 0, "the file is %.1f MiB; a file may be at most 1 MiB", float64(n)/(1<<20)))
 		}
 	}
@@ -66,17 +71,13 @@ func Validate(ctx context.Context, in Input) finding.Report {
 		return sortReport(append(fs, finding.Errorf("manifest", manifest.Name, 0, "%s is missing", manifest.Name)))
 	}
 	m, parseFs := manifest.Parse(raw)
-	fs = append(fs, parseFs...)
-	if m == nil || !(finding.Report{Findings: parseFs}).OK() {
+	if fs = append(fs, parseFs...); m == nil || !(finding.Report{Findings: parseFs}).OK() {
 		return sortReport(fs)
 	}
 	fs = append(fs, manifest.Verify(m, in.Files)...)
 
-	c := render.SampleContext(m, in.Slug, nil)
-	c.Template.Version = 0
-	rendered, rf := render.Render(m, in.Files, c)
+	rendered, rf := render.Render(m, in.Files, render.SampleContext(m, in.Slug, nil))
 	fs = append(fs, rf...)
-
 	files := make(map[string]render.RenderedFile, len(rendered.Files))
 	for _, f := range rendered.Files {
 		files[f.Path] = f
@@ -104,8 +105,7 @@ func Validate(ctx context.Context, in Input) finding.Report {
 	if in.Previous != nil {
 		for _, e := range in.Previous.Endpoints {
 			if !slices.ContainsFunc(m.Endpoints, func(cur manifest.Endpoint) bool { return cur.Key == e.Key }) {
-				fs = append(fs, finding.Warnf("endpoints", manifest.Name, 0,
-					"endpoint %q of the previous version is gone: servers upgrading will lose it from their subscriptions", e.Key))
+				fs = append(fs, finding.Warnf("endpoints", manifest.Name, 0, "endpoint %q of the previous version is gone: servers upgrading will lose it from their subscriptions", e.Key))
 			}
 		}
 	}
@@ -118,7 +118,6 @@ func sortReport(fs []finding.Finding) finding.Report {
 	})
 	return finding.Report{Findings: fs}
 }
-
 func errLineNum(err error) int {
 	if m := lineRe.FindStringSubmatch(err.Error()); m != nil {
 		n, _ := strconv.Atoi(m[1])
@@ -126,20 +125,14 @@ func errLineNum(err error) int {
 	}
 	return 0
 }
-func lineOf(content []byte, needle string) int {
-	if i := bytes.Index(content, []byte(needle)); needle != "" && i >= 0 {
-		return bytes.Count(content[:i], []byte{'\n'}) + 1
-	}
-	return 0
-}
-func lineAt(content []byte, offset int64) int {
-	return bytes.Count(content[:min(int(max(offset, 0)), len(content))], []byte{'\n'}) + 1
-}
-func errorf(check string, f render.RenderedFile, line int, format string, args ...any) finding.Finding {
-	return finding.Errorf(check, f.Path, line, "%s", fmt.Sprintf(format, args...))
+func lineAt(b []byte, off int64) int {
+	return bytes.Count(b[:min(int(max(off, 0)), len(b))], []byte{'\n'}) + 1
 }
 
 func lintFile(kind string, f render.RenderedFile, files map[string]render.RenderedFile, cp *composeCache) []finding.Finding {
+	one := func(line int, fmtStr string, a ...any) []finding.Finding {
+		return []finding.Finding{finding.Errorf(kind, f.Path, line, fmtStr, a...)}
+	}
 	switch kind {
 	case "json":
 		if json.Valid(f.Content) {
@@ -147,31 +140,27 @@ func lintFile(kind string, f render.RenderedFile, files map[string]render.Render
 		}
 		var v any
 		err := json.Unmarshal(f.Content, &v)
-		var se *json.SyntaxError
-		if errors.As(err, &se) {
-			return []finding.Finding{errorf("json", f, lineAt(f.Content, se.Offset), "%s", se.Error())}
+		line := 0
+		if se, ok := errors.AsType[*json.SyntaxError](err); ok {
+			line = lineAt(f.Content, se.Offset)
+		} else if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+			line = lineAt(f.Content, te.Offset)
 		}
-		var te *json.UnmarshalTypeError
-		if errors.As(err, &te) {
-			return []finding.Finding{errorf("json", f, lineAt(f.Content, te.Offset), "%s", te.Error())}
-		}
-		return []finding.Finding{errorf("json", f, 0, "%v", err)}
+		return one(line, "%v", err)
 	case "yaml":
 		var n yaml.Node
 		if err := yaml.Unmarshal(f.Content, &n); err != nil {
-			return []finding.Finding{errorf("yaml", f, errLineNum(err), "%s", strings.TrimPrefix(err.Error(), "yaml: "))}
+			return one(errLineNum(err), "%s", strings.TrimPrefix(err.Error(), "yaml: "))
 		}
 	case "shell":
 		if _, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(bytes.NewReader(f.Content), f.Path); err != nil {
-			var pe syntax.ParseError
-			if errors.As(err, &pe) {
-				return []finding.Finding{errorf("shell", f, int(pe.Pos.Line()), "%s (column %d)", pe.Text, pe.Pos.Col())}
+			if pe, ok := errors.AsType[syntax.ParseError](err); ok {
+				return one(int(pe.Pos.Line()), "%s (column %d)", pe.Text, pe.Pos.Col())
 			}
-			var le syntax.LangError
-			if errors.As(err, &le) {
-				return []finding.Finding{errorf("shell", f, int(le.Pos.Line()), "%s", le.Error())}
+			if le, ok := errors.AsType[syntax.LangError](err); ok {
+				return one(int(le.Pos.Line()), "%s", le.Error())
 			}
-			return []finding.Finding{errorf("shell", f, 0, "%v", err)}
+			return one(0, "%v", err)
 		}
 	case "compose":
 		return cp.findings(f, files)
@@ -180,18 +169,11 @@ func lintFile(kind string, f render.RenderedFile, files map[string]render.Render
 	case "xray":
 		if XrayConfig != nil {
 			if err := XrayConfig(f.Content); err != nil {
-				return []finding.Finding{errorf("xray", f, 0, "%v", err)}
+				return one(0, "%v", err)
 			}
 		}
 	}
 	return nil
-}
-
-type composeCache struct {
-	done    bool
-	project *types.Project
-	path    string
-	fs      []finding.Finding
 }
 
 func (c *composeCache) load(f render.RenderedFile, files map[string]render.RenderedFile) {
@@ -218,12 +200,12 @@ func (c *composeCache) load(f render.RenderedFile, files map[string]render.Rende
 		}
 	})
 	if err != nil {
-		c.fs = append(c.fs, errorf("compose", f, errLineNum(err), "%v", err))
+		c.fs = append(c.fs, finding.Errorf("compose", f.Path, errLineNum(err), "%v", err))
 		return
 	}
 	c.project = p
 	if len(p.Services) == 0 {
-		c.fs = append(c.fs, errorf("compose", f, 0, "the compose file has no services"))
+		c.fs = append(c.fs, finding.Errorf("compose", f.Path, 0, "the compose file has no services"))
 		return
 	}
 	for _, n := range slices.Sorted(maps.Keys(p.Services)) {
@@ -237,12 +219,14 @@ func (c *composeCache) load(f render.RenderedFile, files map[string]render.Rende
 			if !hasTag || tag == "" {
 				why = "it has none and means latest"
 			}
-			c.fs = append(c.fs, finding.Warnf("compose", f.Path, lineOf(f.Content, img),
-				"service %q uses image %s: pin a version tag (%s), or updates arrive unannounced", n, img, why))
+			line := 0
+			if i := bytes.Index(f.Content, []byte(img)); i >= 0 {
+				line = lineAt(f.Content, int64(i))
+			}
+			c.fs = append(c.fs, finding.Warnf("compose", f.Path, line, "service %q uses image %s: pin a version tag (%s), or updates arrive unannounced", n, img, why))
 		}
 	}
 }
-
 func (c *composeCache) findings(f render.RenderedFile, files map[string]render.RenderedFile) []finding.Finding {
 	c.load(f, files)
 	if c.path != f.Path {
@@ -252,7 +236,6 @@ func (c *composeCache) findings(f render.RenderedFile, files map[string]render.R
 	}
 	return c.fs
 }
-
 func (c *composeCache) firstMount(path string) (*types.ServiceConfig, string) {
 	if c.project == nil {
 		return nil, ""
@@ -260,11 +243,8 @@ func (c *composeCache) firstMount(path string) (*types.ServiceConfig, string) {
 	for _, n := range slices.Sorted(maps.Keys(c.project.Services)) {
 		svc := c.project.Services[n]
 		for _, v := range svc.Volumes {
-			if v.Type != "bind" || v.Target == "" {
-				continue
-			}
 			src := strings.TrimSuffix(strings.TrimPrefix(v.Source, "./"), "/")
-			if strings.HasPrefix(src, "/") || src == "." || src == "" {
+			if v.Type != "bind" || v.Target == "" || strings.HasPrefix(src, "/") || src == "." || src == "" {
 				continue
 			}
 			if src == path {
@@ -295,8 +275,7 @@ func nginxFindings(f render.RenderedFile, files map[string]render.RenderedFile, 
 			return m
 		})
 	}
-	isMain := target == "/etc/nginx/nginx.conf" || (!strings.HasPrefix(target, "/etc/nginx/templates/") && !strings.HasPrefix(target, "/etc/nginx/conf.d/") && (f.Path == "nginx.conf" || strings.HasSuffix(f.Path, "/nginx.conf")))
-	if !isMain {
+	if target != "/etc/nginx/nginx.conf" && (strings.HasPrefix(target, "/etc/nginx/templates/") || strings.HasPrefix(target, "/etc/nginx/conf.d/") || (f.Path != "nginx.conf" && !strings.HasSuffix(f.Path, "/nginx.conf"))) {
 		content = "http { " + content + "\n}"
 	}
 	payload, err := crossplane.Parse("nginx.conf", &crossplane.ParseOptions{
@@ -305,7 +284,7 @@ func nginxFindings(f render.RenderedFile, files map[string]render.RenderedFile, 
 		Glob: func(p string) ([]string, error) { return []string{p}, nil },
 	})
 	if err != nil {
-		return []finding.Finding{errorf("nginx", f, 0, "%v", err)}
+		return []finding.Finding{finding.Errorf("nginx", f.Path, 0, "%v", err)}
 	}
 	for _, pe := range payload.Errors {
 		line := 0
@@ -313,7 +292,7 @@ func nginxFindings(f render.RenderedFile, files map[string]render.RenderedFile, 
 			line = *pe.Line
 		}
 		msg, _, _ := strings.Cut(pe.Error.Error(), " in nginx.conf")
-		out = append(out, errorf("nginx", f, line, "%s", msg))
+		out = append(out, finding.Errorf("nginx", f.Path, line, "%s", msg))
 	}
 	return out
 }

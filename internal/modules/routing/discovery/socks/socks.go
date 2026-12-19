@@ -3,6 +3,7 @@
 package socks
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -17,13 +18,11 @@ import (
 )
 
 const (
-	handshakeTimeout = 10 * time.Second
-	repOK            = 0
-	repFailure       = 1
-	repRefused       = 5
-	repCommand       = 7
-	repAddressType   = 8
+	handshakeTimeout                                     = 10 * time.Second
+	repOK, repFailure, repRefused, repCommand, repAtType = 0, 1, 5, 7, 8
 )
+
+var errNotSOCKS5 = errors.New("socks: not SOCKS5")
 
 type Server struct {
 	ln     net.Listener
@@ -65,8 +64,7 @@ func Listen(ctx context.Context, peer string, dial func(ctx context.Context, net
 
 func (s *Server) URL() string { return "socks5://" + s.ln.Addr().String() }
 
-func (s *Server) Close() error {
-	var err error
+func (s *Server) Close() (err error) {
 	s.once.Do(func() {
 		s.cancel()
 		err = s.ln.Close()
@@ -149,79 +147,58 @@ func (s *Server) handle(c net.Conn) {
 type replyError byte
 
 func (e replyError) Error() string { return "socks: reply " + strconv.Itoa(int(e)) }
-
-func readBytes(c net.Conn, n int) ([]byte, error) {
-	b := make([]byte, n)
-	_, err := io.ReadFull(c, b)
-	return b, err
+func reply(c net.Conn, code byte) error {
+	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
+	return err
 }
 
 func request(c net.Conn) (string, error) {
-	hdr, err := readBytes(c, 2)
-	if err != nil {
-		return "", err
+	var buf [260]byte
+	var rerr error
+	read := func(n int) []byte {
+		if rerr == nil {
+			_, rerr = io.ReadFull(c, buf[:n])
+		}
+		return buf[:n]
 	}
-	if hdr[0] != 5 {
-		return "", errors.New("socks: not SOCKS5")
+	hdr := read(2)
+	if rerr != nil || hdr[0] != 5 {
+		return "", cmp.Or(rerr, errNotSOCKS5)
 	}
-	methods, err := readBytes(c, int(hdr[1]))
-	if err != nil {
-		return "", err
-	}
-	if !slices.Contains(methods, 0) {
+	if methods := read(int(hdr[1])); rerr != nil {
+		return "", rerr
+	} else if !slices.Contains(methods, 0) {
 		_, _ = c.Write([]byte{5, 0xff})
 		return "", errors.New("socks: client needs authentication")
 	}
 	if _, err := c.Write([]byte{5, 0}); err != nil {
 		return "", err
 	}
-	req, err := readBytes(c, 4)
-	if err != nil {
-		return "", err
+	req := read(4)
+	if rerr != nil || req[0] != 5 {
+		return "", cmp.Or(rerr, errNotSOCKS5)
 	}
-	if req[0] != 5 {
-		return "", errors.New("socks: not SOCKS5")
-	}
-	var host string
-	switch req[3] {
+	cmd, atyp, host := req[1], req[3], ""
+	switch atyp {
 	case 1, 4:
-		n := 4
-		if req[3] == 4 {
-			n = 16
-		}
-		b, err := readBytes(c, n)
-		if err != nil {
-			return "", err
-		}
-		a, _ := netip.AddrFromSlice(b)
+		a, _ := netip.AddrFromSlice(read(map[byte]int{1: 4, 4: 16}[atyp]))
 		host = a.String()
 	case 3:
-		ln, err := readBytes(c, 1)
-		if err != nil {
-			return "", err
+		if ln := read(1); rerr == nil {
+			host = string(read(int(ln[0])))
 		}
-		b, err := readBytes(c, int(ln[0]))
-		if err != nil {
-			return "", err
-		}
-		host = string(b)
 	default:
-		return "", replyError(repAddressType)
+		return "", replyError(repAtType)
 	}
-	p, err := readBytes(c, 2)
-	if err != nil {
-		return "", err
+	p := read(2)
+	if rerr != nil {
+		return "", rerr
 	}
-	if req[1] != 1 {
+	if cmd != 1 {
 		return "", replyError(repCommand)
 	}
 	if host == "" {
 		return "", replyError(repFailure)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(p)))), nil
-}
-
-func reply(c net.Conn, code byte) error {
-	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
-	return err
 }

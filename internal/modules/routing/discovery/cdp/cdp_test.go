@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/tikhonp/proxier/internal/modules/routing/discovery"
+	"github.com/tikhonp/proxier/internal/modules/routing/store"
 )
 
 func sent(id, u string, redirect int64) network.EventRequestWillBeSent {
@@ -24,21 +26,18 @@ func sent(id, u string, redirect int64) network.EventRequestWillBeSent {
 }
 
 func TestRecorderAndCombine(t *testing.T) {
-	// Out-of-order events, redirects, failures, in-flight.
 	r := newRecorder(10, 0)
-	r.final["doc"] = 200
-	r.requestWillBeSent(sent("doc", "http://a.test/", 0))
-	r.requestWillBeSent(sent("doc", "https://a.test/", 301))
-	r.requestWillBeSent(sent("doc", "https://www.a.test/", 302))
-	r.failed["img"] = "net::ERR_NAME_NOT_RESOLVED"
-	r.requestWillBeSent(sent("img", "http://gone.test/x.gif", 0))
-	r.requestWillBeSent(sent("js", "http://b.test/x.js", 0))
-	reqs, capped := r.result()
-	if capped || len(reqs) != 5 || reqs[0].Status != 301 || reqs[1].Status != 302 || reqs[2].Status != 200 || reqs[3].Failed != "net::ERR_NAME_NOT_RESOLVED" || r.status("doc") != 200 {
+	r.final["doc"], r.failed["img"] = 200, "net::ERR_NAME_NOT_RESOLVED"
+	for _, e := range []network.EventRequestWillBeSent{
+		sent("doc", "http://a.test/", 0), sent("doc", "https://a.test/", 301), sent("doc", "https://www.a.test/", 302),
+		sent("img", "http://gone.test/x.gif", 0), sent("js", "http://b.test/x.js", 0),
+	} {
+		r.requestWillBeSent(e)
+	}
+	if reqs, capped := r.result(); capped || len(reqs) != 5 || reqs[0].Status != 301 || reqs[1].Status != 302 || reqs[2].Status != 200 || reqs[3].Failed != "net::ERR_NAME_NOT_RESOLVED" || r.status("doc") != 200 {
 		t.Fatalf("events: capped=%v reqs=%+v", capped, reqs)
 	}
 
-	// Idle doesn't wait forever on never-ending requests.
 	r2 := newRecorder(10, 0)
 	r2.requestWillBeSent(sent("frame", "https://challenges.test/turnstile", 0))
 	ctx, cancel := context.WithTimeout(context.Background(), idleAtMost)
@@ -49,7 +48,6 @@ func TestRecorderAndCombine(t *testing.T) {
 		t.Fatalf("waited %v", took)
 	}
 
-	// Redirect over host budget keeps redirect status.
 	r3 := newRecorder(1, 0)
 	r3.requestWillBeSent(sent("doc", "http://a.test/", 0))
 	r3.requestWillBeSent(sent("doc", "http://b.test/", 302))
@@ -58,7 +56,6 @@ func TestRecorderAndCombine(t *testing.T) {
 		t.Fatalf("budget redirect: %v %+v", capped, reqs)
 	}
 
-	// Combine shares budget in page order.
 	mk := func(host string, page int) discovery.Request {
 		return discovery.Request{URL: "https://" + host + "/", Host: host, Page: page}
 	}
@@ -68,10 +65,7 @@ func TestRecorderAndCombine(t *testing.T) {
 		{page: discovery.Page{URL: "https://a.test/y", Loaded: true}, reqs: []discovery.Request{mk("a.test", 2)}},
 	}
 	res := combine(pages, 2)
-	var hosts []string
-	for _, q := range res.Requests {
-		hosts = append(hosts, q.Host)
-	}
+	hosts := store.Map(res.Requests, func(q discovery.Request) string { return q.Host })
 	if res.Title != "Home" || !res.Capped || !slices.Equal(hosts, []string{"a.test", "b.test", "b.test", "a.test"}) {
 		t.Errorf("combine(2): %+v %v", res, hosts)
 	}
@@ -85,26 +79,22 @@ func TestRealChromium(t *testing.T) {
 	if raw == "" {
 		t.Skip("PROXIER_TEST_CHROMIUM_URL is not set")
 	}
-	pageHost := os.Getenv("PROXIER_TEST_PAGE_HOST")
-	if pageHost == "" {
-		pageHost = "127.0.0.1"
-	}
+	pageHost := cmp.Or(os.Getenv("PROXIER_TEST_PAGE_HOST"), "127.0.0.1")
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte(`<!doctype html><title>Test page</title><img src="/pixel.gif"><img src="/moved.gif"><script src="http://no-such-host.invalid/x.js"></script><a href="/a">a</a><a href="/b#top">b</a><a href="/b">b</a><a href="http://elsewhere.invalid/">away</a>`))
-	})
-	for _, p := range []string{"a", "b"} {
-		mux.HandleFunc("/"+p, func(w http.ResponseWriter, r *http.Request) {
+	html := func(p, body string) {
+		mux.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = w.Write([]byte(`<!doctype html><title>` + p + `</title><img src="/pixel.gif?` + p + `">`))
+			_, _ = w.Write([]byte("<!doctype html>" + body))
 		})
 	}
+	html("/", `<title>Test page</title><img src="/pixel.gif"><img src="/moved.gif"><script src="http://no-such-host.invalid/x.js"></script><a href="/a">a</a><a href="/b#top">b</a><a href="/b">b</a><a href="http://elsewhere.invalid/">away</a>`)
+	html("/a", `<title>a</title><img src="/pixel.gif?a">`)
+	html("/b", `<title>b</title><img src="/pixel.gif?b">`)
 	mux.HandleFunc("/moved.gif", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/pixel.gif?moved", http.StatusFound)
 	})
@@ -125,8 +115,7 @@ func TestRealChromium(t *testing.T) {
 	if v, err := b.Version(ctx); err != nil || !strings.Contains(v, "Chrome") {
 		t.Fatalf("version %q: %v", v, err)
 	}
-	page := "http://" + net.JoinHostPort(pageHost, port) + "/"
-	res, err := b.Visit(ctx, discovery.Visit{URL: page, Path: "direct", Links: discovery.Links, MaxHosts: 300, Site: pageHost, PageTimeout: 30 * time.Second})
+	res, err := b.Visit(ctx, discovery.Visit{URL: "http://" + net.JoinHostPort(pageHost, port) + "/", Path: "direct", Links: discovery.Links, MaxHosts: 300, Site: pageHost, PageTimeout: 30 * time.Second})
 	if err != nil || res.Title != "Test page" || len(res.Pages) != 3 || !bytes.HasPrefix(res.Pages[0].Screenshot, []byte{0xff, 0xd8}) {
 		t.Fatalf("result: %+v %v", res, err)
 	}

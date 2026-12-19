@@ -6,20 +6,22 @@ import (
 	"slices"
 )
 
-type Severity string
+type (
+	Severity string
+	Finding  struct {
+		Severity Severity `json:"severity"`
+		Check    string   `json:"check"`
+		Path     string   `json:"path"`
+		Line     int      `json:"line"`
+		Message  string   `json:"message"`
+	}
+	Report struct{ Findings []Finding }
+)
 
 const (
 	Error   Severity = "error"
 	Warning Severity = "warning"
 )
-
-type Finding struct {
-	Severity Severity `json:"severity"`
-	Check    string   `json:"check"`
-	Path     string   `json:"path"`
-	Line     int      `json:"line"`
-	Message  string   `json:"message"`
-}
 
 func (f Finding) String() string {
 	loc := f.Path
@@ -31,16 +33,12 @@ func (f Finding) String() string {
 	}
 	return fmt.Sprintf("%s: %s: %s: %s", f.Severity, f.Check, loc, f.Message)
 }
-
 func Errorf(check, path string, line int, format string, args ...any) Finding {
 	return Finding{Error, check, path, line, fmt.Sprintf(format, args...)}
 }
 func Warnf(check, path string, line int, format string, args ...any) Finding {
 	return Finding{Warning, check, path, line, fmt.Sprintf(format, args...)}
 }
-
-type Report struct{ Findings []Finding }
-
 func (r Report) OK() bool {
 	return !slices.ContainsFunc(r.Findings, func(f Finding) bool { return f.Severity == Error })
 }
@@ -51,13 +49,6 @@ func (r Report) of(s Severity) (out []Finding) {
 		if f.Severity == s {
 			out = append(out, f)
 		}
-	}
-	return out
-}
-func (r Report) ByPath() map[string][]Finding {
-	out := map[string][]Finding{}
-	for _, f := range r.Findings {
-		out[f.Path] = append(out[f.Path], f)
 	}
 	return out
 }

@@ -1,138 +1,317 @@
 package pages
 
 import (
+	"strings"
+
+	"github.com/tikhonp/proxier/internal/modules/routerscripts/params"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/scripts"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
+	"github.com/tikhonp/proxier/internal/platform/web"
 )
 
-templ listPage(s ui.Shell, v listView) {
+templ optP(class, text string) {
+	if text != "" {
+		<p class={ class }>{ text }</p>
+	}
+}
+templ optSpan(class, text string) {
+	if text != "" {
+		<span class={ class }>{ text }</span>
+	}
+}
+templ optHidden(name, val string) {
+	if val != "" {
+		<input type="hidden" name={ name } value={ val }/>
+	}
+}
+templ optA(href, class, action, key, text string) {
+	if href != "" {
+		<a href={ templ.SafeURL(href) } class={ class } if action != "" { data-action={ action } } if key != "" { data-key={ key } }>{ text }</a>
+	}
+}
+templ optBtn(show bool, a ui.Action) {
+	if show {
+		@ui.ActionButton(a)
+	}
+}
+templ selectOpts(opts []ui.FilterOption, cur string) {
+	for _, o := range opts {
+		<option value={ o.Value } selected?={ o.Value == cur }>{ o.Label }</option>
+	}
+}
+templ diffBody(same bool, diff ui.DiffView) {
+	if same {
+		<p class="subtle area-body">{ tr(ctx, "scripts.diff.same") }</p>
+	} else {
+		@ui.Diff(diff)
+	}
+}
+templ listPage(s ui.Shell, rows []listRow, archived bool, nArch int) {
 	@ui.Layout(s) {
-		@ui.PageHead(ui.PageHeadView{Title: i18n.T(ctx, "rscripts.title"), Note: i18n.T(ctx, "rscripts.intro")}) {
-			<div class="actions">
-				@ui.ActionButton(ui.Action{ID: "rs.new", Label: "scripts.new", Method: "GET", Href: ListPath + "/new", Key: "n", Kind: ui.Primary})
-			</div>
+		@ui.PageHead(ui.PageHeadView{Title: tr(ctx, "rscripts.title"), Note: tr(ctx, "rscripts.intro")}) {
+			<div class="actions">@ui.ActionButton(ui.Action{ID: "rs.new", Label: "scripts.new", Method: "GET", Href: ListPath + "/new", Key: "n", Kind: ui.Primary})</div>
 		}
-		if v.NArch > 0 || v.Archived {
+		if nArch > 0 || archived {
 			<div class="filters">
-				if v.Archived {
-					<a href={ templ.SafeURL(ListPath) } class="pc-chip" aria-pressed="false">{ i18n.T(ctx, "scripts.show_active") }</a>
+				if archived {
+					<a href={ templ.SafeURL(ListPath) } class="pc-chip" aria-pressed="false">{ tr(ctx, "scripts.show_active") }</a>
 				}
-				<a href={ templ.SafeURL(ListPath + "?archived=1") } class="pc-chip" aria-pressed={ ui.BoolStr(v.Archived) }>{ i18n.T(ctx, "scripts.show_archived", i18n.Args{"n": v.NArch}) }</a>
+				<a href={ templ.SafeURL(ListPath + "?archived=1") } class="pc-chip" aria-pressed={ ui.BoolStr(archived) }>{ tr(ctx, "scripts.show_archived", i18n.Args{"n": nArch}) }</a>
 			</div>
 		}
-		if len(v.Rows) == 0 && !v.Archived {
-			@ui.EmptyState(i18n.T(ctx, "scripts.empty"), i18n.T(ctx, "scripts.empty.next"))
-		} else if len(v.Rows) == 0 {
-			@ui.EmptyState(i18n.T(ctx, "scripts.empty.archived"), "")
+		if len(rows) == 0 {
+			@ui.EmptyState(tr(ctx, pick(archived, "scripts.empty.archived", "scripts.empty")), pick(archived, "", tr(ctx, "scripts.empty.next")))
 		} else {
 			<div class="tbl">
-				<div class="colhead rscript" aria-hidden="true">
-					<span>{ i18n.T(ctx, "scripts.col.script") }</span>
-					<span>{ i18n.T(ctx, "scripts.col.current") }</span>
-					<span>{ i18n.T(ctx, "scripts.col.published") }</span>
-					<span>{ i18n.T(ctx, "scripts.col.generations") }</span>
-					<span>{ i18n.T(ctx, "scripts.col.draft") }</span>
-				</div>
-				for _, r := range v.Rows {
-					<a href={ templ.SafeURL(ScriptHref(r.ID)) } class="row rscript pc-row" data-row={ i64(r.ID) } data-href={ ScriptHref(r.ID) } data-page-keys="e x" data-hint={ i18n.T(ctx, "scripts.hints.row", i18n.Args{"name": r.Name}) }>
+				@ui.ColHead("rscript", tr(ctx, "scripts.col.script"), tr(ctx, "scripts.col.current"), tr(ctx, "scripts.col.published"), tr(ctx, "scripts.col.generations"), tr(ctx, "scripts.col.draft"))
+				for _, r := range rows {
+					<a href={ templ.SafeURL(ScriptHref(r.ID)) } class="row rscript pc-row" data-row={ i64(r.ID) } data-href={ ScriptHref(r.ID) } data-page-keys="e x" data-hint={ tr(ctx, "scripts.hints.row", i18n.Args{"name": r.Name}) }>
 						<span class="caret" aria-hidden="true">›</span>
-						<span class="col">
-							<span class="bold" title={ r.Name }>{ r.Name }</span>
-							if r.Description != "" {
-								<span class="sm subtle">{ r.Description }</span>
-							}
-						</span>
+						<span class="col"><span class="bold" title={ r.Name }>{ r.Name }</span>@optSpan("sm subtle", r.Description)</span>
 						<span>{ r.Current }</span>
 						<span class="subtle">{ r.Published }</span>
-						<span class="subtle">{ r.Generations }</span>
-						<span class={ "sm", templ.KV("love", r.DraftErrors), templ.KV("subtle", !r.DraftErrors) }>{ r.Draft }</span>
+						<span class="subtle">{ r.Gens }</span>
+						<span class={ "sm", pick(r.DraftErrors, "love", "subtle") }>{ r.Draft }</span>
 					</a>
 				}
 			</div>
 		}
 	}
 }
-
-templ scriptMetaFields(name, slug, desc, slugPh string, slugFixed bool, errs map[string]string) {
-	<div class="field">
-		<label for="rs-name">{ i18n.T(ctx, "scripts.field.name") }</label>
-		<input id="rs-name" class="pc-inp" name="name" value={ name } maxlength="60" autocomplete="off" autofocus aria-invalid?={ errs["name"] != "" }/>
-		@ui.FieldErr(errs["name"])
-	</div>
-	<div class="field">
-		<label for="rs-slug">{ i18n.T(ctx, "scripts.field.slug") }</label>
-		if slugFixed {
-			<input id="rs-slug" class="pc-inp" name="slug" value={ slug } readonly/>
-			<p class="help">{ i18n.T(ctx, "scripts.field.slug.fixed") }</p>
-		} else {
-			<input id="rs-slug" class="pc-inp" name="slug" value={ slug } maxlength="63" autocomplete="off" placeholder={ slugPh } aria-invalid?={ errs["slug"] != "" }/>
-			<p class="help">{ i18n.T(ctx, "scripts.field.slug.help") }</p>
-		}
-		@ui.FieldErr(errs["slug"])
-	</div>
-	<div class="field">
-		<label for="rs-desc">{ i18n.T(ctx, "scripts.field.description") }</label>
-		<input id="rs-desc" class="pc-inp" name="description" value={ desc } maxlength="500" autocomplete="off" aria-invalid?={ errs["description"] != "" }/>
-		@ui.FieldErr(errs["description"])
-	</div>
+templ scriptMetaFields(m metaForm, slugPh string, slugFixed bool) {
+	@ui.TextField(ui.FieldView{ID: "rs-name", Name: "name", Label: tr(ctx, "scripts.field.name"), Value: m.Name, Autocomplete: "off", Autofocus: true, Err: m.Errs["name"]})
+	@ui.TextField(ui.FieldView{ID: "rs-slug", Name: "slug", Label: tr(ctx, "scripts.field.slug"), Value: m.Slug, Placeholder: slugPh, Autocomplete: "off", ReadOnly: slugFixed, Help: tr(ctx, pick(slugFixed, "scripts.field.slug.fixed", "scripts.field.slug.help")), Err: m.Errs["slug"]})
+	@ui.TextField(ui.FieldView{ID: "rs-desc", Name: "description", Label: tr(ctx, "scripts.field.description"), Value: m.Description, Autocomplete: "off", Err: m.Errs["description"]})
 }
-
-templ newPage(s ui.Shell, v newView, title string) {
+templ newPage(s ui.Shell, m metaForm, body string) {
 	@ui.Layout(s) {
-		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, 0, "", i18n.T(ctx, "scripts.new")), Title: title, Note: i18n.T(ctx, "scripts.new.sub")})
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, 0, "", tr(ctx, "scripts.new")), Title: s.Title, Note: tr(ctx, "scripts.new.sub")})
 		<form method="post" action={ templ.SafeURL(ListPath) } enctype="multipart/form-data" class="form rs-form">
-			@ui.CSRFInput()
-			@scriptMetaFields(v.Name, v.Slug, v.Description, scripts.SuggestSlug(v.Name), false, v.Errs)
+			@ui.CSRFInput()@scriptMetaFields(m, scripts.SuggestSlug(m.Name), false)
 			<div class="field">
-				<label for="rs-body">{ i18n.T(ctx, "scripts.field.body") }</label>
-				<textarea id="rs-body" class="pc-inp pc-ta rs-paste" name="body" rows="16" spellcheck="false" aria-invalid?={ v.Errs["body"] != "" }>{ "\n" + v.Body }</textarea>
-				<div class="inline-fields">
-					<label for="rs-file" class="sm subtle">{ i18n.T(ctx, "scripts.field.file") }</label>
-					<input id="rs-file" type="file" name="file" accept=".rsc,.txt,text/plain"/>
-				</div>
-				@ui.FieldErr(v.Errs["body"])
+				<label for="rs-body">{ tr(ctx, "scripts.field.body") }</label>
+				<textarea id="rs-body" class="pc-inp pc-ta rs-paste" name="body" rows="16" spellcheck="false" aria-invalid?={ m.Errs["body"] != "" }>{ "\n" + body }</textarea>
+				<div class="inline-fields"><label for="rs-file" class="sm subtle">{ tr(ctx, "scripts.field.file") }</label><input id="rs-file" type="file" name="file" accept=".rsc,.txt,text/plain"/></div>@ui.FieldErr(m.Errs["body"])
 			</div>
-			@ui.FormActions(i18n.T(ctx, "scripts.create"), "rs.create", ListPath, ui.Primary)
+			@ui.FormActions(tr(ctx, "scripts.create"), "rs.create", ListPath, ui.Primary)
 		</form>
 	}
 }
-
-templ detailsPage(s ui.Shell, v detailsView, title string) {
+templ detailsPage(s ui.Shell, sc scripts.Script, m metaForm) {
 	@ui.Layout(s) {
-		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.details")), Title: title})
-		@ui.PostForm(ScriptHref(v.S.ID)+"/details", "form") {
-			@scriptMetaFields(v.Name, v.Slug, v.Description, "", v.S.Current > 0, v.Errs)
-			@ui.FormActions(i18n.T(ctx, "scripts.details.save"), "rs.save_details", ScriptHref(v.S.ID), ui.Primary)
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, sc.ID, sc.Name, tr(ctx, "scripts.details")), Title: s.Title})
+		@ui.PostForm(ScriptHref(sc.ID)+"/details", "form") { @scriptMetaFields(m, "", sc.Current > 0)@ui.FormActions(tr(ctx, "scripts.details.save"), "rs.save_details", ScriptHref(sc.ID), ui.Primary) }
+	}
+}
+templ deleteBlockedPage(s ui.Shell, sc scripts.Script, gens int) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, sc.ID, sc.Name, tr(ctx, "scripts.delete")), Title: s.Title})
+		<div class="form">
+			@ui.Alert("gold", "status") { { i18n.N(ctx, "scripts.delete.has_generations", int64(gens), i18n.Args{"slug": sc.Slug}) } }
+			<div class="form-actions"><button type="button" class="pc-btn pc-dng" data-action="rs.delete_confirm" disabled>{ tr(ctx, "scripts.delete.go", i18n.Args{"name": sc.Name}) }</button>@ui.CancelLink(ScriptHref(sc.ID))</div>
+			@optBtn(!sc.Archived, ui.Action{ID: "rs.archive_instead", Label: "scripts.archive", Method: "POST", Href: ScriptHref(sc.ID) + "/archive"})
+		</div>
+	}
+}
+templ problemRows(list []params.Finding, live bool) {
+	for _, f := range list {
+		{{ text := findingText(ctx, f) }}
+		<li if live { data-code-finding data-line={ itoa(f.Line) } data-sev={ f.Severity } data-msg={ text } }><span class={ "st", pick(f.Severity == params.Error, "st-broken", "st-look") } aria-hidden="true"></span>@optSpan("bold", pick(f.Line > 0, tr(ctx, "scripts.panel.line", i18n.Args{"line": itoa(f.Line)}), ""))<span class={ pick(!live, "subtle", pick(f.Severity == params.Error, "love", "gold")) }>{ text }</span></li>
+	}
+}
+templ paramsPanel(v panelView) {
+	<aside class="rs-panel" if v.Live { id="params-panel" data-code-findings="draft-body" } else { id="version-params" } aria-label={ tr(ctx, "scripts.panel.title") }>
+		<div class="stick">
+			<div class="pc-title"><h2>{ tr(ctx, "scripts.panel.count", i18n.Args{"n": len(v.P.Params)}) }</h2>@optSpan("note", pick(v.Live, tr(ctx, "scripts.panel.live"), ""))<span class="flex1"></span></div>
+			@optP("subtle area-body", pick(!v.P.Block, tr(ctx, "scripts.panel.no_block"), ""))
+			for _, g := range v.P.Groups {
+				<div class="rs-group">
+					@optP("rs-heading", g.Heading)
+					for i, it := range g.Items {
+						<div class={ "rs-item", templ.KV("computed", it.Computed != nil) }>
+							<div class="rs-line">
+								<span class="bold">{ it.Name() }</span>
+								if c := it.Computed; c != nil {
+									<span class="subtle">= { c.Expr }</span>@optSpan("gold", pick(v.Vals[c.Name] != "", "→ "+v.Vals[c.Name], ""))
+								} else {
+									<span class="gold">{ pick(it.Param.Annotations.Secret, "•••", it.Param.Literal) }</span>@optSpan("iris", strings.Join(it.Param.Annotations.Strings(), " "))
+								}
+							</div>
+							@optP("sm subtle", pick(i == 0 && g.Heading != "", "", it.Description()))
+						</div>
+					}
+				</div>
+			}
+			@optP("sm muted area-body", pick(len(v.P.Computed) > 0, i18n.N(ctx, "scripts.panel.computed", int64(len(v.P.Computed))), ""))
+			if len(v.Findings) > 0 {
+				<ul class="rs-problems">@problemRows(v.Findings, true)</ul>
+			}
+		</div>
+	</aside>
+}
+templ staleTabBand(id int64, action string) {
+	@ui.BandText("gold", tr(ctx, "scripts.stale.title"), tr(ctx, "scripts.stale.body")) { <span class="flex1"></span><a href={ templ.SafeURL(ScriptHref(id) + "#draft") } class="pc-btn pc-sm" data-action={ action }>{ tr(ctx, "scripts.stale.reload") }</a> }
+}
+templ scriptPage(s ui.Shell, v scriptView) {
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(rsCrumbs(ctx, v.S.ID, v.S.Name, "")...)
+				<div class="jobtitle">
+					<h1>{ v.S.Name }</h1>
+					if v.S.Archived {
+						@ui.Status("off", tr(ctx, "scripts.archived"))
+					}
+				</div>
+				<p class="subtle">{ v.Line }</p>
+			</div>
+			<div class="actions">
+				if v.Draft {
+					<button type="submit" form="draft-form" class="pc-btn" data-action="rs.save" data-code-save disabled?={ v.Stale }>{ tr(ctx, "scripts.save") }</button>
+					<button type="submit" form="draft-form" name="next" value="publish" class="pc-btn pc-pri" data-action="rs.publish" disabled?={ v.Stale }>{ tr(ctx, "scripts.publish", i18n.Args{"version": itoa(v.Next)}) }</button>
+				} else if v.S.Current > 0 {
+					@ui.ActionButton(ui.Action{ID: "rs.edit", Label: "scripts.edit", Method: "POST", Href: ScriptHref(v.S.ID) + "/edit", Key: "e"})
+				}
+				if v.CanGenerate {
+					@ui.ActionButton(ui.Action{ID: "rs.generate", Label: "generations.form.title", Method: "GET", Href: GenerateHref(v.S.ID), Key: "n", Kind: pick(v.Draft, ui.Ordinary, ui.Primary)})
+				} else {
+					<button type="button" class="pc-btn" disabled title={ tr(ctx, "generations.form.off") }>{ tr(ctx, "generations.form.title") }</button>
+				}
+			</div>
+		</div>
+		if v.Stale {
+			@staleTabBand(v.S.ID, "rs.reload")
+		} else if v.Band != "" {
+			@ui.Band("pine") { { v.Band } }
+		}
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+			if !v.Stale {
+				@ui.DraftPoller(ScriptHref(v.S.ID) + "/draft/revision")
+			}
+		}
+		<section class="area rs-area" id="draft" aria-label={ tr(ctx, "scripts.area.draft") }>
+			<div class="pc-title">
+				<h2>{ tr(ctx, "scripts.area.draft") }</h2><span class="note">{ tr(ctx, "scripts.area.draft.note") }</span><span class="flex1"></span>
+				if v.Draft {
+					@optA(pick(v.BasedOn > 0 || v.S.Current > 0, ScriptHref(v.S.ID)+"/diff", ""), "sm", "", "", tr(ctx, "scripts.draft.view_diff"))@ui.ActionButton(ui.Action{ID: "rs.handoff", Label: "agent.handoff", Method: "GET", Href: agentHref(v.S.ID), Small: true})@ui.CodeTools()
+				}
+			</div>
+			if v.Draft {
+				<div class="rs-editor">
+					<form id="draft-form" method="post" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/draft") } enctype="multipart/form-data" class="rs-draft">
+						@ui.CSRFInput()<input type="hidden" id="ed-revision" name="revision" value={ itoa(v.Revision) }/>
+						if v.BodyErr != "" {
+							<p class="code-err" role="alert">{ v.BodyErr }</p>
+						}
+						<textarea id="draft-body" class="pc-inp pc-ta rs-body" name="body" aria-label={ tr(ctx, "scripts.field.body") } rows="30" spellcheck="false" data-code="routeros" hx-post={ ScriptHref(v.S.ID) + "/draft/parameters" } hx-trigger="input changed delay:400ms" hx-target="#params-panel" hx-swap="outerHTML" aria-invalid?={ v.BodyErr != "" }>{ "\n" + v.Body }</textarea>
+						<div class="inline-fields"><label for="draft-file" class="sm subtle">{ tr(ctx, "scripts.field.replace_file") }</label><input id="draft-file" type="file" name="file" accept=".rsc,.txt,text/plain"/></div>
+					</form>
+					@paramsPanel(v.Panel)
+				</div>
+			} else if v.S.Current > 0 {
+				<p class="subtle area-body">{ tr(ctx, "scripts.draft.no_draft", i18n.Args{"version": itoa(v.S.Current)}) }</p>
+			}
+		</section>
+		<div class="subcols">
+			<div class="col-l">@ui.Area(tr(ctx, "scripts.area.versions"), "") {
+				@optP("subtle area-body", pick(len(v.Versions) == 0, tr(ctx, "scripts.versions.none"), ""))
+				for _, ver := range v.Versions {
+					<div class="row rsver">
+						<span class="bold">v{ itoa(ver.Number) }@optSpan("pine normal", pick(ver.Current, "· "+tr(ctx, "scripts.version.current"), ""))</span>
+						<span class="col"><span class="sm subtle">{ tr(ctx, "scripts.version.published", i18n.Args{"day": i18n.From(ctx).Date(ver.PublishedAt.Time), "by": web.ActorName(ctx, ver.PublishedBy)}) } · { i18n.From(ctx).N("scripts.version.gens", int64(ver.Generations)) }</span>@optSpan("sm notes", ver.Notes)</span>
+						<span class="actions"><a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(ver.Number)) } data-action={ "rs.view." + itoa(ver.Number) }>{ tr(ctx, "scripts.version.view") }</a>@optA(pick(ver.Number > 1, ScriptHref(v.S.ID)+"/diff?from="+itoa(ver.Number-1)+"&to="+itoa(ver.Number), ""), "pc-btn pc-sm", "", "", tr(ctx, "scripts.version.diff"))<a class="pc-btn pc-sm" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(ver.Number) + "/download") } download>{ tr(ctx, "scripts.version.download") }</a>@optBtn(!ver.Current, makeCurrentAction(ctx, v.S.ID, ver.Number, v.S.Current, "rs.current."+itoa(ver.Number), true))</span>
+					</div>
+				}
+			}</div>
+			<div class="col-r">@ui.Area(tr(ctx, "scripts.area.generations"), "") {
+				@optP("subtle area-body", pick(len(v.GenRows) == 0, tr(ctx, "scripts.generations.none"), ""))
+				for _, g := range v.GenRows {
+					<a class="row rsgen" href={ templ.SafeURL(GenerationHref(g.ID)) } data-row><span class="bold">{ g.RouterName }</span><span class="subtle">v{ itoa(g.Version) } · { i18n.From(ctx).Date(g.CreatedAt) }</span>@ui.Status(pick(routerKinds[g.RouterState] != "", routerKinds[g.RouterState], "off"), tr(ctx, "generations.router_state."+pick(g.RouterState == "", "none", g.RouterState)))</a>
+				}
+			}</div>
+		</div>
+		@ui.Area(tr(ctx, "scripts.area.actions"), "") {
+			<div class="act-rows">
+				@ui.ActionRow(ui.Action{ID: "rs.details", Label: "scripts.details", Method: "GET", Href: ScriptHref(v.S.ID) + "/details", Small: true}, tr(ctx, "scripts.details.what"))
+				if v.Draft && v.S.Current > 0 {
+					@ui.ActionRow(ui.Action{ID: "rs.discard", Label: "scripts.discard", Method: "POST", Href: ScriptHref(v.S.ID) + "/draft/discard", Small: true, Confirm: &ui.Confirm{Strength: 1, Title: tr(ctx, "scripts.discard.title"), Body: tr(ctx, "scripts.discard.body", i18n.Args{"version": itoa(v.S.Current)})}}, tr(ctx, "scripts.discard.what"))
+				}
+				{{ act := pick(v.S.Archived, "unarchive", "archive") }}
+				@ui.ActionRow(ui.Action{ID: "rs." + act, Label: "scripts." + act, Method: "POST", Href: ScriptHref(v.S.ID) + "/" + act, Small: true}, tr(ctx, "scripts."+act+".what"))
+				@ui.ActionRow(ui.Action{ID: "rs.delete", Label: "scripts.delete", Method: "GET", Href: ScriptHref(v.S.ID) + "/delete", Small: true, Kind: ui.Danger, Key: "x"}, tr(ctx, "scripts.delete.what"))
+			</div>
+		}
+		@ui.ActivityArea(tr(ctx, "scripts.area.activity"), tr(ctx, "scripts.activity.none"), "/activity?subject=router_script:"+i64(v.S.ID), tr(ctx, "scripts.activity.all"), v.Activity)
+	}
+}
+templ publishPage(s ui.Shell, v publishView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, tr(ctx, "scripts.publish.crumb")), Title: s.Title})
+		if v.Stale {
+			@staleTabBand(v.S.ID, "")
+		} else {
+			@ui.PostForm(ScriptHref(v.S.ID)+"/publish", "pub") {
+				<input type="hidden" id="ed-revision" name="revision" value={ itoa(v.Revision) }/>
+				@ui.Alert(pick(len(v.Errors) > 0, "love", pick(len(v.Warnings) > 0, "gold", "pine")), pick(len(v.Errors) > 0, "alert", "status")) {
+					@optSpan("bold", pick(len(v.Errors) > 0, i18n.N(ctx, "scripts.publish.errors", int64(len(v.Errors))), pick(len(v.Warnings) > 0, i18n.N(ctx, "scripts.publish.warnings", int64(len(v.Warnings))), "")))<span>{ pick(len(v.Errors) > 0, tr(ctx, "scripts.publish.blocked"), pick(len(v.Warnings) > 0, tr(ctx, "scripts.publish.confirm_note"), tr(ctx, "scripts.publish.clean"))) }</span>
+				}
+				if len(v.Errors)+len(v.Warnings) > 0 {
+					<ul class="warnlist pub-list">@problemRows(v.Errors, false)@problemRows(v.Warnings, false)</ul>
+				}
+				@ui.TextareaField(ui.FieldView{ID: "pub-notes", Name: "notes", Class: "pc-ta", Label: tr(ctx, "scripts.publish.notes"), Value: v.Notes, Placeholder: tr(ctx, "scripts.publish.notes_ph"), Err: v.NotesErr}, 3)
+				if len(v.Errors) == 0 && len(v.Warnings) > 0 {
+					<div class="field">@ui.CheckField("confirm", tr(ctx, "scripts.publish.tick"), "", v.Confirm)@ui.FieldErr(pick(v.Unticked, tr(ctx, "scripts.publish.need_tick"), ""))</div>
+				}
+				<div>
+					<div class="lbl">{ tr(ctx, "scripts.publish.happens") }</div>
+					<ul class="dlg-list pub-happens">
+						<li>{ tr(ctx, "scripts.publish.h1", i18n.Args{"version": itoa(v.Next)}) }</li>
+						if v.Next == 1 {
+							<li>{ tr(ctx, "scripts.publish.h_slug", i18n.Args{"slug": v.S.Slug}) }</li>
+						}
+						<li>{ i18n.N(ctx, "scripts.publish.h2", int64(v.Gens)) }</li>
+					</ul>
+				</div>
+				<div class="form-actions"><button type="submit" class="pc-btn pc-pri" data-action="rs.publish_go" disabled?={ len(v.Errors) > 0 }>{ tr(ctx, "scripts.publish.go", i18n.Args{"version": itoa(v.Next)}) }</button>@ui.CancelLink(ScriptHref(v.S.ID) + "#draft")</div>
+			}
 		}
 	}
 }
-
-templ deletePage(s ui.Shell, v deleteView, title string) {
+templ versionPage(s ui.Shell, v versionView) {
 	@ui.Layout(s) {
-		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, v.S.ID, v.S.Name, i18n.T(ctx, "scripts.delete")), Title: title})
-		@ui.PostForm(ScriptHref(v.S.ID)+"/delete", "form") {
-			if v.Generations > 0 {
-				@ui.Alert("gold", "status") {
-					{ i18n.N(ctx, "scripts.delete.has_generations", int64(v.Generations), i18n.Args{"slug": v.S.Slug}) }
-				}
-			} else {
-				<p>{ i18n.T(ctx, "scripts.delete.body") }</p>
-				<div class="field">
-					<label for="rs-confirm">{ i18n.T(ctx, "ui.type_name", i18n.Args{"name": v.S.Slug}) }</label>
-					<input id="rs-confirm" class="pc-inp" name="slug" value={ v.Typed } autocomplete="off" autofocus aria-invalid?={ v.Err != "" }/>
-					@ui.FieldErr(v.Err)
-				</div>
-			}
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-dng" data-action="rs.delete_confirm" disabled?={ v.Generations > 0 }>{ i18n.T(ctx, "scripts.delete.go", i18n.Args{"name": v.S.Name}) }</button>
-				@ui.CancelLink(ScriptHref(v.S.ID))
-			</div>
+		<div class="titleblock">
+			<div class="head">@ui.Crumbs(rsCrumbs(ctx, v.S.ID, v.S.Name, "v"+itoa(v.V.Number))...)<h1>{ s.Title }</h1><p class="subtle">{ v.Info }</p>@optP("notes", v.V.Notes)</div>
+			<div class="actions">@optA(pick(!v.S.Archived, GenerateHref(v.S.ID)+"?version="+itoa(v.V.Number), ""), "pc-btn pc-pri", "rs.generate_version", "n", tr(ctx, "generations.form.from_version"))<a class="pc-btn" href={ templ.SafeURL(ScriptHref(v.S.ID) + "/versions/" + itoa(v.V.Number) + "/download") } download data-action="rs.download">{ tr(ctx, "scripts.version.download") }</a>@optBtn(!v.V.Current, makeCurrentAction(ctx, v.S.ID, v.V.Number, v.S.Current, "rs.make_current", false))</div>
+		</div>
+		if len(v.Others) > 0 {
+			<form method="get" action={ templ.SafeURL(ScriptHref(v.S.ID) + "/diff") } class="filters">
+				<input type="hidden" name="to" value={ itoa(v.V.Number) }/><label for="rs-diff-from" class="sm subtle">{ tr(ctx, "scripts.version.diff_with") }</label><select id="rs-diff-from" name="from" class="pc-inp sel">@selectOpts(v.Others, itoa(v.DiffFrom))</select><button type="submit" class="pc-btn pc-sm" data-action="rs.diff_with">{ tr(ctx, "scripts.version.diff") }</button>
+			</form>
 		}
-		if v.Generations > 0 && !v.S.Archived {
-			<div class="form">
-				@ui.ActionButton(ui.Action{ID: "rs.archive_instead", Label: "scripts.archive", Method: "POST", Href: ScriptHref(v.S.ID) + "/archive"})
-			</div>
+		<div class="rs-editor"><div class="rs-code">@ui.Code("body", v.Lines)</div>@paramsPanel(v.Panel)</div>
+	}
+}
+templ diffPage(s ui.Shell, sc scripts.Script, from, to string, split, same bool, opts []ui.FilterOption, diff ui.DiffView) {
+	{{ base := ScriptHref(sc.ID) + "/diff?from=" + from + "&to=" + to }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: rsCrumbs(ctx, sc.ID, sc.Name, tr(ctx, "scripts.version.diff")), Title: s.Title})
+		<form method="get" action={ templ.SafeURL(ScriptHref(sc.ID) + "/diff") } class="filters">
+			<select name="from" class="pc-inp sel" aria-label={ tr(ctx, "scripts.diff.from") }>@selectOpts(opts, from)</select><span aria-hidden="true">→</span><select name="to" class="pc-inp sel" aria-label={ tr(ctx, "scripts.diff.to") }>@selectOpts(opts, to)</select>@optHidden("view", pick(split, "split", ""))
+			<button type="submit" class="pc-btn pc-sm" data-action="rs.compare">{ tr(ctx, "scripts.diff.compare") }</button><span class="flex1"></span>
+			<a href={ templ.SafeURL(base) } class="pc-chip" aria-pressed={ ui.BoolStr(!split) }>{ tr(ctx, "scripts.diff.unified") }</a><a href={ templ.SafeURL(base + "&view=split") } class="pc-chip" aria-pressed={ ui.BoolStr(split) }>{ tr(ctx, "scripts.diff.split") }</a>
+		</form>
+		@diffBody(same, diff)
+	}
+}
+templ agentFormPage(s ui.Shell, form ui.AgentFormView, basedOn int, hidden string, diff bool) {
+	@ui.AgentFormPage(s, form) {
+		if basedOn > 0 {
+			@ui.CheckField("diff", tr(ctx, "agent.ctx.diff"), tr(ctx, "agent.ctx.diff.note"), diff)
+		} else {
+			<p class="help">{ tr(ctx, "rscripts.agent.ctx.no_base") }</p>
 		}
+		<p class="help">{ tr(ctx, "rscripts.agent.ctx.check") }</p>@optP("help", pick(hidden != "", tr(ctx, "rscripts.agent.hidden", i18n.Args{"names": hidden}), ""))
 	}
 }

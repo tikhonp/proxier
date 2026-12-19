@@ -38,14 +38,6 @@ var (
 	keyLiteral = regexp.MustCompile(`"((?:routing|services|lists|catalog|refresh|routers|shadowrocket|mtvpn|discovery)\.[a-z0-9_.]*[a-z0-9_])"`)
 )
 
-func lines(prefix string, n int) string {
-	var b strings.Builder
-	for i := range n {
-		fmt.Fprintf(&b, "%s-%d.com\n", prefix, i)
-	}
-	return b.String()
-}
-
 func TestImportsOnlyServersPorts(t *testing.T) {
 	sitetest.AssertImportsOnly(t, ".", "github.com/tikhonp/proxier/internal/modules/servers/", nil, []string{"routingtest"}, 30)
 }
@@ -53,44 +45,32 @@ func TestImportsOnlyServersPorts(t *testing.T) {
 func TestModuleWiringKeysAndNotifications(t *testing.T) {
 	h, ctx := routingtest.New(t), context.Background()
 	app := h.App
-	if _, ok := app.Module("routing"); !ok {
-		t.Fatal("module not registered")
-	}
+	_, ok := app.Module("routing")
+	h.Check(ok, "module not registered")
 	sitetest.AssertJobStepTitles(t, app.I18n, h.Mod.JobTypes())
 	sitetest.AssertUsedMessageKeys(t, app.I18n, ".", keyLiteral, func(k string) bool {
 		return strings.HasSuffix(k, "_") || (strings.HasPrefix(k, "routing.") && !strings.HasPrefix(k, "routing.subject."))
 	})
 
-	n, notifying := 0, map[string]bool{}
-	notifyIf := map[string]func(map[string]any) bool{}
+	n, notifying, notifyIf := 0, map[string]bool{}, map[string]func(map[string]any) bool{}
 	for _, e := range app.Events.Types() {
 		if e.Module != "routing" {
 			continue
 		}
 		n++
-		if !app.I18n.Has("event." + e.Name) {
-			t.Errorf("%s missing event key", e.Name)
-		}
+		h.Check(app.I18n.Has("event."+e.Name), "%s missing event key", e.Name)
 		if e.Notify || e.NotifyIf != nil {
 			notifying[e.Name], notifyIf[e.Name] = true, e.NotifyIf
-			if !app.I18n.Has("notify."+e.Name) || !app.I18n.Has("notify."+e.Name+".body") || e.Emoji == "" {
-				t.Errorf("%s missing notify texts/emoji", e.Name)
-			}
+			h.Check(app.I18n.Has("notify."+e.Name) && app.I18n.Has("notify."+e.Name+".body") && e.Emoji != "", "%s missing notify texts/emoji", e.Name)
 		}
 	}
-	if n != len(routing.Events) || n != 34 {
-		t.Errorf("events count=%d, want 34", n)
-	}
+	h.Check(n == len(routing.Events) && n == 34, "events count=%d, want 34", n)
 	for _, name := range []string{"routing.snapshot_rejected", "routing.refresh_failing", "routing.refresh_digest", "routing.catalog_refresh_failed",
 		"routing.router_sync_failed", "routing.router_recovered", "routing.drift_detected", "routing.unmanaged_tags_found", "routing.shadowrocket_agent_session_opened"} {
-		if !notifying[name] {
-			t.Errorf("%s must notify", name)
-		}
+		h.Check(notifying[name], "%s must notify", name)
 		delete(notifying, name)
 	}
-	if len(notifying) != 0 {
-		t.Errorf("unexpected notifying: %v", notifying)
-	}
+	h.Check(len(notifying) == 0, "unexpected notifying: %v", notifying)
 	for name, cases := range map[string][]struct {
 		p    map[string]any
 		want bool
@@ -102,9 +82,7 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 		"routing.drift_detected":     {{map[string]any{"repair": true}, false}, {map[string]any{"repair": false}, true}},
 	} {
 		for _, c := range cases {
-			if notifyIf[name](c.p) != c.want {
-				t.Errorf("%s(%v) wrong", name, c.p)
-			}
+			h.Check(notifyIf[name](c.p) == c.want, "%s(%v) wrong", name, c.p)
 		}
 	}
 
@@ -112,23 +90,16 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 		"routing.refresh_at": "04:00", "routing.catalog_at": "04:30", "routing.shrink_min": "20", "routing.shrink_pct": "50",
 		"routing.github_token": "", "routing.sync_delay": "5s", "routing.drift_every": "6h0m0s", "routing.drift_repair": "true",
 	} {
-		if v, err := app.Settings.Lookup(ctx, key); err != nil || v.Value != want || !v.IsDefault {
-			t.Errorf("%s: %+v %v", key, v, err)
-		}
+		v, err := app.Settings.Lookup(ctx, key)
 		name := strings.TrimPrefix(key, "routing.")
-		if !app.I18n.Has("settings.field.routing."+name) || !app.I18n.Has("settings.field.routing."+name+".help") {
-			t.Errorf("%s missing texts", key)
-		}
+		h.Check(err == nil && v.Value == want && v.IsDefault && app.I18n.Has("settings.field.routing."+name) && app.I18n.Has("settings.field.routing."+name+".help"), "%s: %+v %v", key, v, err)
 	}
 	for key, bad := range map[string]string{"routing.refresh_at": "4:00", "routing.catalog_at": "24:00", "routing.shrink_pct": "100", "routing.shrink_min": "0", "routing.sync_delay": "11m0s", "routing.drift_every": "30m0s"} {
-		if _, ok := app.Settings.Set(ctx, "admin", "routing", map[string]string{key: bad}).(settings.FieldErrors); !ok {
-			t.Errorf("%s=%s accepted", key, bad)
-		}
+		_, ok := app.Settings.Set(ctx, "admin", "routing", map[string]string{key: bad}).(settings.FieldErrors)
+		h.Check(ok, "%s=%s accepted", key, bad)
 	}
 	sitetest.Must(t, app.Settings.Set(ctx, "admin", "routing", map[string]string{"routing.github_token": "ghp_x", "routing.refresh_at": "23:59"}))
-	if len(h.Mod.Nav()) != 6 || h.Count(`SELECT count(*) FROM routing_lists WHERE name = 'Main' AND is_default = 1`) != 1 {
-		t.Fatal("nav or Main default missing")
-	}
+	h.Check(len(h.Mod.Nav()) == 6 && h.Count(`SELECT count(*) FROM routing_lists WHERE name = 'Main' AND is_default = 1`) == 1, "nav or Main default missing")
 	sitetest.MustContain(t, h.Login.MustGet("/"), `href="/routing/services"`, `href="/routing/lists"`, `href="/routing/search"`)
 
 	// Notification texts (EN + RU).
@@ -175,18 +146,14 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 			loc  *i18n.Localizer
 			t, b string
 		}{{en, c.enT, c.enB}, {ru, c.ruT, c.ruB}} {
-			if m, ok, err := h.Mod.RenderNotification(ctx, c.e, l.loc); err != nil || !ok || m.Title != l.t || m.Body != l.b {
-				t.Errorf("%s (%s): %q / %q, want %q / %q", c.e.Type, l.loc.Lang, m.Title, m.Body, l.t, l.b)
-			}
+			m, ok, err := h.Mod.RenderNotification(ctx, c.e, l.loc)
+			h.Check(err == nil && ok && m.Title == l.t && m.Body == l.b, "%s (%s): %q / %q, want %q / %q", c.e.Type, l.loc.Lang, m.Title, m.Body, l.t, l.b)
 		}
 	}
-	h.StartJobs()
-	_, _ = h.Mod.Catalog.RefreshNow(ctx, "admin")
-	h.Drain()
-	if m, ok, err := h.Mod.RenderNotification(ctx, events.Event{Type: "routing.catalog_refresh_failed", Subject: events.Subject{Type: "routing", ID: "catalog"},
-		Payload: map[string]any{"source": "v2fly", "error": "HTTP 502", "since": "2026-10-09T04:30:00.000Z"}}, en); err != nil || !ok || m.Body != "HTTP 502. Search shows its catalog of 8 Oct." {
-		t.Errorf("catalog body: %q (%v %v)", m.Body, ok, err)
-	}
+	h.RefreshCatalog()
+	m, ok, err := h.Mod.RenderNotification(ctx, events.Event{Type: "routing.catalog_refresh_failed", Subject: events.Subject{Type: "routing", ID: "catalog"},
+		Payload: map[string]any{"source": "v2fly", "error": "HTTP 502", "since": "2026-10-09T04:30:00.000Z"}}, en)
+	h.Check(err == nil && ok && m.Body == "HTTP 502. Search shows its catalog of 8 Oct.", "catalog body: %q (%v %v)", m.Body, ok, err)
 }
 
 func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
@@ -199,19 +166,20 @@ func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
 	h.Custom("mine", "example.com")
 	h.List("Main", 1, 3)
 
-	if got, _ := h.Mod.NameSubjects(ctx, "service", []string{"1", "3", "99", "x"}); len(got) != 2 || got["1"].Label != "anthropic" || got["3"].Label != "mine" {
-		t.Errorf("services: %+v", got)
-	}
-	if got, _ := h.Mod.NameSubjects(ctx, "routing_list", []string{"1", "2"}); len(got) != 1 || got["1"].Label != "Main" {
-		t.Errorf("lists: %+v", got)
-	}
-	if got, _ := h.Mod.NameSubjects(ctx, "routing", []string{"refresh", "catalog", "x"}); len(got) != 2 || got["refresh"].Label != "Upstream refresh" {
-		t.Errorf("routing: %+v", got)
-	}
-	runID, err := h.Mod.Discovery.Start(ctx, discovery.Start{Owner: 1, Website: "https://www.example.com/x", Via: discovery.ViaDirect}, "admin")
-	sitetest.Must(t, err)
-	if got, _ := h.Mod.NameSubjects(ctx, "discovery", []string{strconv.FormatInt(runID, 10), "99"}); len(got) != 1 || got["1"].Label != "run #1 · www.example.com" {
-		t.Errorf("discovery: %+v", got)
+	runID := routingtest.Must(h.Mod.Discovery.Start(ctx, discovery.Start{Owner: 1, Website: "https://www.example.com/x", Via: discovery.ViaDirect}, "admin"))(t)
+	for _, tc := range []struct {
+		typ, key, label string
+		ids             []string
+		wantLen         int
+	}{
+		{"service", "1", "anthropic", []string{"1", "3", "99", "x"}, 2},
+		{"service", "3", "mine", []string{"1", "3"}, 2},
+		{"routing_list", "1", "Main", []string{"1", "2"}, 1},
+		{"routing", "refresh", "Upstream refresh", []string{"refresh", "catalog", "x"}, 2},
+		{"discovery", strconv.FormatInt(runID, 10), "run #1 · www.example.com", []string{strconv.FormatInt(runID, 10), "99"}, 1},
+	} {
+		got, _ := h.Mod.NameSubjects(ctx, tc.typ, tc.ids)
+		h.Check(len(got) == tc.wantLen && got[tc.key].Label == tc.label, "%s: %+v", tc.typ, got)
 	}
 	for _, tc := range []struct{ q, label, meta, href string }{
 		{"anthro", "anthropic", "service · v2fly · 2 domains", "/routing/services/1"},
@@ -219,63 +187,50 @@ func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
 		{"MINE", "mine", "service · custom · 1 domain", "/routing/services/3"},
 		{"mai", "Main", "routing list · 2 services", "/routing/lists/1"},
 	} {
-		if hits, err := h.Mod.Search(ctx, routingtest.Owner, tc.q, 10); err != nil || len(hits) != 1 || hits[0].Label != tc.label || hits[0].Meta != tc.meta || hits[0].Href != tc.href {
-			t.Errorf("search %q: %+v %v", tc.q, hits, err)
-		}
+		hits, err := h.Mod.Search(ctx, routingtest.Owner, tc.q, 10)
+		h.Check(err == nil && len(hits) == 1 && hits[0].Label == tc.label && hits[0].Meta == tc.meta && hits[0].Href == tc.href, "search %q: %+v %v", tc.q, hits, err)
 	}
-	if hits, _ := h.Mod.Search(ctx, routingtest.Owner, "zzz", 10); len(hits) != 0 {
-		t.Errorf("search zzz: %+v", hits)
-	}
+	hits, _ := h.Mod.Search(ctx, routingtest.Owner, "zzz", 10)
+	h.Check(len(hits) == 0, "search zzz: %+v", hits)
 	sitetest.MustContain(t, h.Login.MustGet("/activity?subject=service:1"), `href="/routing/services/1"`)
 
 	// Chromium integration row
-	if rows := h.Mod.Integrations(ctx); len(rows) != 1 || rows[0].On || !strings.Contains(rows[0].State, "no Chromium container") {
-		t.Fatalf("unconfigured: %+v", rows)
-	}
+	rows := h.Mod.Integrations(ctx)
+	h.Check(len(rows) == 1 && !rows[0].On && strings.Contains(rows[0].State, "no Chromium container"), "unconfigured: %+v", rows)
 	b := discoverytest.New()
 	hb := routingtest.New(t, routingtest.WithBrowser(b))
 	ctxB := i18n.WithLocalizer(context.Background(), hb.App.I18n.Localizer(i18n.EN, time.UTC))
-	if rows := hb.Mod.Integrations(ctxB); !rows[0].On || rows[0].State != "connected · HeadlessChrome/131.0.6778.85" {
-		t.Fatalf("connected: %+v", rows)
-	}
+	rows = hb.Mod.Integrations(ctxB)
+	hb.Check(rows[0].On && rows[0].State == "connected · HeadlessChrome/131.0.6778.85", "connected: %+v", rows)
 	sitetest.MustContain(t, hb.Login.MustGet("/settings/integrations"), "Chromium (discovery)", "connected · HeadlessChrome/131")
 	b.Fail(discoverytest.ErrUnreachable)
-	if rows := hb.Mod.Integrations(ctxB); rows[0].On || !strings.HasPrefix(rows[0].State, "unreachable: cdp: dial tcp") {
-		t.Fatalf("unreachable: %+v", rows)
-	}
+	rows = hb.Mod.Integrations(ctxB)
+	hb.Check(!rows[0].On && strings.HasPrefix(rows[0].State, "unreachable: cdp: dial tcp"), "unreachable: %+v", rows)
 
 	// Dashboard routing area
 	hd := routingtest.New(t)
 	sitetest.MustNotContain(t, hd.Login.MustGet("/"), "Routers →")
-	hd.Up.V2fly("netflix", lines("nf", 40))
-	hd.List("Main", hd.Upstream("v2fly:netflix"), hd.Custom("youtube", strings.Fields(lines("yt", 30))...))
+	hd.Up.V2fly("netflix", routingtest.Lines("nf", 0, 40))
+	hd.List("Main", hd.Upstream("v2fly:netflix"), hd.Custom("youtube", routingtest.Names("yt", 0, 30)...))
 	_, home := hd.Router("Home", 0)
 	_, office := hd.Router("Office", 0)
-	hd.StartJobs()
-	for _, id := range []int64{home, office} {
-		_, err := hd.Mod.Routers.SyncNow(context.Background(), id, access.All, "admin")
-		sitetest.Must(t, err)
-	}
-	hd.Settle()
+	hd.SyncNow(home)
+	hd.SyncNow(office)
 	sitetest.MustContain(t, hd.Login.MustGet("/"), ">Routing<", "Routers →", "2 routers in sync", ">Home<", ">Office<", "None waiting for a decision.")
 
 	hd.RouterFake(home).Offline(true)
-	_, _ = hd.Mod.Routers.SyncNow(context.Background(), home, access.All, "admin")
-	hd.Settle()
+	hd.SyncNow(home)
 	hd.RouterFake(office).DeleteEntries("youtube", 3)
 	hd.RouterFake(office).Seed("old-work", routeros.Entry{Name: "work.example"})
 	sitetest.Must(t, hd.App.Settings.Set(context.Background(), "admin", "routing", map[string]string{"routing.drift_repair": "false"}))
-	hd.RunSchedule(routers.JobDriftRound)
-	hd.Settle()
+	hd.RunSched(routers.JobDriftRound)
 	_, third := hd.Router("Third", 0)
-	_, _ = hd.Mod.Routers.SyncNow(context.Background(), third, access.All, "admin")
-	hd.Settle()
+	hd.SyncNow(third)
 	body := hd.Login.MustGet("/")
 	sitetest.MustContain(t, body, ">Home<", "sync failed at connect", ">Office<", "drift: youtube", "1 router in sync")
 	sitetest.MustNotContain(t, body, ">Third<")
-	hd.Up.V2fly("netflix", lines("nf", 4))
-	hd.RunSchedule("routing.refresh_round")
-	hd.Settle()
+	hd.Up.V2fly("netflix", routingtest.Lines("nf", 0, 4))
+	hd.RunSched("routing.refresh_round")
 	sitetest.MustContain(t, hd.Login.MustGet("/"), ">netflix<", "90 % drop", "0 services changed (+0 / −0 domains) · 1 rejected")
 }
 
@@ -288,16 +243,13 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 		sitetest.Must(t, h.App.DB.Write(ctx, func(tx *sqlx.Tx) error { return h.Mod.Subscribers()[0].Handle(ctx, tx, ev) }))
 	}
 	handOver()
-	if len(h.Events("routing.handed_over")) != 0 {
-		t.Fatal("empty handover recorded event")
-	}
+	h.Check(len(h.Events("routing.handed_over")) == 0, "empty handover recorded event")
 	h.Up.V2fly("anthropic", "anthropic.com\n")
 	shared, svc := h.Upstream("v2fly:anthropic"), h.CustomOf(anna, "annasite", "anna.example")
 	list := h.ListOf(anna, "Anna list", svc, shared)
 	_, rtID := h.Router("anna-router", list, routingtest.OwnedBy(anna))
-	if got, err := h.Mod.OwnedSubjects(ctx, 2); err != nil || len(got) != 3 {
-		t.Fatalf("owned: %v %v", got, err)
-	}
+	owned, err := h.Mod.OwnedSubjects(ctx, 2)
+	h.Check(err == nil && len(owned) == 3, "owned: %v %v", owned, err)
 	for _, c := range []struct {
 		s     events.Subject
 		owner int64
@@ -306,191 +258,128 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 		{events.IntSubject("routing_list", list), 2, true}, {events.IntSubject("service", svc), 2, true},
 		{events.IntSubject("service", shared), 0, false}, {events.IntSubject("server", list), 0, false},
 	} {
-		if owner, ok, err := h.Mod.Owner(ctx, c.s); err != nil || owner != c.owner || ok != c.ok {
-			t.Errorf("Owner(%s) = (%d, %v, %v)", c.s, owner, ok, err)
-		}
+		owner, ok, err := h.Mod.Owner(ctx, c.s)
+		h.Check(err == nil && owner == c.owner && ok == c.ok, "Owner(%s) = (%d, %v, %v)", c.s, owner, ok, err)
 	}
 	handOver()
 	handOver()
-	if h.Count(`SELECT (SELECT count(*) FROM routing_lists WHERE owner_id=2)+(SELECT count(*) FROM routing_routers WHERE owner_id=2)+(SELECT count(*) FROM routing_services WHERE owner_id=2)`) != 0 ||
-		len(h.Events("routing.handed_over")) != 1 {
-		t.Fatal("handover failed")
-	}
-	if r, err := h.Mod.Routers.Get(ctx, rtID, access.Owner(1)); err != nil || r.ListID != list {
-		t.Fatalf("heir router: %+v %v", r, err)
-	}
+	r, err := h.Mod.Routers.Get(ctx, rtID, access.Owner(1))
+	h.Check(h.Count(`SELECT (SELECT count(*) FROM routing_lists WHERE owner_id=2)+(SELECT count(*) FROM routing_routers WHERE owner_id=2)+(SELECT count(*) FROM routing_services WHERE owner_id=2)`) == 0 &&
+		len(h.Events("routing.handed_over")) == 1 && err == nil && r.ListID == list, "handover: %+v %v", r, err)
 
 	h2 := routingtest.New(t)
-	port := h2.Mod.RouterRegistrar()
-	errRB := errors.New("rollback")
-	reg := routing.RouterRegistration{Name: "Parents", Host: "10.20.3.1"}
-	if err := h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := port.Register(ctx, tx, routingtest.Owner, reg, "admin")
-		sitetest.Must(t, err)
+	port, errRB, reg := h2.Mod.RouterRegistrar(), errors.New("rollback"), routing.RouterRegistration{Name: "Parents", Host: "10.20.3.1"}
+	regTx := func(rr routing.RouterRegistration) (out routing.RegisteredRouter, err error) {
+		err = h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error { out, err = port.Register(ctx, tx, routingtest.Owner, rr, "admin"); return err })
+		return out, err
+	}
+	err = h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		routingtest.Must(port.Register(ctx, tx, routingtest.Owner, reg, "admin"))(t)
 		return errRB
-	}); !errors.Is(err, errRB) {
-		t.Fatal(err)
-	}
-	if rs, _ := port.Routers(ctx, access.All); len(rs) != 0 {
-		t.Fatalf("rolled back persisted")
-	}
-	var parents routing.RegisteredRouter
-	sitetest.Must(t, h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		var err error
-		parents, err = port.Register(ctx, tx, routingtest.Owner, reg, "admin")
-		return err
-	}))
-	if parents.List != "Main" || parents.State != "awaiting" || parents.Host != "10.20.3.1:22" {
-		t.Fatalf("registered: %+v", parents)
-	}
-	if err := h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := port.Register(ctx, tx, routingtest.Owner, routing.RouterRegistration{Name: "Parents", Host: "http://x", Port: 70000, ListID: 999}, "admin")
-		return err
-	}); !errors.As(err, new(routing.FieldErrors)) {
-		t.Fatalf("validation: %v", err)
-	}
-	annaList := h2.ListOf(anna, "Anna list")
-	scope := anna.Scope(access.Routing).Writable()
-	if ls, _ := port.Lists(ctx, scope); len(ls) != 1 || ls[0].ID != annaList {
-		t.Fatalf("anna lists: %+v", ls)
-	}
-	if _, err := port.Router(ctx, parents.ID, scope); !errors.Is(err, routing.ErrRouterNotFound) {
-		t.Fatalf("cross-member read: %v", err)
-	}
-	if err := h2.Mod.Lists.MakeDefault(ctx, annaList, anna.Scope(access.Routing), "member:2"); !errors.As(err, new(*access.ForbiddenError)) {
-		t.Errorf("anna MakeDefault: %v", err)
-	}
+	})
+	rs, _ := port.Routers(ctx, access.All)
+	h2.Check(errors.Is(err, errRB) && len(rs) == 0, "rollback: %v %v", err, rs)
+	parents := routingtest.Must(regTx(reg))(t)
+	_, errVal := regTx(routing.RouterRegistration{Name: "Parents", Host: "http://x", Port: 70000, ListID: 999})
+	h2.Check(parents.List == "Main" && parents.State == "awaiting" && parents.Host == "10.20.3.1:22" && errors.As(errVal, new(routing.FieldErrors)), "register: %+v val=%v", parents, errVal)
+
+	annaList, scope := h2.ListOf(anna, "Anna list"), anna.Scope(access.Routing).Writable()
+	ls, _ := port.Lists(ctx, scope)
+	_, errCross := port.Router(ctx, parents.ID, scope)
+	errDef := h2.Mod.Lists.MakeDefault(ctx, annaList, anna.Scope(access.Routing), "member:2")
+	h2.Check(len(ls) == 1 && ls[0].ID == annaList && errors.Is(errCross, routing.ErrRouterNotFound) && errors.As(errDef, new(*access.ForbiddenError)), "scope: %+v %v %v", ls, errCross, errDef)
 	sitetest.Must(t, h2.Mod.Lists.MakeDefault(ctx, annaList, access.All, "member:1"))
-	if l, _ := store.DefaultList(ctx, h2.App.DB.R); l.ID != annaList {
-		t.Fatalf("default: %+v", l)
-	}
+	def, _ := store.DefaultList(ctx, h2.App.DB.R)
+	h2.Check(def.ID == annaList, "default: %+v", def)
+
 	_, viaJump := h2.Router("Office", 0, routingtest.ViaJump())
-	fake := routerostest.New(t, h2.Key())
-	c := routingtest.Conn(fake, nil)
-	var dachaID int64
-	sitetest.Must(t, h2.App.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		out, err := port.Register(ctx, tx, routingtest.Owner, routing.RouterRegistration{Name: "Dacha", Host: c.Host, Port: c.Port, JumpHost: "jump-host", JumpPort: 2222, JumpUser: "admin", Tailnet: true}, "admin")
-		dachaID = out.ID
-		return err
-	}))
-	if jumps, err := port.JumpHosts(ctx, access.All); err != nil || len(jumps) != 2 || !jumps[0].Pinned || jumps[1].Pinned {
-		t.Fatalf("jumps: %+v %v", jumps, err)
-	}
+	c := routingtest.Conn(routerostest.New(t, h2.Key()), nil)
+	dacha := routingtest.Must(regTx(routing.RouterRegistration{Name: "Dacha", Host: c.Host, Port: c.Port, JumpHost: "jump-host", JumpPort: 2222, JumpUser: "admin", Tailnet: true}))(t)
+	jumps, err := port.JumpHosts(ctx, access.All)
 	line, _, _ := h2.App.SSH.PublicKey(ctx)
-	if r, _ := port.Router(ctx, viaJump, access.All); r.KeyCommands != routeros.KeyCommands("proxier", line) || !strings.Contains(html.UnescapeString(h2.Login.MustGet("/routing/routers/new")), r.KeyCommands) {
-		t.Fatal("key commands mismatch")
-	}
-	h2.Exec(`UPDATE routing_routers SET jump_host='', jump_port=22, jump_user='', tailnet=0 WHERE id=?`, dachaID)
-	h2.StartJobs()
-	h2.RunSchedule(routers.JobProbeRound)
-	h2.Settle()
-	if r, _ := port.Router(ctx, dachaID, access.All); r.State != "active" || r.ConnectedAt.IsZero() {
-		t.Fatalf("probed: %+v", r)
-	}
+	vj, _ := port.Router(ctx, viaJump, access.All)
+	h2.Check(err == nil && len(jumps) == 2 && jumps[0].Pinned && !jumps[1].Pinned &&
+		vj.KeyCommands == routeros.KeyCommands("proxier", line) && strings.Contains(html.UnescapeString(h2.Login.MustGet("/routing/routers/new")), vj.KeyCommands), "jumps/keys: %+v %v", jumps, err)
+
+	h2.Exec(`UPDATE routing_routers SET jump_host='', jump_port=22, jump_user='', tailnet=0 WHERE id=?`, dacha.ID)
+	h2.RunSched(routers.JobProbeRound)
+	dr, _ := port.Router(ctx, dacha.ID, access.All)
 	h2.Exec(`UPDATE routing_routers SET state='removing', awaiting_until=NULL WHERE id IN (?, ?)`, viaJump, parents.ID)
-	if all, _ := port.Routers(ctx, access.All); len(all) != 1 || all[0].Name != "Dacha" {
-		t.Fatalf("removing filter: %+v", all)
-	}
-	_, _ = h2.Mod.Routers.Remove(ctx, dachaID, access.All, false, "admin")
-	if _, err := port.Router(ctx, dachaID, access.All); !errors.Is(err, routing.ErrRouterNotFound) {
-		t.Fatal("removed router found")
-	}
+	all, _ := port.Routers(ctx, access.All)
+	_, _ = h2.Mod.Routers.Remove(ctx, dacha.ID, access.All, false, "admin")
+	_, errGone := port.Router(ctx, dacha.ID, access.All)
+	h2.Check(dr.State == "active" && !dr.ConnectedAt.IsZero() && len(all) == 1 && all[0].Name == "Dacha" && errors.Is(errGone, routing.ErrRouterNotFound), "probed/removing/gone")
 
 	// Prune across all tables.
 	hp := routingtest.New(t)
-	refresh := func(id int64) { _, err := hp.Mod.Refresh.Refresh(ctx, id, false, "admin"); sitetest.Must(t, err) }
-	hp.Up.V2fly("a", lines("a", 100))
-	hp.Up.V2fly("b", lines("b", 100))
+	refresh := func(id int64) { routingtest.Must(hp.Mod.Refresh.Refresh(ctx, id, false, "admin"))(t) }
+	hp.Up.V2fly("a", routingtest.Lines("a", 0, 100))
+	hp.Up.V2fly("b", routingtest.Lines("b", 0, 100))
 	hp.Up.V2fly("c", "c.com\n")
 	a, b := hp.Upstream("v2fly:a"), hp.Upstream("v2fly:b")
-	hp.Up.V2fly("a", lines("a", 110))
-	refresh(a)
-	hp.Up.V2fly("a", lines("a", 10))
-	refresh(a)
+	for _, n := range []int{110, 10} {
+		hp.Up.V2fly("a", routingtest.Lines("a", 0, n))
+		refresh(a)
+	}
 	w, _, _ := hp.Mod.Refresh.Waiting(ctx, a)
 	sitetest.Must(t, hp.Mod.Refresh.Dismiss(ctx, a, w.ID, "admin"))
-	hp.Up.V2fly("a", lines("a", 20))
+	hp.Up.V2fly("a", routingtest.Lines("a", 0, 20))
 	refresh(a)
-	hp.Up.V2fly("b", lines("b", 5))
+	hp.Up.V2fly("b", routingtest.Lines("b", 0, 5))
 	refresh(b)
 	hp.Advance(91 * 24 * time.Hour)
-	hp.Up.V2fly("a", lines("a", 111))
-	refresh(a)
-	hp.Up.V2fly("a", lines("a", 112))
-	refresh(a)
-	hp.StartJobs()
-	_, _ = hp.Mod.Catalog.RefreshNow(ctx, "admin")
-	hp.Drain()
+	for _, n := range []int{111, 112} {
+		hp.Up.V2fly("a", routingtest.Lines("a", 0, n))
+		refresh(a)
+	}
+	hp.RefreshCatalog()
 	hp.Exec(`INSERT INTO routing_catalog_entries (source, generation, kind, name) VALUES ('v2fly', 0, 'list', 'old')`)
 	hp.Exec(`INSERT INTO routing_catalog_domains (source, generation, name, domain, exact) VALUES ('v2fly', 0, 'old', 'old.com', 0)`)
 	srID, _ := hp.Mod.Shadowrocket.Create(ctx, routingtest.Owner, shadowrocket.New{Name: "iphone", ListID: 1, Policy: "PROXY", Base: "[Rule]\n"}, "admin")
 	at := func(d time.Duration) string { return hp.Clock().Add(d).UTC().Format(db.TimeLayout) }
-	for _, ts := range []string{at(-91 * 24 * time.Hour), at(-89 * 24 * time.Hour)} {
-		hp.Exec(`INSERT INTO routing_shadowrocket_fetches (config_id, at, ip) VALUES (?, ?, '192.0.2.9')`, srID, ts)
-	}
-	for _, st := range []struct {
-		state string
-		age   time.Duration
-	}{{"done", -31 * 24 * time.Hour}, {"preview", -31 * 24 * time.Hour}, {"running", -31 * 24 * time.Hour}, {"done", -29 * 24 * time.Hour}} {
-		hp.Exec(`INSERT INTO routing_imports (state, created_at) VALUES (?, ?)`, st.state, at(st.age))
-	}
+	hp.Exec(`INSERT INTO routing_shadowrocket_fetches (config_id, at, ip) VALUES (?, ?, '192.0.2.9'), (?, ?, '192.0.2.9')`, srID, at(-91*24*time.Hour), srID, at(-89*24*time.Hour))
+	hp.Exec(`INSERT INTO routing_imports (state, created_at) VALUES ('done', ?), ('preview', ?), ('running', ?), ('done', ?)`, at(-31*24*time.Hour), at(-31*24*time.Hour), at(-31*24*time.Hour), at(-29*24*time.Hour))
 	_, ra := hp.Router("A", 0)
 	_, rb := hp.Router("B", 0)
 	oldSync, newSync := at(-100*24*time.Hour), at(-time.Hour)
 	for range 25 {
 		hp.Exec(`INSERT INTO routing_syncs (router_id, kind, state, started_at) VALUES (?, 'sync', 'done', ?)`, ra, oldSync)
 	}
-	for _, ts := range []string{oldSync, oldSync, newSync} {
-		hp.Exec(`INSERT INTO routing_syncs (router_id, kind, state, started_at) VALUES (?, 'sync', 'done', ?)`, rb, ts)
-	}
+	hp.Exec(`INSERT INTO routing_syncs (router_id, kind, state, started_at) VALUES (?, 'sync', 'done', ?), (?, 'sync', 'done', ?), (?, 'sync', 'done', ?)`, rb, oldSync, rb, oldSync, rb, newSync)
 	hp.Exec(`INSERT INTO routing_tests (form, state, created_at) VALUES ('{}', 'failed', ?), ('{}', 'failed', ?)`, newSync, at(-25*time.Hour))
-	job := hp.RunSchedule("routing.prune")
-	hp.Drain()
-	if st, e := hp.Job(job); st != "succeeded" {
-		t.Fatalf("prune: %s %s", st, e)
-	}
+	st, e := hp.Job(hp.RunSched("routing.prune"))
 	var kept []string
 	sitetest.Must(t, hp.App.DB.R.Select(&kept, `SELECT service_id||':'||status||':'||suffix_count FROM routing_snapshots ORDER BY id`))
-	if want := fmt.Sprintf("%d:accepted:100 %d:rejected:5 %d:superseded:111 %d:accepted:112", b, b, a, a); strings.Join(kept, " ") != want {
-		t.Errorf("snapshots: %v, want %s", kept, want)
-	}
-	if hp.Count(`SELECT count(*) FROM routing_catalog_domains WHERE name='old'`) != 0 || hp.Count(`SELECT count(*) FROM routing_shadowrocket_fetches`) != 1 ||
-		hp.Count(`SELECT count(*) FROM routing_imports`) != 2 || hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, ra) != 20 ||
-		hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, rb) != 3 || hp.Count(`SELECT count(*) FROM routing_tests`) != 1 {
-		t.Error("prune counts wrong")
-	}
+	hp.Check(st == "succeeded" && strings.Join(kept, " ") == fmt.Sprintf("%d:accepted:100 %d:rejected:5 %d:superseded:111 %d:accepted:112", b, b, a, a) &&
+		hp.Count(`SELECT count(*) FROM routing_catalog_domains WHERE name='old'`) == 0 && hp.Count(`SELECT count(*) FROM routing_shadowrocket_fetches`) == 1 &&
+		hp.Count(`SELECT count(*) FROM routing_imports`) == 2 && hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, ra) == 20 &&
+		hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, rb) == 3 && hp.Count(`SELECT count(*) FROM routing_tests`) == 1, "prune: st=%s %s kept=%v", st, e, kept)
 
 	// Servers guard integration (provisioning refused & guard names active server).
 	custom := func(rt *routing.Module, tag string, names ...string) int64 {
-		id, err := rt.Services.CreateCustom(ctx, services.Custom{Owner: 1, Name: tag, Tag: tag}, "admin")
-		sitetest.Must(t, err)
-		_, err = rt.Services.SaveCustom(ctx, id, access.All, services.Edit{Name: tag, Tag: tag, Rows: store.Map(names, func(n string) services.DomainRow { return services.DomainRow{Domain: n} })}, "admin")
-		sitetest.Must(t, err)
+		id := routingtest.Must(rt.Services.CreateCustom(ctx, services.Custom{Owner: 1, Name: tag, Tag: tag}, "admin"))(t)
+		routingtest.Must(rt.Services.SaveCustom(ctx, id, access.All, services.Edit{Name: tag, Tag: tag, Rows: store.Map(names, func(n string) services.DomainRow { return services.DomainRow{Domain: n} })}, "admin"))(t)
 		return id
 	}
 	hs, rt := routingtest.WithServers(t)
 	sites := custom(rt, "my-sites", "proxier.test")
 	sitetest.Must(t, rt.Lists.Add(ctx, 1, access.All, []int64{sites}, "admin"))
 	f := hs.Form()
-	if fe, ok := errors.AsType[provision.FieldErrors](func() error { _, err := hs.Mod.Provision.Create(ctx, f, "admin"); return err }()); !ok || fe["routing"].Key != "servers.err.routed" {
-		t.Fatalf("create guard: %v", fe)
-	}
-	if rec := hs.Login.Post("/servers", url.Values{"ip": {f.IP}, "ssh_port": {strconv.Itoa(f.SSHPort)}, "root_password": {f.RootPassword}, "country": {hs.Country},
-		"template": {strconv.FormatInt(hs.TemplateID, 10)}, "version": {"1"}, "param.letsencrypt_email": {"me@example.com"}}); rec.Code != 422 || !strings.Contains(rec.Body.String(), "is covered by proxier.test") {
-		t.Fatalf("form guard: %d", rec.Code)
-	}
+	_, err = hs.Mod.Provision.Create(ctx, f, "admin")
+	fe, ok := errors.AsType[provision.FieldErrors](err)
+	routingtest.Check(t, ok && fe["routing"].Key == "servers.err.routed", "create guard: %v", err)
+	rec := hs.Login.Post("/servers", url.Values{"ip": {f.IP}, "ssh_port": {strconv.Itoa(f.SSHPort)}, "root_password": {f.RootPassword}, "country": {hs.Country},
+		"template": {strconv.FormatInt(hs.TemplateID, 10)}, "version": {"1"}, "param.letsencrypt_email": {"me@example.com"}})
+	routingtest.Check(t, rec.Code == 422 && strings.Contains(rec.Body.String(), "is covered by proxier.test"), "form guard: %d", rec.Code)
+
 	sitetest.Must(t, rt.Lists.Remove(ctx, 1, access.All, sites, "admin"))
 	id := hs.Create(f)
 	hs.Drain()
-	if s := hs.Server(id); s.State != "active" {
-		t.Fatalf("server: %s %s", s.State, s.FailedError)
-	}
+	routingtest.Check(t, hs.Server(id).State == "active", "server: %s %s", hs.Server(id).State, hs.Server(id).FailedError)
 	mine := custom(rt, "mine", "example.com")
 	sitetest.Must(t, rt.Lists.Add(ctx, 1, access.All, []int64{mine}, "admin"))
-	if _, err := rt.Services.SaveCustom(ctx, mine, access.All, services.Edit{Name: "mine", Tag: "mine", Rows: []services.DomainRow{{Domain: "example.com"}, {Domain: "proxier.test"}}}, "admin"); !errors.As(err, new(*lists.GuardError)) {
-		t.Fatalf("save guard: %v", err)
-	}
-	if rec := hs.Login.Post("/routing/services/"+strconv.FormatInt(mine, 10)+"/edit", url.Values{"name": {"mine"}, "tag": {"mine"}, "rows": {"1"}, "domain.1": {"hosts.proxier.test"}, "match.1": {"suffix"}, "note.1": {""}}); rec.Code != 422 || !strings.Contains(rec.Body.String(), "the hostname of nl-1") {
-		t.Errorf("editor guard: %d", rec.Code)
-	}
+	_, err = rt.Services.SaveCustom(ctx, mine, access.All, services.Edit{Name: "mine", Tag: "mine", Rows: []services.DomainRow{{Domain: "example.com"}, {Domain: "proxier.test"}}}, "admin")
+	routingtest.Check(t, errors.As(err, new(*lists.GuardError)), "save guard: %v", err)
+	rec = hs.Login.Post("/routing/services/"+strconv.FormatInt(mine, 10)+"/edit", url.Values{"name": {"mine"}, "tag": {"mine"}, "rows": {"1"}, "domain.1": {"hosts.proxier.test"}, "match.1": {"suffix"}, "note.1": {""}})
+	routingtest.Check(t, rec.Code == 422 && strings.Contains(rec.Body.String(), "the hostname of nl-1"), "editor guard: %d", rec.Code)
 }

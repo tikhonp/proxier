@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,8 +30,8 @@ const base = "[General]\nbypass-system = true\n\n[Proxy]\nHome = vless, 203.0.11
 	"[MITM]\nhostname = *.example.com\nca-passphrase = pass-3\nca-p12 = MIIKpkey4\n"
 
 type env struct {
+	*routingtest.Harness
 	T  *testing.T
-	H  *routingtest.Harness
 	ID int64
 }
 
@@ -39,25 +40,16 @@ func newEnv(t *testing.T) *env {
 	h := routingtest.New(t)
 	h.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
 	h.List("Main", h.Upstream("anthropic"))
-	id, err := h.Mod.Shadowrocket.Create(bg, routingtest.Owner, shadowrocket.New{Name: "iphone", ListID: 1, Policy: "PROXY", Base: base}, events.MemberActor(1))
-	sitetest.Must(t, err)
-	return &env{T: t, H: h, ID: id}
+	id := routingtest.Must(h.Mod.Shadowrocket.Create(bg, routingtest.Owner, shadowrocket.New{Name: "iphone", ListID: 1, Policy: "PROXY", Base: base}, events.MemberActor(1)))(t)
+	return &env{Harness: h, T: t, ID: id}
 }
 
 func (e *env) open(o agent.Open) agent.Opened {
 	e.T.Helper()
-	if o.ConfigID == 0 {
-		o.ConfigID = e.ID
-	}
-	if o.Problem == "" {
-		o.Problem = "Shadowrocket says the config has an error; fix it"
-	}
-	if o.Agent == "" {
-		o.Agent = "claude-code"
-	}
-	op, err := e.H.Mod.ShadowrocketAgent.OpenSession(bg, o, events.MemberActor(1))
-	sitetest.Must(e.T, err)
-	return op
+	o.ConfigID = cmp.Or(o.ConfigID, e.ID)
+	o.Problem = cmp.Or(o.Problem, "Shadowrocket says the config has an error; fix it")
+	o.Agent = cmp.Or(o.Agent, "claude-code")
+	return routingtest.Must(e.Mod.ShadowrocketAgent.OpenSession(bg, o, events.MemberActor(1)))(e.T)
 }
 
 func (e *env) do(method, path, token, etag, body string) *httptest.ResponseRecorder {
@@ -72,45 +64,36 @@ func (e *env) do(method, path, token, etag, body string) *httptest.ResponseRecor
 	if body != "" {
 		sr.Body, sr.ContentType = []byte(body), "text/plain"
 	}
-	return e.H.Site.Do(sr)
+	return e.Do(sr)
 }
 
 func (e *env) current() shadowrocket.Version {
 	e.T.Helper()
-	v, err := e.H.Mod.Shadowrocket.Version(bg, e.ID, 0)
-	sitetest.Must(e.T, err)
-	return v
+	return routingtest.Must(e.Mod.Shadowrocket.Version(bg, e.ID, 0))(e.T)
 }
-
-func decode(t *testing.T, rec *httptest.ResponseRecorder, v any) {
-	t.Helper()
-	sitetest.Must(t, json.Unmarshal(rec.Body.Bytes(), v))
+func (e *env) decode(rec *httptest.ResponseRecorder, v any) {
+	e.T.Helper()
+	sitetest.Must(e.T, json.Unmarshal(rec.Body.Bytes(), v))
 }
-
-func noLeak(t *testing.T, what, s string) {
-	t.Helper()
+func (e *env) noLeak(what, s string) {
+	e.T.Helper()
 	for _, l := range leaks {
-		if strings.Contains(s, l) {
-			t.Errorf("%s holds secret %q", what, l)
-		}
+		e.Check(!strings.Contains(s, l), "%s holds secret %q", what, l)
 	}
 }
 
 type checkJSON struct {
-	OK          bool     `json:"ok"`
-	Errors      []string `json:"errors"`
-	RuleSection int      `json:"rule_section_line"`
-	Final       int      `json:"final_line"`
-	InsertAt    string   `json:"rules_inserted"`
-	Hidden      []struct {
-		Section, Key string
-		Line         int
-	} `json:"hidden"`
+	OK          bool         `json:"ok"`
+	Errors      []string     `json:"errors"`
+	RuleSection int          `json:"rule_section_line"`
+	Final       int          `json:"final_line"`
+	InsertAt    string       `json:"rules_inserted"`
+	Hidden      []agent.Spot `json:"hidden"`
 }
 
 func TestOpenSessionAndWiring(t *testing.T) {
 	e := newEnv(t)
-	ag := e.H.Mod.ShadowrocketAgent
+	ag := e.Mod.ShadowrocketAgent
 	for name, tc := range map[string]struct {
 		o   agent.Open
 		err error
@@ -119,48 +102,35 @@ func TestOpenSessionAndWiring(t *testing.T) {
 		"unknown agent": {agent.Open{ConfigID: e.ID, Problem: "x", Agent: "gpt"}, agent.ErrBadAgent},
 		"no config":     {agent.Open{ConfigID: 99, Problem: "x", Agent: "codex"}, agent.ErrNotFound},
 	} {
-		if _, err := ag.OpenSession(bg, tc.o, "admin"); !errors.Is(err, tc.err) {
-			t.Errorf("%s: got %v, want %v", name, err, tc.err)
-		}
+		_, err := ag.OpenSession(bg, tc.o, "admin")
+		e.Check(errors.Is(err, tc.err), "%s: got %v, want %v", name, err, tc.err)
 	}
-	if len(e.H.Events("routing.shadowrocket_agent_session_opened")) != 0 {
-		t.Fatal("refused hand-offs recorded events")
-	}
+	e.Check(len(e.Events("routing.shadowrocket_agent_session_opened")) == 0, "refused hand-offs recorded events")
 
 	op := e.open(agent.Open{For: 24 * time.Hour})
-	if !op.ExpiresAt.Equal(e.H.Now.Add(8 * time.Hour)) {
-		t.Errorf("expires %v", op.ExpiresAt)
-	}
+	e.Check(op.ExpiresAt.Equal(e.Now.Add(8*time.Hour)), "expires %v", op.ExpiresAt)
 	sitetest.MustContain(t, op.Prompt, op.Token, "http://proxier.test"+agent.APIPrefix, "Shadowrocket says the config has an error", `"iphone.conf"`, "Every save is live", agent.Masked)
-	noLeak(t, "prompt", op.Prompt)
-	ev := e.H.Events("routing.shadowrocket_agent_session_opened")
+	e.noLeak("prompt", op.Prompt)
+	ev := e.Events("routing.shadowrocket_agent_session_opened")
 	raw, _ := json.Marshal(ev[0].Payload)
-	if len(ev) != 1 || ev[0].Actor != events.MemberActor(1) || ev[0].Subject != shadowrocket.Subject(e.ID) || strings.Contains(string(raw), "pxa_") {
-		t.Fatalf("opened: %+v", ev)
-	}
+	e.Check(len(ev) == 1 && ev[0].Actor == events.MemberActor(1) && ev[0].Subject == shadowrocket.Subject(e.ID) && !strings.Contains(string(raw), "pxa_"), "opened: %+v", ev)
 
 	sitetest.ExpectCode(t, e.do("GET", "/base", "", "", ""), http.StatusUnauthorized)
-	sitetest.ExpectCode(t, e.H.Site.Do(sitetest.Req{Path: agent.APIPrefix + "/base", Cookies: []*http.Cookie{e.H.Login.Cookie}}), http.StatusUnauthorized)
+	sitetest.ExpectCode(t, e.Do(sitetest.Req{Path: agent.APIPrefix + "/base", Cookies: []*http.Cookie{e.Login.Cookie}}), http.StatusUnauthorized)
 	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusOK)
 
-	other, err := e.H.Mod.Shadowrocket.Create(bg, routingtest.Owner, shadowrocket.New{Name: "ipad", ListID: 1, Policy: "PROXY", Base: base}, "admin")
-	sitetest.Must(t, err)
-	if err := ag.Revoke(bg, other, op.SessionID, "admin"); !errors.Is(err, agent.ErrNotFound) {
-		t.Errorf("revoke other: %v", err)
-	}
+	other := routingtest.Must(e.Mod.Shadowrocket.Create(bg, routingtest.Owner, shadowrocket.New{Name: "ipad", ListID: 1, Policy: "PROXY", Base: base}, "admin"))(t)
+	e.Check(errors.Is(ag.Revoke(bg, other, op.SessionID, "admin"), agent.ErrNotFound), "revoke other")
 	sitetest.Must(t, ag.Revoke(bg, e.ID, op.SessionID, events.MemberActor(1)))
 	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusUnauthorized)
 
 	e.open(agent.Open{For: 30 * time.Minute})
-	e.H.Advance(31 * time.Minute)
-	e.H.StartJobs()
-	e.H.RunSchedule(agent.JobType)
-	e.H.Drain()
-	if closed := e.H.Events("routing.shadowrocket_agent_session_closed"); len(closed) != 2 || closed[1].Payload["reason"] != "expired" || !strings.HasPrefix(closed[1].Actor, "job:") {
-		t.Errorf("closed: %+v", closed)
-	}
+	e.Advance(31 * time.Minute)
+	e.RunSched(agent.JobType)
+	closed := e.Events("routing.shadowrocket_agent_session_closed")
+	e.Check(len(closed) == 2 && closed[1].Payload["reason"] == "expired" && strings.HasPrefix(closed[1].Actor, "job:"), "closed: %+v", closed)
 	op = e.open(agent.Open{})
-	sitetest.Must(t, e.H.Mod.Shadowrocket.Delete(bg, e.ID, access.All, "admin"))
+	sitetest.Must(t, e.Mod.Shadowrocket.Delete(bg, e.ID, access.All, "admin"))
 	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusUnauthorized)
 }
 
@@ -171,16 +141,14 @@ func TestAgentReadCheckSaveAndRefusals(t *testing.T) {
 	// Reads mask secrets.
 	rec := e.do("GET", "/base", op.Token, "", "")
 	sitetest.ExpectCode(t, rec, http.StatusOK)
-	noLeak(t, "GET /base", rec.Body.String())
-	if rec.Header().Get("ETag") != `"1"` {
-		t.Errorf("etag: %v", rec.Header())
-	}
-	sitetest.MustContain(t, rec.Body.String(), "Home = "+agent.Masked+"\n", "ca-p12 = "+agent.Masked+"\n", "hostname = *.example.com\n")
 	masked := rec.Body.String()
+	e.noLeak("GET /base", masked)
+	e.Check(rec.Header().Get("ETag") == `"1"`, "etag: %v", rec.Header())
+	sitetest.MustContain(t, masked, "Home = "+agent.Masked+"\n", "ca-p12 = "+agent.Masked+"\n", "hostname = *.example.com\n")
 
 	rec = e.do("GET", "/context", op.Token, "", "")
 	sitetest.ExpectCode(t, rec, http.StatusOK)
-	noLeak(t, "GET /context", rec.Body.String())
+	e.noLeak("GET /context", rec.Body.String())
 	sitetest.MustNotContain(t, rec.Body.String(), "/r/")
 	var ctx struct {
 		Config struct {
@@ -193,15 +161,13 @@ func TestAgentReadCheckSaveAndRefusals(t *testing.T) {
 		Masked string    `json:"masked_value"`
 		Check  checkJSON `json:"check"`
 	}
-	decode(t, rec, &ctx)
-	if ctx.Config.File != "iphone.conf" || ctx.Config.RoutingList != "Main" || ctx.Config.Policy != "PROXY" || ctx.Config.Rules != 2 || ctx.Config.Version != 1 || ctx.Masked != agent.Masked ||
-		!ctx.Check.OK || ctx.Check.RuleSection != 7 || ctx.Check.Final != 9 || ctx.Check.InsertAt != "before line 9" || len(ctx.Check.Hidden) != 3 {
-		t.Errorf("context: %+v", ctx)
-	}
+	e.decode(rec, &ctx)
+	e.Check(ctx.Config.File == "iphone.conf" && ctx.Config.RoutingList == "Main" && ctx.Config.Policy == "PROXY" && ctx.Config.Rules == 2 && ctx.Config.Version == 1 &&
+		ctx.Masked == agent.Masked && ctx.Check.OK && ctx.Check.RuleSection == 7 && ctx.Check.Final == 9 && ctx.Check.InsertAt == "before line 9" && len(ctx.Check.Hidden) == 3, "context: %+v", ctx)
 
 	rec = e.do("GET", "/output", op.Token, "", "")
 	sitetest.ExpectCode(t, rec, http.StatusOK)
-	noLeak(t, "GET /output", rec.Body.String())
+	e.noLeak("GET /output", rec.Body.String())
 	sitetest.MustContain(t, rec.Body.String(), "DOMAIN-SUFFIX,anthropic.com,PROXY\n", "Home = "+agent.Masked)
 
 	// ETag + refusals keep v1 untouched.
@@ -221,69 +187,55 @@ func TestAgentReadCheckSaveAndRefusals(t *testing.T) {
 		"empty":         {"/base", "", http.StatusUnprocessableEntity},
 		"note too long": {"/base?note=" + strings.Repeat("n", 201), masked + "# x\n", http.StatusUnprocessableEntity},
 	} {
-		if rec := e.do("PUT", tc.path, op.Token, `"1"`, tc.body); rec.Code != tc.code {
-			t.Errorf("%s: got %d, want %d", name, rec.Code, tc.code)
-		}
+		e.Check(e.do("PUT", tc.path, op.Token, `"1"`, tc.body).Code == tc.code, "%s: want %d", name, tc.code)
 	}
-	if v := e.current(); v.Number != 1 || v.Content != base {
-		t.Fatalf("refused saves changed base: v%d", v.Number)
-	}
+	e.Check(e.current().Number == 1 && e.current().Content == base, "refused saves changed base")
 
 	// Check endpoint.
-	var chk struct {
-		Saved bool      `json:"saved"`
-		Check checkJSON `json:"check"`
-	}
-	decode(t, e.do("POST", "/base/check", op.Token, "", "[General]\n\n[Rule]\nDOMAIN,example.com,PROXY\n\n[Host]\nexample.com = 1.2.3.4\n"), &chk)
-	if chk.Saved || !chk.Check.OK || chk.Check.InsertAt != "before line 5, followed by FINAL,DIRECT" {
-		t.Errorf("check no FINAL: %+v", chk)
-	}
-	decode(t, e.do("POST", "/base/check", op.Token, "", "[General]\n"), &chk)
-	if chk.Check.OK || chk.Check.InsertAt != "nowhere: there is no [Rule] section" {
-		t.Errorf("check no rule: %+v", chk)
-	}
-	decode(t, e.do("POST", "/base/check", op.Token, "", ""), &chk)
-	if !chk.Saved || !chk.Check.OK || len(chk.Check.Hidden) != 3 {
-		t.Errorf("check saved: %+v", chk)
+	for _, tc := range []struct {
+		body, insertAt string
+		saved, ok      bool
+		hidden         int
+	}{
+		{"[General]\n\n[Rule]\nDOMAIN,example.com,PROXY\n\n[Host]\nexample.com = 1.2.3.4\n", "before line 5, followed by FINAL,DIRECT", false, true, 0},
+		{"[General]\n", "nowhere: there is no [Rule] section", false, false, 0},
+		{"", "before line 9", true, true, 3},
+	} {
+		var chk struct {
+			Saved bool      `json:"saved"`
+			Check checkJSON `json:"check"`
+		}
+		e.decode(e.do("POST", "/base/check", op.Token, "", tc.body), &chk)
+		e.Check(chk.Saved == tc.saved && chk.Check.OK == tc.ok && chk.Check.InsertAt == tc.insertAt && len(chk.Check.Hidden) == tc.hidden, "check %q: %+v", tc.body, chk)
 	}
 
 	// Valid save, no-op save, default note, concurrent conflict + CRLF preservation.
 	rec = e.do("PUT", "/base?note="+url.QueryEscape("allow example.org"), op.Token, `"1"`, edited)
 	sitetest.ExpectCode(t, rec, http.StatusOK)
-	noLeak(t, "save answer", rec.Body.String())
+	e.noLeak("save answer", rec.Body.String())
 	var ans struct {
 		Version int       `json:"version"`
 		ETag    string    `json:"etag"`
 		Changed bool      `json:"changed"`
 		Check   checkJSON `json:"check"`
 	}
-	decode(t, rec, &ans)
-	if ans.Version != 2 || ans.ETag != `"2"` || !ans.Changed || !ans.Check.OK || e.current().Note != "allow example.org" {
-		t.Errorf("save: %+v", ans)
-	}
-	out, _ := e.H.Mod.Shadowrocket.Output(bg, e.ID, access.All)
+	e.decode(rec, &ans)
+	e.Check(ans.Version == 2 && ans.ETag == `"2"` && ans.Changed && ans.Check.OK && e.current().Note == "allow example.org", "save: %+v", ans)
+	out, _ := e.Mod.Shadowrocket.Output(bg, e.ID, access.All)
 	sitetest.MustContain(t, string(out), "DOMAIN-SUFFIX,example.org,DIRECT", "pw-home-1")
 
-	evBefore := len(e.H.Events("routing.shadowrocket_updated"))
-	decode(t, e.do("PUT", "/base", op.Token, `"2"`, edited), &ans)
-	if ans.Changed || ans.Version != 2 || len(e.H.Events("routing.shadowrocket_updated")) != evBefore {
-		t.Errorf("unchanged save: %+v", ans)
-	}
+	evBefore := len(e.Events("routing.shadowrocket_updated"))
+	e.decode(e.do("PUT", "/base", op.Token, `"2"`, edited), &ans)
+	e.Check(!ans.Changed && ans.Version == 2 && len(e.Events("routing.shadowrocket_updated")) == evBefore, "unchanged save: %+v", ans)
 	sitetest.ExpectCode(t, e.do("PUT", "/base", op.Token, `"2"`, strings.Replace(edited, "example.org", "example.net", 1)), http.StatusOK)
-	if e.current().Note != "saved by an agent" {
-		t.Errorf("default note: %q", e.current().Note)
-	}
-	if sess, err := e.H.Mod.ShadowrocketAgent.Current(bg, e.ID); err != nil || sess.Saves != 2 {
-		t.Errorf("saves: %d %v", sess.Saves, err)
-	}
+	sess, err := e.Mod.ShadowrocketAgent.Current(bg, e.ID)
+	e.Check(e.current().Note == "saved by an agent" && err == nil && sess.Saves == 2, "note=%q saves=%d %v", e.current().Note, sess.Saves, err)
 
 	crlf := strings.ReplaceAll(base, "\n", "\r\n")
-	_, _, err := e.H.Mod.Shadowrocket.SaveBase(bg, e.ID, access.All, 3, crlf, "", events.MemberActor(1))
+	_, _, err = e.Mod.Shadowrocket.SaveBase(bg, e.ID, access.All, 3, crlf, "", events.MemberActor(1))
 	sitetest.Must(t, err)
 	sitetest.ExpectCode(t, e.do("PUT", "/base", op.Token, `"3"`, masked+"# stale\n"), http.StatusPreconditionFailed)
 	lf := strings.ReplaceAll(e.do("GET", "/base", op.Token, "", "").Body.String(), "\r\n", "\n")
 	sitetest.ExpectCode(t, e.do("PUT", "/base", op.Token, `"4"`, strings.Replace(lf, "bypass-system = true", "bypass-system = false", 1)), http.StatusOK)
-	if e.current().Content != strings.Replace(crlf, "bypass-system = true", "bypass-system = false", 1) {
-		t.Error("CRLF lost")
-	}
+	e.Check(e.current().Content == strings.Replace(crlf, "bypass-system = true", "bypass-system = false", 1), "CRLF lost")
 }

@@ -1,0 +1,619 @@
+package pages
+
+import (
+	"cmp"
+	"strconv"
+	"strings"
+
+	"github.com/tikhonp/proxier/internal/modules/routing/discovery"
+	"github.com/tikhonp/proxier/internal/modules/routing/domain"
+	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/selector"
+	"github.com/tikhonp/proxier/internal/modules/routing/services"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ pageHead(crumbs []ui.Crumb, title, note string) {
+	@ui.PageHead(ui.PageHeadView{Crumbs: crumbs, Title: title, Note: note})
+}
+templ optBand(kind, text string) {
+	if text != "" {
+		@ui.Band(kind) {
+			{ text }
+		}
+	}
+}
+templ optP(cls, text string) {
+	if text != "" {
+		<p class={ cls }>{ text }</p>
+	}
+}
+templ optSpan(cls, text string) {
+	if text != "" {
+		<span class={ cls }>{ text }</span>
+	}
+}
+templ optTitleSpan(cls, text string) {
+	if text != "" {
+		<span class={ cls } title={ text }>{ text }</span>
+	}
+}
+templ optErr(cls, msg string) {
+	if msg != "" {
+		<p class={ cls } role="alert">{ msg }</p>
+	}
+}
+templ optLink(cls, href, text string) {
+	if href != "" && text != "" {
+		<a class={ cls } href={ templ.SafeURL(href) }>{ text }</a>
+	}
+}
+templ optAct(on bool, a ui.Action) {
+	if on {
+		@ui.ActionButton(a)
+	}
+}
+templ optHidden(name, val string) {
+	if val != "" {
+		<input type="hidden" name={ name } value={ val }/>
+	}
+}
+templ optPre(id, code string) {
+	if code != "" {
+		<pre id={ id } class="preview-out"><code>{ code }</code></pre>
+	}
+}
+templ optOpts(opts []ui.FilterOption, sel string) {
+	for _, o := range opts {
+		<option value={ o.Value } selected?={ o.Value == sel }>{ o.Label }</option>
+	}
+}
+templ optPager(info, next string) {
+	if info != "" || next != "" {
+		@ui.Pager(info, next)
+	}
+}
+templ areaID(id, title, note string) {
+	<section class="area" id={ id } aria-label={ title }><div class="pc-title"><h2>{ title }</h2>@optSpan("note", note)<span class="flex1"></span></div>{ children... }</section>
+}
+templ domainName(name string) {
+	<span class="col"><span>{ name }</span>@optSpan("sm subtle", domain.Unicode(name))</span>
+}
+templ diffArea(head string, lines []domEntry, more, cls, mk string) {
+	@ui.Area(head, "") {
+		for _, d := range lines {
+			<div class={ "row", "dline", cls }><span class="mk" aria-hidden="true">{ mk }</span>@domainName(d.Name)<span class="sm subtle">{ kindWord(ctx, d.Exact) }</span></div>
+		}
+		@optPager(more, "")
+	}
+}
+templ pagerLinks(info, prevHref, nextHref, hxTarget string) {
+	<p class="pager">
+		{ info }
+		for _, l := range [][2]string{{prevHref, "services.prev_page"}, {nextHref, "services.next_page"}} {
+			if l[0] != "" {
+				· <a href={ templ.SafeURL(l[0]) } { hxGet(hxTarget != "", l[0], hxTarget, "outerHTML", "")... }>{ tr(ctx, l[1]) }</a>
+			}
+		}
+	</p>
+}
+templ rtrBand(kind, label string) {
+	<section class={ "band", kind, "rtr-band" } aria-label={ label }>{ children... }</section>
+}
+
+templ listPage(s ui.Shell, v listView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Title: s.Title, Note: v.Status}) {
+			<div class="actions">@ui.ActionButton(actG("services.new", listPath+"/new", "", ui.Ordinary, false))@optAct(writesAll(ctx), actG("services.add", listPath+"/add", "n", ui.Primary, false))</div>
+		}
+		@ui.OptAlert("iris", "status", v.Band)
+		if v.Empty {
+			@ui.EmptyState(tr(ctx, "services.empty"), tr(ctx, "services.empty_next"))
+		} else {
+			@ui.FilterBar(v.Chips, v.Form, v.Clear)
+			if len(v.Rows) == 0 {
+				@ui.EmptyState(tr(ctx, "services.none_match"), "")
+			} else {
+				<div class="tbl">
+					@ui.ColHead("svc", cols(ctx, "services.col.", "service", "source", "domains", "refreshed", "state", "lists")...)
+					for _, r := range v.Rows {
+						{{ joined := strings.Join(r.Lists, ", ") }}
+						<div class="row svc pc-row" data-row={ i64(r.ID) } data-href={ svcHref(r.ID) } data-page-keys="e x" data-hint={ rowHint(ctx, r) }>
+							<span class="caret" aria-hidden="true">›</span>
+							<span class="col"><a href={ templ.SafeURL(svcHref(r.ID)) } class="bold" title={ r.Tag }>{ r.Tag }</a>@optTitleSpan("sm subtle seltext", svcSub(ctx, r.Item))</span>
+							<span class="subtle">{ string(r.Source) }</span>
+							<span class="subtle">{ svcDomains(ctx, r) }</span>
+							<span class="sm subtle">{ svcWhen(ctx, r) }</span>
+							<span class="state">
+								@ui.Status(stateKind(r.State), stateWord(ctx, r.State))
+								if r.Source != selector.Custom {
+									@ui.PostForm(svcHref(r.ID)+"/refresh", "inline") {
+										<input type="hidden" name="from" value="list"/><button type="submit" class="pc-btn pc-sm pc-ghost" data-key="r" data-row-only aria-label={ tr(ctx, "refresh.row", A{"tag": r.Tag}) }>↻</button>
+									}
+								}
+							</span>
+							<span class={ "sm", pick(joined == "", "muted", "subtle") } { attrIf(joined != "", "title", joined)... }>{ cmp.Or(joined, tr(ctx, "services.none")) }</span>
+						</div>
+					}
+				</div>
+				@pagerLinks(v.Info, v.PrevHref, v.NextHref, "")
+			}
+		}
+	}
+}
+templ addPage(s ui.Shell, sel, errMsg string, taken *takenView, ls []listCheck, fromList bool) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, 0, "", tr(ctx, "services.add")), s.Title, tr(ctx, "services.add.note"))
+		@ui.PostForm(listPath, "form") {
+			@ui.TextField(ui.FieldView{ID: "svc-selector", Name: "selector", Label: tr(ctx, "services.field.selector"), Value: sel, Placeholder: "v2fly:anthropic", Help: tr(ctx, "services.field.selector.help"), Err: errMsg, Autocomplete: "off", Autofocus: true})
+			if len(ls) > 0 {
+				<fieldset class="field">
+					<legend>{ tr(ctx, "lists.add_to") }</legend>
+					for _, l := range ls {
+						<label class="check"><input type="checkbox" name="lists" value={ i64(l.ID) } checked?={ l.Checked }/>{ l.Name }</label>
+					}
+					<p class="help">{ tr(ctx, "lists.add_to.help") }</p>
+				</fieldset>
+			}
+			@optHidden("from_list", cond(fromList, "1"))@ui.FormActions(tr(ctx, "services.add.submit"), "services.add.submit", listPath, ui.Primary)
+		}
+		if taken != nil {
+			@ui.Area(tr(ctx, "services.taken.title", A{"tag": taken.Tag}), "") {
+				<div class="area-body stacked">
+					<dl class="kv"><dt>{ tr(ctx, "services.source.tag") }</dt><dd><a href={ templ.SafeURL(svcHref(taken.ID)) }>{ taken.Tag }</a></dd><dt>{ tr(ctx, "services.source.selector") }</dt><dd>{ taken.Selector }</dd><dt>{ tr(ctx, "services.source.source") }</dt><dd>{ taken.Source }</dd><dt>{ tr(ctx, "services.source.lists") }</dt><dd>{ taken.Lists }</dd></dl>
+					if taken.Same {
+						<p>{ tr(ctx, "services.taken.same", A{"tag": taken.Tag}) }</p><div class="form-actions">@ui.ActionButton(actG("services.taken.open", svcHref(taken.ID), "", ui.Primary, false))</div>
+					} else {
+						<p>{ tr(ctx, "services.taken.other", A{"tag": taken.Tag}) }</p>
+						@ui.PostForm(svcHref(taken.ID)+"/switch", "form-actions") {
+							<input type="hidden" name="selector" value={ taken.New }/><button type="submit" class="pc-btn pc-pri" data-action="services.taken.switch">{ tr(ctx, "services.taken.switch", A{"tag": taken.Tag, "selector": taken.New}) }</button>
+						}
+					}
+				</div>
+				if taken.Suggest != "" {
+					@ui.PostForm(listPath, "form") {
+						for _, l := range ls {
+							@optHidden("lists", cond(l.Checked, i64(l.ID)))
+						}
+						@ui.TextField(ui.FieldView{ID: "svc-other", Name: "selector", Label: tr(ctx, "services.taken.name_it"), Value: taken.Suggest, Help: tr(ctx, "services.taken.name_it.help"), Autocomplete: "off"})@ui.FormActions(tr(ctx, "services.taken.add_separate"), "", "", ui.Ordinary)
+					}
+				}
+			}
+		}
+	}
+}
+templ newPage(s ui.Shell, name, tag, desc string, errs map[string]string) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, 0, "", tr(ctx, "services.new")), s.Title, tr(ctx, "services.new.note"))
+		@ui.PostForm(listPath+"/custom", "form") {
+			@customFields(name, tag, desc, errs, true)@ui.FormActions(tr(ctx, "services.new.submit"), "services.new.submit", listPath, ui.Primary)
+		}
+	}
+}
+templ customFields(name, tag, description string, errs map[string]string, autofocus bool) {
+	@ui.TextField(ui.FieldView{ID: "svc-name", Name: "name", Label: tr(ctx, "services.field.name"), Value: name, Err: errs["name"], Autocomplete: "off", Autofocus: autofocus})<div class="field"><label class="lbl" for="svc-tag">{ tr(ctx, "services.field.tag") }</label><input id="svc-tag" class="pc-inp" name="tag" value={ tag } placeholder={ selector.Slug(name) } data-slug-of="svc-name" maxlength="63" autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid?={ errs["tag"] != "" }/>@ui.FieldErr(errs["tag"])@optP("help", cond(errs["tag"] == "", tr(ctx, "services.field.tag.help")))</div>@ui.TextareaField(ui.FieldView{ID: "svc-desc", Name: "description", Label: tr(ctx, "services.field.description"), Value: description, Err: errs["description"]}, 2)
+}
+templ servicePage(s ui.Shell, v pageView) {
+	{{ custom, canChange, base := v.It.Source == selector.Custom, v.It.MayChange(scope(ctx)), svcHref(v.It.ID) }}
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(svcCrumbs(ctx, v.It.ID, v.It.Tag, "")...)<h1>{ cmp.Or(v.It.Name, v.It.Tag) }</h1>
+				if v.It.Name != "" && v.It.Name != v.It.Tag {
+					<p class="sm subtle">{ tr(ctx, "services.field.tag") } <span class="text">{ v.It.Tag }</span></p>
+				}
+				<div class="status">@ui.Status(stateKind(v.State), stateWord(ctx, v.State))<span>{ v.Line }</span></div>
+			</div>
+			if canChange {
+				<div class="actions">@ui.ActionButton(pick(custom, actG("services.edit", base+"/edit", "e", ui.Primary, false), actP("refresh.now", base+"/refresh", "r", ui.Primary, false)))</div>
+			}
+		</div>
+		@ui.OptAlert("pine", "status", v.Band)
+		if v.Src.Job != 0 {
+			@ui.Alert("iris", "status") {
+				<a href={ templ.SafeURL("/jobs/" + i64(v.Src.Job)) }>{ tr(ctx, "refresh.queued_band", A{"job": v.Src.Job}) }</a>
+			}
+		}
+		if r := v.Rejected; r != nil {
+			<section class="band gold rejected" aria-label={ r.Title }>
+				<div class="col"><span class="bold">{ r.Title }</span><span>{ r.Line }</span></div><div class="rej-cols">@rejCol(r.RemovedHead, r.Removed, r.MoreRemoved, r.DiffHref, "del", "−")@rejCol(r.AddedHead, r.Added, r.MoreAdded, r.DiffHref, "add", "+")</div>
+				if r.Cause != "" {
+					<p class="sm cause">{ r.Cause } <a href={ templ.SafeURL(r.CauseHref) } class="pc-btn pc-sm" data-action="refresh.cause_add">{ tr(ctx, "refresh.cause_add", A{"selector": r.CauseSel}) }</a></p>
+				}
+				if canChange {
+					<div class="rej-acts">
+						@ui.PostForm(base+"/snapshots/"+i64(r.SnapID)+"/dismiss", "inline") {
+							<button type="submit" class="pc-btn pc-sm" data-action="refresh.dismiss">{ r.Keep }</button>
+						}
+						@ui.ActionButton(confirmAct("refresh.accept", "refresh.accept", base+"/snapshots/"+i64(r.SnapID)+"/accept", ui.Ordinary, true, "", 2, r.AcceptTitle, r.AcceptBody))
+					</div>
+				}
+				<p class="sm subtle">{ r.Footer }</p>
+			</section>
+		}
+		<div class="subcols">
+			<div class="col-l">
+				@areaID("domains", tr(ctx, "services.area.domains"), v.Counts) {
+					<form method="get" action={ templ.SafeURL(base + "/domains") } class="area-body inline-fields" hx-get={ base + "/domains" } hx-target="#domains-list" hx-swap="outerHTML" hx-trigger="input changed delay:250ms from:find input, submit"><input class="pc-inp" type="search" name="q" value={ v.Domains.Q } placeholder={ tr(ctx, "services.domains.filter") } aria-label={ tr(ctx, "services.domains.filter") } autocomplete="off"/><button type="submit" class="pc-btn pc-sm">{ tr(ctx, "services.domains.apply") }</button></form>@domainsList(v.Domains)
+					for _, d := range v.Dropped {
+						<div class="dropped">
+							<p class="sm"><a href={ templ.SafeURL(d.Href) }>{ trN(ctx, "lists.dropped_in", len(d.Drops), A{"list": d.List}) }</a></p>
+							for _, dr := range d.Drops {
+								<div class="row dom">@domainName(dr.Name)<span class="sm subtle">{ kindWord(ctx, dr.Exact) }</span><span class="sm subtle">{ dropReason(ctx, dr, d.List) }</span></div>
+							}
+						</div>
+					}
+				}
+				if len(v.Skipped) > 0 {
+					@ui.Area(tr(ctx, "services.area.skipped", A{"n": len(v.Skipped)}), "") {
+						for _, sk := range v.Skipped {
+							<div class="row skip"><span class="seltext">{ sk.Entry }</span><span class="sm subtle">{ tr(ctx, sk.Reason) }</span></div>
+						}
+					}
+				}
+			</div>
+			<div class="col-r">
+				@sourceAreaView(v.Src)
+				@ui.Area(tr(ctx, "services.area.snapshots"), "") {
+					{{ loc := i18n.From(ctx) }}
+					for _, sn := range v.History {
+						<a href={ templ.SafeURL(base + "/snapshots/" + i64(sn.ID)) } class="row snap pc-row"><span class="sm subtle">{ loc.Time(sn.FetchedAt) }</span>@ui.Status(snapKind(sn.Status), tr(ctx, "services.snap."+sn.Status))<span>{ loc.Number(int64(sn.Count())) }</span><span class="sm subtle">+{ loc.Number(int64(sn.Added)) } −{ loc.Number(int64(sn.Removed)) }</span></a>
+					}
+				}
+				@ui.Area(tr(ctx, "services.area.actions"), "") {
+					<div class="act-rows">
+						if canChange && custom {
+							<div class="row act"><a href={ templ.SafeURL(base + "/edit") } class="pc-btn pc-sm">{ tr(ctx, "services.edit") }</a><span class="sm subtle">{ tr(ctx, "services.edit.note") }</span></div>
+						} else if canChange {
+							@ui.ActionRow(actG("services.switch", base+"/switch", "", ui.Ordinary, true), tr(ctx, "services.switch.note"))
+						}
+						@ui.ActionRow(actG("lists.to_lists", base+"/lists", "", ui.Ordinary, true), tr(ctx, "lists.to_lists.note"))
+						if canChange {
+							@ui.ActionRow(actG("services.remove", base+"/remove", "x", ui.Danger, true), tr(ctx, "services.remove.note"))
+						}
+					</div>
+				}
+				@ui.ActivityArea(tr(ctx, "services.area.activity"), tr(ctx, "services.activity.none"), "/activity?subject=service:"+i64(v.It.ID), tr(ctx, "services.activity.all"), v.Activity)
+			</div>
+		</div>
+	}
+}
+templ sourceAreaView(v sourceView) {
+	<section class="area" id="source-area" aria-label={ tr(ctx, "services.area.source") } { pollAttrs(v.Job != 0, svcHref(v.ID)+"/source?polling=1", "2s", "#source-area")... }>
+		<div class="pc-title"><h2>{ tr(ctx, "services.area.source") }</h2><span class="flex1"></span></div>@optP("area-body sm "+pick(v.Bad, "love", "subtle"), v.Check)
+		<dl class="kv area-body">
+			for _, r := range v.Rows {
+				<dt>{ r[0] }</dt><dd>{ r[1] }</dd>
+			}
+		</dl>
+	</section>
+}
+templ rejCol(head string, lines []domEntry, more, diffHref, cls, mk string) {
+	<div>
+		<p class="sm bold">{ head }</p>
+		for _, d := range lines {
+			<div class={ "row", "dline", cls }><span class="mk" aria-hidden="true">{ mk }</span><span>{ d.Name }</span><span class="sm subtle">{ kindWord(ctx, d.Exact) }</span></div>
+		}
+		if more != "" {
+			<p class="sm"><a href={ templ.SafeURL(diffHref) }>{ more }</a></p>
+		}
+	</div>
+}
+templ domainsList(v domainsView) {
+	<div id="domains-list">
+		for _, r := range v.Rows {
+			<div class="row dom pc-row" data-row={ r.Name }>
+				<span class="caret" aria-hidden="true">›</span>
+				@domainName(r.Name)
+				<span class="sm subtle">{ kindWord(ctx, r.Exact) }</span>
+				<span class="sm subtle">{ r.Note }</span>
+			</div>
+		}
+		@pagerLinks(v.Info, v.PrevHref, v.NextHref, "#domains-list")
+	</div>
+}
+templ switchPage(s ui.Shell, it services.Item, sel, errMsg string) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, it.ID, it.Tag, tr(ctx, "services.switch")), s.Title, tr(ctx, "services.switch.body", A{"tag": it.Tag, "selector": it.Selector}))
+		@ui.PostForm(svcHref(it.ID)+"/switch", "form") {
+			@ui.TextField(ui.FieldView{ID: "svc-switch", Name: "selector", Label: tr(ctx, "services.field.selector"), Value: sel, Help: tr(ctx, "services.switch.help", A{"tag": it.Tag}), Err: errMsg, Autocomplete: "off", Autofocus: true})@ui.FormActions(tr(ctx, "services.switch.submit"), "services.switch.submit", svcHref(it.ID), ui.Primary)
+		}
+	}
+}
+templ diffPage(s ui.Shell, it services.Item, title, line, cause, causeHref, addedHead, remHead, moreA, moreR string, added, rem []domEntry) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, it.ID, it.Tag, title), title, line)
+		if cause != "" {
+			@ui.Alert("gold", "status") {
+				<span>{ cause }{ " " }<a href={ templ.SafeURL(causeHref) }>{ tr(ctx, "refresh.cause_add_short") }</a></span>
+			}
+		}
+		<div class="subcols"><div class="col-l">@diffArea(addedHead, added, moreA, "add", "+")</div><div class="col-r">@diffArea(remHead, rem, moreR, "del", "−")</div></div>
+	}
+}
+templ removePage(s ui.Shell, it services.Item, ms []lists.Membership, errMsg string) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, it.ID, it.Tag, tr(ctx, "services.remove")), s.Title, "")@ui.OptAlert("love", "alert", errMsg)
+		@ui.PostForm(svcHref(it.ID)+"/remove", "form") {
+			if len(ms) == 0 {
+				<p>{ tr(ctx, "services.remove.body", A{"tag": it.Tag}) }</p>
+			} else {
+				@optBand("gold", tr(ctx, "services.remove.held"))
+				for _, m := range ms {
+					<div class="row"><a href={ templ.SafeURL(listHref(m.List.ID)) } class="bold">{ tr(ctx, "services.remove.take_out", A{"list": m.List.Name}) }</a></div>
+				}
+			}
+			<div class="form-actions"><button type="submit" class="pc-btn pc-dng" disabled?={ len(ms) > 0 } data-action="services.remove">{ tr(ctx, "services.remove") }</button>@ui.CancelLink(svcHref(it.ID))</div>
+		}
+	}
+}
+templ editorPage(s ui.Shell, v editorView) {
+	@ui.Layout(s) {
+		@pageHead(svcCrumbs(ctx, v.It.ID, v.It.Tag, tr(ctx, "services.edit")), v.It.Tag, v.Status)@editorForm(v)
+	}
+}
+templ editorForm(v editorView) {
+	<form id="editor" method="post" action={ templ.SafeURL(svcHref(v.It.ID) + "/edit") } hx-post={ svcHref(v.It.ID) + "/edit" } hx-target="#editor" hx-swap="outerHTML" class="editor">
+		@ui.CSRFInput()<input type="hidden" name="rows" value={ strconv.Itoa(len(v.Rows)) }/><button type="submit" name="op" value="save" class="offscreen" tabindex="-1" aria-hidden="true">{ tr(ctx, "services.editor.save_short") }</button>@ui.OptAlert("love", "alert", cond(len(v.Errs) > 0, tr(ctx, "services.editor.refused")))@ui.OptAlert("love", "alert", v.Guard)<div class="form">@customFields(v.Name, v.Tag, v.Description, v.Errs, false)</div>
+		@ui.Area(tr(ctx, "services.editor.domains_n", A{"n": len(v.Rows)}), tr(ctx, "services.editor.domains.note")) {
+			@optErr("err area-body", v.Errs["rows"])
+			<div class="tbl">
+				if len(v.Rows) == 0 {
+					<p class="subtle area-body">{ tr(ctx, "services.editor.empty") }</p>
+				} else {
+					@ui.ColHead("edrow", cols(ctx, "services.editor.col.", "", "domain", "match", "note", "")...)
+				}
+				for _, r := range v.Rows {
+					{{ rn := strconv.Itoa(r.N) }}
+					<div class={ "row", "edrow", templ.KV("invalid", r.Err != "") } data-row={ rn }>
+						<span class="mark" aria-hidden="true">{ cond(r.New, "+") }</span>
+						<span class="col">
+							<input class="pc-inp" name={ "domain." + rn } value={ r.Domain } aria-label={ tr(ctx, "services.editor.col.domain") } autocomplete="off" spellcheck="false" aria-invalid?={ r.Err != "" }/>@optSpan("sm subtle", domain.Unicode(r.Domain))
+							if r.Err != "" {
+								<span class="err sm" role="alert">{ r.Err }</span>
+							}
+							@optSpan("sm wrap "+pick(r.Taken, "cover-hint", "subtle"), r.Hint)
+						</span>
+						<span class="inline-fields" role="radiogroup" aria-label={ tr(ctx, "services.editor.col.match") }><label class="check sm"><input type="radio" name={ "match." + rn } value="suffix" checked?={ !r.Exact }/>{ tr(ctx, "services.kind.suffix") }</label><label class="check sm"><input type="radio" name={ "match." + rn } value="exact" checked?={ r.Exact }/>{ tr(ctx, "services.kind.exact") }</label></span>
+						<input class="pc-inp" name={ "note." + rn } value={ r.Note } maxlength="200" aria-label={ tr(ctx, "services.editor.col.note") } autocomplete="off"/><button type="submit" name="op" value={ "remove-" + rn } class="pc-btn pc-sm pc-ghost" aria-label={ tr(ctx, "services.editor.remove_row", A{"name": r.Domain}) }>×</button>
+					</div>
+				}
+			</div>
+		}
+		@ui.Area(tr(ctx, "services.editor.paste"), "") {
+			<div class="area-body form wide">
+				<div class="field"><label for="svc-paste" class="offscreen">{ tr(ctx, "services.editor.paste") }</label><textarea id="svc-paste" class="pc-inp" name="paste" rows="6" spellcheck="false" placeholder={ "https://www.example.com/page\n*.cdn.example.net\nfull:api.example.org" }>{ v.Paste }</textarea><p class="help">{ tr(ctx, "services.editor.paste.help") }</p></div>
+				if v.ReportLine != "" {
+					<div class="paste-report" role="status">
+						<p class="bold">{ v.ReportLine }</p>
+						for _, l := range v.ReportLines {
+							<p class="sm subtle">{ l }</p>
+						}
+					</div>
+				}
+				<div class="form-actions"><button type="submit" name="op" value="preview" class="pc-btn pc-sm" data-action="services.editor.preview">{ tr(ctx, "services.editor.preview") }</button><button type="submit" name="op" value="add" class="pc-btn pc-sm" data-action="services.editor.add">{ pick(v.ReportPreview, trN(ctx, "services.editor.add", v.ReportAdd), tr(ctx, "services.editor.add_all")) }</button></div>
+			</div>
+		}
+		@optP("sm subtle area-body", v.Footer)<div class="form-actions area-body"><button type="submit" name="op" value="save" class="pc-btn pc-pri" data-action="services.editor.save">{ trN(ctx, "services.editor.save", len(v.Rows)) } <span class="k">⌘↵</span></button>@ui.CancelLink(svcHref(v.It.ID))</div>
+	</form>
+}
+
+templ searchPage(s ui.Shell, v searchView) {
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				<h1>{ s.Title }</h1><p class="subtle">{ v.Status }</p>
+				for _, f := range v.Failing {
+					<p class="sm gold">{ f }</p>
+				}
+			</div>
+			<div class="actions">@ui.ActionButton(ui.Action{ID: "catalog.refresh", Label: "catalog.refresh", Method: "POST", Href: "/routing/catalog/refresh", Fields: map[string]string{"q": v.Q}})</div>
+		</div>
+		@ui.OptAlert("iris", "status", v.Band)@ui.OptAlert("gold", "status", v.Empty)
+		<form method="get" action={ templ.SafeURL(searchPath) } class="search-form" hx-get={ searchPath } hx-select="#search-results" hx-target="#search-results" hx-swap="outerHTML" hx-push-url="true" hx-trigger="input changed delay:300ms from:find input[name=q], change from:find select, submit"><input class="pc-inp" type="search" name="q" value={ v.Q } placeholder={ tr(ctx, "catalog.placeholder") } aria-label={ tr(ctx, "catalog.placeholder") } autocomplete="off" autocapitalize="off" spellcheck="false" autofocus/>@optHidden("source", v.Source)<select name="kind" class="pc-inp sel" aria-label={ tr(ctx, "catalog.kind") }>@optOpts(v.Kinds, v.Kind)</select><select name="portal" class="pc-inp sel" aria-label={ tr(ctx, "catalog.portal") }>@optOpts(v.Portals, v.Portal)</select><button type="submit" class="pc-btn pc-sm">{ tr(ctx, "catalog.find") }</button></form>
+		<div class="search-cols">
+			@searchResults(v)
+			<aside id="preview" class="preview" aria-live="polite">
+				if v.Preview != nil {
+					@previewDrawer(*v.Preview)
+				}
+			</aside>
+		</div>
+	}
+}
+templ searchResults(v searchView) {
+	<div id="search-results" class="search-results">
+		@ui.FilterBar(v.Chips, nil, "")
+		if v.Q == "" {
+			<p class="subtle area-body">{ tr(ctx, "catalog.hint") }</p>
+		} else if v.NoMatch != "" {
+			@ui.EmptyState(v.NoMatch, "")
+			if v.Discover != "" {
+				<p class="area-body"><a href={ templ.SafeURL(v.DiscoverHref) } class="pc-btn pc-sm" data-key="d">{ tr(ctx, "catalog.discover", A{"website": v.Discover}) }</a> <span class="sm subtle">{ tr(ctx, "catalog.discover.note") }</span></p>
+			}
+		} else {
+			<div class="tbl">
+				@ui.ColHead("cat", cols(ctx, "catalog.col.", "selector", "kind", "lists", "")...)
+				for _, r := range v.Rows {
+					<div class="row cat pc-row" data-row={ r.Selector } data-href={ r.PreviewHref } data-hint={ tr(ctx, "catalog.hints.row") }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span class="col"><span class="bold seltext" title={ r.Selector }>{ r.Selector }</span><span class="sm subtle">{ r.Line }</span></span>
+						<span class="subtle">{ r.Kind }</span>
+						<span class={ "sm", templ.KV("muted", r.Lists == "") }>{ cmp.Or(r.Lists, tr(ctx, "catalog.not_a_service")) }</span>
+						<span class="acts">
+							<a href={ templ.SafeURL(r.PreviewHref) } class="pc-btn pc-sm pc-ghost" hx-get={ previewURL(r.Selector) } hx-target="#preview" hx-swap="innerHTML" hx-push-url="false">{ tr(ctx, "catalog.preview") }</a>
+							if r.AddHref != "" {
+								<a href={ templ.SafeURL(r.AddHref) } class="pc-btn pc-sm" data-key="a" data-row-only>{ tr(ctx, r.AddLabel) }</a>
+							}
+						</span>
+					</div>
+				}
+			</div>
+			@optPager(v.More, "")
+		}
+	</div>
+}
+templ previewDrawer(p previewView) {
+	<section class="area drawer-panel stick" aria-label={ p.Selector }>
+		<div class="pc-title"><h2 class="seltext">{ p.Selector }</h2><span class="flex1"></span><a href={ templ.SafeURL(cmp.Or(p.CloseHref, "/routing/search/preview")) } class="pc-seg pc-close" { hxGet(p.CloseHref == "", "/routing/search/preview", "#preview", "innerHTML", "")... } data-esc aria-label={ tr(ctx, "ui.close") }>×</a></div>
+		@optP("sm subtle area-body", p.Line)@optErr("err area-body", p.Err)@optP("area-body", p.Counts)
+		for _, d := range p.Names {
+			<div class="row dline"><span></span><span>{ d.Name }</span><span class="sm subtle">{ kindWord(ctx, d.Exact) }</span></div>
+		}
+		@optPager(p.More, "")
+		if len(p.Skipped) > 0 {
+			<p class="sm bold area-body">{ trN(ctx, "services.skipped_n", len(p.Skipped)) }</p>
+			for _, sk := range p.Skipped {
+				<div class="row skip"><span class="seltext">{ sk.Entry }</span><span class="sm subtle">{ tr(ctx, sk.Reason) }</span></div>
+			}
+		}
+		if p.AddHref != "" {
+			<p class="area-body"><a href={ templ.SafeURL(p.AddHref) } class="pc-btn pc-pri pc-sm" data-action="catalog.preview.add">{ tr(ctx, "catalog.add") }</a> <span class="sm subtle">{ p.AddNote }</span></p>
+		} else if p.OpenHref != "" {
+			<p class="area-body"><a href={ templ.SafeURL(p.OpenHref) } class="pc-btn pc-sm">{ tr(ctx, "catalog.open") }</a></p>
+		}
+	</section>
+}
+
+templ discoverPage(s ui.Shell, website, via, chromium string, depth int, chromiumOK bool, opts []viaOption, errs map[string]string, recent []discovery.Run) {
+	@ui.Layout(s) {
+		<div class="titleblock"><div class="head"><h1>{ s.Title }</h1><p class="subtle">{ tr(ctx, "discovery.intro") }</p><p class={ "sm", pick(chromiumOK, "subtle", "gold") }>{ tr(ctx, "discovery.chromium_line", A{"state": chromium}) }</p></div></div>
+		@ui.PostForm(discoverPath, "form") {
+			@ui.TextField(ui.FieldView{ID: "disc-website", Name: "website", Label: tr(ctx, "discovery.field.website"), Value: website, Placeholder: "claude.ai", Err: errs["website"], Autocomplete: "off", Autofocus: true})
+			<fieldset class="field">
+				<legend>{ tr(ctx, "discovery.field.via") }</legend>
+				for _, o := range opts {
+					<label class="check"><input type="radio" name="via" value={ o.Value } checked?={ o.Value == via } disabled?={ o.Disabled }/><span>{ o.Label }</span>@optSpan("sm subtle", o.Note)</label>
+				}
+				@ui.FieldErr(errs["via"])@ui.FieldErr(errs["server"])
+			</fieldset>
+			<fieldset class="field"><legend>{ tr(ctx, "discovery.field.depth") }</legend><label class="check"><input type="radio" name="depth" value="0" checked?={ depth == 0 }/>{ tr(ctx, "discovery.depth.home") }</label><label class="check"><input type="radio" name="depth" value="5" checked?={ depth == 5 }/>{ tr(ctx, "discovery.depth.links") }</label>@ui.FieldErr(errs["depth"])</fieldset>@ui.FormActions(tr(ctx, "discovery.start"), "discovery.start", "", ui.Primary)<p class="sm subtle">{ tr(ctx, "discovery.start.note") }</p>
+		}
+		if len(recent) > 0 {
+			@ui.Area(tr(ctx, "discovery.recent"), tr(ctx, "discovery.recent.note")) {
+				for _, r := range recent {
+					{{ kind, word := runState(ctx, r.State); line := recentRunLine(ctx, r) }}
+					<div class="row disc-recent pc-row" data-row={ i64(r.ID) } data-href={ runHref(r.ID) }>
+						<span class="caret" aria-hidden="true">›</span>
+						<a href={ templ.SafeURL(runHref(r.ID)) } class="bold cut" title={ r.Host }>{ r.Host }</a>
+						@ui.Status(kind, word)
+						<span class="sm subtle cut run-line" title={ line }>{ line }</span>
+					</div>
+				}
+			}
+		}
+	}
+}
+templ runPage(s ui.Shell, v runView) {
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">@ui.Crumbs(crumbsOf(tr(ctx, "discovery.title"), discoverPath, 0, "", "", tr(ctx, "discovery.run.crumb", A{"id": v.Run.ID}))...)<h1>{ v.Run.Host }</h1>@runStateLine(v, false)<p class="sm subtle seltext">{ v.Line }</p></div>
+			<div class="actions">
+				@ui.PostForm(runHref(v.Run.ID)+"/again", "inline-fields") {
+					<label for="disc-again" class="sm subtle">{ tr(ctx, "discovery.again") }</label>
+					<select id="disc-again" class="pc-inp pc-sm" name="via">
+						for _, o := range v.Again {
+							<option value={ o.Value } disabled?={ o.Disabled }>{ o.Label }</option>
+						}
+					</select>
+					<button type="submit" class="pc-btn pc-sm" data-action="discovery.again">{ tr(ctx, "discovery.again.go") }</button>
+				}
+			</div>
+		</div>
+		@ui.OptAlert("love", "alert", cond(len(v.Run.Groups) == 0, v.Err))@runAreas(v)
+	}
+}
+templ runStateLine(v runView, oob bool) {
+	{{ kind, state := runState(ctx, v.Run.State) }}
+	<p id="run-state" { attrIf(oob, "hx-swap-oob", "true")... }>@ui.Status(kind, state){ " " }<span class="subtle">{ v.Title }</span></p>
+}
+templ runPoll(v runView) {
+	@runAreas(v)@runStateLine(v, true)
+}
+templ runAreas(v runView) {
+	<div id="run-areas" { pollAttrs(v.Run.Active(), runHref(v.Run.ID)+"/status", "2s", "")... }>
+		if v.Run.State == "failed" {
+			@ui.Band("love") {
+				{ tr(ctx, "discovery.failed", A{"error": v.Run.Error}) } @optLink("", cond(v.Run.JobID != 0, "/jobs/"+i64(v.Run.JobID)), tr(ctx, "discovery.job"))
+			}
+		}
+		@ui.Area("1 · "+tr(ctx, "discovery.area.catalog"), tr(ctx, "discovery.area.catalog.note")) {
+			@optP("area-body subtle", pick(v.Run.State == "queued", tr(ctx, "discovery.waiting"), cond(len(v.Run.Suggestions) == 0, tr(ctx, "discovery.no_suggestions"))))
+			for _, s := range v.Run.Suggestions {
+				{{ line, listsText, href := suggestionParts(ctx, s) }}
+				<div class="row disc-sug"><span class="col"><span class="bold seltext">{ s.Selector }</span><span class="sm subtle">{ line }</span><span class="sm">{ listsText }</span></span><a href={ templ.SafeURL(href) } class="pc-btn pc-sm">{ tr(ctx, "discovery.use") }</a></div>
+			}
+			@optP("area-body sm subtle", cond(len(v.Run.Suggestions) > 0, tr(ctx, "discovery.suggest.note")))
+		}
+		@ui.Area("2 · "+tr(ctx, "discovery.area.visits"), tr(ctx, "discovery.area.visits.note")) {
+			@optP("area-body gold", cond(v.NoBrowser, tr(ctx, "discovery.no_browser")))@optP("area-body subtle", cond(!v.NoBrowser && len(v.Run.Visits) == 0, tr(ctx, "discovery.visiting")))
+			for vi, vr := range v.Run.Visits {
+				{{ path, line, note := visitText(ctx, v.Run.Visits, vi) }}
+				<div class="area-body disc-visit">
+					<p>@ui.Status(pick(vr.Loaded, "ok", "broken"), path){ " " }<span class="subtle">{ line }</span></p>@optP("sm gold", note)
+					if len(vr.Screenshots) > 0 {
+						<div class="disc-shots">
+							for i, file := range vr.Screenshots {
+								{{ src := runHref(v.Run.ID) + "/screenshots/" + file }}
+								<a href={ templ.SafeURL(src) } target="_blank" rel="noopener"><img src={ src } alt={ tr(ctx, "discovery.shot", A{"n": i + 1, "path": path}) } loading="lazy" width="320" height="200"/></a>
+							}
+						</div>
+					}
+				</div>
+			}
+		}
+		if !v.Run.Active() && len(v.Run.Groups)+len(v.Run.IPs) > 0 && scope(ctx).Writes(v.Run.OwnerID) {
+			{{ loc := i18n.From(ctx) }}
+			@ui.PostForm(runHref(v.Run.ID)+"/create", "disc-form") {
+				@ui.Area("3 · "+tr(ctx, "discovery.area.pick"), tr(ctx, "discovery.area.pick.note")) {
+					<div class="tbl">
+						@ui.ColHead("disc-pick", cols(ctx, "discovery.col.", "", "domain", "class", "requests", "failures", "covered")...)
+						for gi, g := range v.Run.Groups {
+							<details class="disc-group">
+								<summary class="row disc-pick pc-row" data-row={ "g" + strconv.Itoa(gi) } data-enter data-hint={ tr(ctx, "discovery.hints.row") }>
+									<label class="tick"><input type="checkbox" name="group" value={ g.Registrable } checked?={ g.Ticked } data-key=" " data-pick aria-label={ g.Registrable }/></label><span class="col"><span class="bold seltext" title={ g.Registrable }>{ g.Registrable }</span><span class="sm subtle">{ tr(ctx, "discovery.as_suffix") } · { trN(ctx, "discovery.n.hosts", len(g.Hosts)) }</span></span><span class="sm">{ tr(ctx, "discovery.class."+string(g.Class)) }</span><span class="sm">{ loc.Number(int64(g.Requests)) }</span><span class="sm love">{ cond(g.Failed > 0, tr(ctx, "discovery.group.failed", A{"n": g.Failed, "of": len(g.Hosts)})) }</span><span class="sm subtle">{ strings.Join(g.CoveredBy, ", ") }</span>
+								</summary>
+								for hi, hr := range g.Hosts {
+									<div class="row disc-pick disc-host pc-row" data-row={ "g" + strconv.Itoa(gi) + "h" + strconv.Itoa(hi) }>
+										<label class="tick">
+											if hr.Tickable() {
+												<input type="checkbox" name="host" value={ hr.Host } checked?={ v.hostTicked(g, hr) } data-key=" " data-pick aria-label={ hr.Host }/>
+											}
+										</label>
+										<span class="col"><span class="seltext" title={ hr.Host }>{ hr.Host }</span><span class="sm subtle">{ tr(ctx, "discovery.as_exact") }</span></span><span class="sm">{ tr(ctx, "discovery.class."+string(hr.Class)) }</span><span class="sm">{ loc.Number(int64(hr.Requests)) }</span><span class="sm love">{ cond(hr.Failed != "", tr(ctx, "discovery.host.failed", A{"reason": hr.Failed, "n": hr.FailedRequests})) }</span><span class="sm subtle">{ strings.Join(hr.CoveredBy, ", ") }</span>
+									</div>
+								}
+							</details>
+						}
+					</div>
+					@optP("area-body sm subtle", v.IPs)@optP("area-body sm gold", cond(v.Run.Capped, tr(ctx, "discovery.capped", A{"n": discovery.MaxHosts})))
+				}
+				@ui.Area("4 · "+tr(ctx, "discovery.area.save"), "") {
+					<div class="area-body">
+						@ui.FieldErr(v.Err)<div class="inline-fields">@ui.TextField(ui.FieldView{ID: "disc-name", Name: "name", Label: tr(ctx, "discovery.field.name"), Value: v.Name, Err: v.Errs["name"], Autocomplete: "off"})@ui.TextField(ui.FieldView{ID: "disc-tag", Name: "tag", Label: tr(ctx, "discovery.field.tag"), Value: v.Tag, Err: v.Errs["tag"], Autocomplete: "off"})</div>
+						<fieldset class="field">
+							<legend>{ tr(ctx, "discovery.field.lists") }</legend>
+							for _, l := range v.Lists {
+								<label class="check"><input type="checkbox" name="list" value={ i64(l.ID) } checked?={ l.Checked }/><span>{ l.Name }</span>@optSpan("sm subtle", cond(l.Targets != "", "· "+l.Targets))</label>
+							}
+						</fieldset>
+						<div class="form-actions">
+							<button type="submit" class="pc-btn pc-pri" data-action="discovery.create">{ tr(ctx, "discovery.create") } · <span data-pick-count>{ strconv.Itoa(v.picked()) }</span></button>
+							if len(v.Customs) > 0 {
+								<label for="disc-into" class="sm subtle">{ tr(ctx, "discovery.add_to") }</label>
+								<select id="disc-into" class="pc-inp pc-sm" name="service">
+									for _, cs := range v.Customs {
+										<option value={ i64(cs.ID) }>{ cs.Tag }</option>
+									}
+								</select>
+								<button type="submit" class="pc-btn" formaction={ templ.SafeURL(runHref(v.Run.ID) + "/add") } data-action="discovery.add">{ tr(ctx, "discovery.add") }</button>
+							}
+						</div>
+						<p class="sm subtle">{ v.SaveNote }</p>
+					</div>
+				}
+			}
+		}
+	</div>
+}

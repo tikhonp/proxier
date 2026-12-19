@@ -21,11 +21,10 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-// ChangedEvent is recorded whenever a settings save modifies at least one key.
-var ChangedEvent = events.Type{
-	Name: "settings.changed", Module: "platform",
-	Description: "A settings section was changed (the keys, never the values).",
-}
+var (
+	ChangedEvent  = events.Type{Name: "settings.changed", Module: "platform", Description: "A settings section was changed (the keys, never the values)."}
+	ErrUnknownKey = errors.New("settings: unknown key")
+)
 
 type Kind string
 
@@ -38,33 +37,28 @@ const (
 	Secret   Kind = "secret"
 )
 
-// Field declares one setting.
 type Field struct {
-	Key      string
-	Kind     Kind
-	Default  string
-	Options  []string // allowed values for Enum
-	Min, Max int64    // bounds for Int or Duration (ns) when Max > Min
-	MaxLen   int      // rune limit for String/Secret; 0 means 1000
-	Validate func(string) error
+	Key, Default string
+	Kind         Kind
+	Options      []string
+	Min, Max     int64
+	MaxLen       int
+	Validate     func(string) error
 }
-
-// Section groups fields shown and saved together.
 type Section struct {
-	Name   string
-	Module string
-	Fields []Field
+	Name, Module string
+	Fields       []Field
 }
-
 type FieldErrors = db.FieldErrors
-
-var ErrUnknownKey = errors.New("settings: unknown key")
-
+type Value struct {
+	Field     Field
+	Value     string
+	IsDefault bool
+}
 type Store struct {
-	db     *db.DB
-	vault  *vault.Vault
-	events *events.Catalog
-
+	db       *db.DB
+	vault    *vault.Vault
+	events   *events.Catalog
 	mu       sync.RWMutex
 	sections map[string]Section
 	fields   map[string]Field
@@ -74,43 +68,41 @@ func New(d *db.DB, v *vault.Vault, c *events.Catalog) *Store {
 	return &Store{db: d, vault: v, events: c, sections: map[string]Section{}, fields: map[string]Field{}}
 }
 
-// Register declares sections whose defaults must pass validation.
 func (s *Store) Register(sections ...Section) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
+	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf("settings: "+f, a...)) }
 	for _, sec := range sections {
+		before := len(errs)
 		if sec.Name == "" || strings.Contains(sec.Name, ".") {
-			errs = append(errs, fmt.Errorf("settings: section name %q", sec.Name))
+			bad("section name %q", sec.Name)
 			continue
 		}
 		if _, dup := s.sections[sec.Name]; dup {
-			errs = append(errs, fmt.Errorf("settings: section %q registered twice", sec.Name))
+			bad("section %q registered twice", sec.Name)
 			continue
 		}
-		var secErrs []error
 		keys := map[string]bool{}
 		for _, f := range sec.Fields {
 			if !strings.HasPrefix(f.Key, sec.Name+".") {
-				secErrs = append(secErrs, fmt.Errorf("settings: key %q is outside section %q", f.Key, sec.Name))
+				bad("key %q is outside section %q", f.Key, sec.Name)
 			}
 			if _, dup := s.fields[f.Key]; dup || keys[f.Key] {
-				secErrs = append(secErrs, fmt.Errorf("settings: key %q registered twice", f.Key))
+				bad("key %q registered twice", f.Key)
 			}
 			keys[f.Key] = true
 			if norm, err := f.normalize(f.Default); err != nil {
-				secErrs = append(secErrs, fmt.Errorf("settings: default of %s: %w", f.Key, err))
+				bad("default of %s: %w", f.Key, err)
 			} else if norm != f.Default {
-				secErrs = append(secErrs, fmt.Errorf("settings: default of %s is %q, write it as %q", f.Key, f.Default, norm))
+				bad("default of %s is %q, write it as %q", f.Key, f.Default, norm)
 			}
 		}
-		if len(secErrs) > 0 {
-			errs = append(errs, secErrs...)
-			continue
-		}
-		s.sections[sec.Name] = sec
-		for _, f := range sec.Fields {
-			s.fields[f.Key] = f
+		if len(errs) == before {
+			s.sections[sec.Name] = sec
+			for _, f := range sec.Fields {
+				s.fields[f.Key] = f
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -121,27 +113,12 @@ func (s *Store) Sections() []Section {
 	defer s.mu.RUnlock()
 	return slices.SortedFunc(maps.Values(s.sections), func(a, b Section) int { return cmp.Compare(a.Name, b.Name) })
 }
-
 func (s *Store) Field(key string) (Field, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	f, ok := s.fields[key]
 	return f, ok
 }
-
-type row struct {
-	Value  sql.NullString `db:"value"`
-	Secret []byte         `db:"secret_value"`
-}
-
-func aad(key string) string { return "setting:" + key }
-
-type Value struct {
-	Field     Field
-	Value     string
-	IsDefault bool
-}
-
 func (s *Store) Lookup(ctx context.Context, key string) (Value, error) {
 	f, ok := s.Field(key)
 	if !ok {
@@ -150,9 +127,11 @@ func (s *Store) Lookup(ctx context.Context, key string) (Value, error) {
 	v, stored, err := s.read(ctx, s.db.R, f)
 	return Value{Field: f, Value: v, IsDefault: !stored}, err
 }
-
 func (s *Store) read(ctx context.Context, q sqlx.QueryerContext, f Field) (string, bool, error) {
-	r, ok, err := db.GetOpt[row](ctx, q, `SELECT value, secret_value FROM settings WHERE key = ?`, f.Key)
+	r, ok, err := db.GetOpt[struct {
+		Value  sql.NullString `db:"value"`
+		Secret []byte         `db:"secret_value"`
+	}](ctx, q, `SELECT value, secret_value FROM settings WHERE key = ?`, f.Key)
 	if err != nil {
 		return "", false, fmt.Errorf("settings: read %s: %w", f.Key, err)
 	}
@@ -160,7 +139,7 @@ func (s *Store) read(ctx context.Context, q sqlx.QueryerContext, f Field) (strin
 		return f.Default, false, nil
 	}
 	if r.Secret != nil {
-		v, err := s.vault.OpenString(r.Secret, aad(f.Key))
+		v, err := s.vault.OpenString(r.Secret, "setting:"+f.Key)
 		if err != nil {
 			return "", false, fmt.Errorf("settings: open %s: %w", f.Key, err)
 		}
@@ -168,12 +147,14 @@ func (s *Store) read(ctx context.Context, q sqlx.QueryerContext, f Field) (strin
 	}
 	return r.Value.String, true, nil
 }
-
 func (s *Store) Get(ctx context.Context, key string) (string, error) {
 	v, err := s.Lookup(ctx, key)
 	return v.Value, err
 }
-
+func (s *Store) GetBool(ctx context.Context, key string) (bool, error) {
+	v, err := s.Get(ctx, key)
+	return v == "true", err
+}
 func (s *Store) GetInt(ctx context.Context, key string) (int64, error) {
 	v, err := s.Get(ctx, key)
 	if err != nil {
@@ -181,12 +162,6 @@ func (s *Store) GetInt(ctx context.Context, key string) (int64, error) {
 	}
 	return strconv.ParseInt(v, 10, 64)
 }
-
-func (s *Store) GetBool(ctx context.Context, key string) (bool, error) {
-	v, err := s.Get(ctx, key)
-	return v == "true", err
-}
-
 func (s *Store) GetDuration(ctx context.Context, key string) (time.Duration, error) {
 	v, err := s.Get(ctx, key)
 	if err != nil {
@@ -194,8 +169,6 @@ func (s *Store) GetDuration(ctx context.Context, key string) (time.Duration, err
 	}
 	return time.ParseDuration(v)
 }
-
-// Location returns general.time_zone, or fallback (time.UTC when nil).
 func (s *Store) Location(ctx context.Context, fallback *time.Location) *time.Location {
 	if s != nil {
 		if name, err := s.Get(ctx, "general.time_zone"); err == nil && name != "" {
@@ -207,8 +180,6 @@ func (s *Store) Location(ctx context.Context, fallback *time.Location) *time.Loc
 	return cmp.Or(fallback, time.UTC)
 }
 
-// Set validates and saves values for section, removing rows reset to defaults
-// and recording settings.changed with sorted changed keys.
 func (s *Store) Set(ctx context.Context, actor, section string, values map[string]string) error {
 	s.mu.RLock()
 	_, ok := s.sections[section]
@@ -227,26 +198,24 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 		if !ok || !strings.HasPrefix(key, section+".") {
 			return fmt.Errorf("%w: %q in section %q", ErrUnknownKey, key, section)
 		}
-		norm, err := f.normalize(raw)
-		if err != nil {
+		if norm, err := f.normalize(raw); err != nil {
 			fe[key] = err.Error()
-			continue
+		} else {
+			changes = append(changes, change{f, norm})
 		}
-		changes = append(changes, change{f, norm})
 	}
 	if len(fe) > 0 {
 		return fe
 	}
 	slices.SortFunc(changes, func(a, b change) int { return cmp.Compare(a.f.Key, b.f.Key) })
-
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		var changed []string
 		for _, c := range changes {
 			cur, _, err := s.read(ctx, tx, c.f)
-			if err != nil || cur == c.norm {
-				if err != nil {
-					return err
-				}
+			if err != nil {
+				return err
+			}
+			if cur == c.norm {
 				continue
 			}
 			if err := s.write(ctx, tx, c.f, c.norm); err != nil {
@@ -257,10 +226,7 @@ func (s *Store) Set(ctx context.Context, actor, section string, values map[strin
 		if len(changed) == 0 {
 			return nil
 		}
-		_, err := s.events.Record(ctx, tx, events.Event{
-			Type: ChangedEvent.Name, Subject: events.Subject{Type: "settings", ID: section},
-			Actor: actor, Payload: map[string]any{"keys": changed},
-		})
+		_, err := s.events.Record(ctx, tx, events.Event{Type: ChangedEvent.Name, Subject: events.Subject{Type: "settings", ID: section}, Actor: actor, Payload: map[string]any{"keys": changed}})
 		return err
 	})
 }
@@ -271,14 +237,11 @@ func (s *Store) write(ctx context.Context, tx *sqlx.Tx, f Field, v string) error
 	}
 	var value, secret any
 	if f.Kind == Secret {
-		secret = s.vault.SealString(v, aad(f.Key))
+		secret = s.vault.SealString(v, "setting:"+f.Key)
 	} else {
 		value = v
 	}
-	if err := db.Exec(ctx, tx, `
-		INSERT INTO settings (key, value, secret_value, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (key) DO UPDATE SET value = excluded.value, secret_value = excluded.secret_value, updated_at = excluded.updated_at`,
-		f.Key, value, secret, db.Now()); err != nil {
+	if err := db.Exec(ctx, tx, `INSERT INTO settings (key, value, secret_value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, secret_value = excluded.secret_value, updated_at = excluded.updated_at`, f.Key, value, secret, db.Now()); err != nil {
 		return fmt.Errorf("settings: write %s: %w", f.Key, err)
 	}
 	return nil
@@ -332,9 +295,7 @@ func (f Field) normalize(raw string) (string, error) {
 		return "", fmt.Errorf("unknown kind %q", f.Kind)
 	}
 	if f.Validate != nil {
-		if err := f.Validate(v); err != nil {
-			return "", err
-		}
+		return v, f.Validate(v)
 	}
 	return v, nil
 }

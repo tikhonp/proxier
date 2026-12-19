@@ -1,8 +1,9 @@
-// Package cloudflare is the DNS driver for Cloudflare (docs/integrations/cloudflare.md).
+// Package cloudflare is the DNS driver for Cloudflare.
 package cloudflare
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,41 +14,72 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tikhonp/proxier/internal/modules/servers/dns"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
+	"github.com/tikhonp/proxier/internal/platform/settings"
 )
 
-// DefaultBaseURL is Cloudflare's API.
-const DefaultBaseURL = "https://api.cloudflare.com/client/v4"
+const (
+	DefaultBaseURL = "https://api.cloudflare.com/client/v4"
+	TokenKey       = "cloudflare.api_token"
+	ZonesKey       = "cloudflare.zones"
+	provider       = "cloudflare"
+	maxRateLimited = 5
+)
 
 var (
 	ErrTokenRejected = errors.New("cloudflare: token rejected or lacks DNS edit")
 	ErrNotFound      = errors.New("cloudflare: not found")
+	serverBackoff    = []time.Duration{time.Second, 3 * time.Second, 9 * time.Second}
+	Section          = settings.Section{
+		Name: "cloudflare", Module: "servers",
+		Fields: []settings.Field{{Key: TokenKey, Kind: settings.Secret, MaxLen: 200}, {Key: ZonesKey, Kind: settings.String, MaxLen: 2000}},
+	}
 )
 
-// Zone is a zone the token can see.
-type Zone struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
+type (
+	Zone struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	A struct {
+		ID      string `json:"id,omitempty"`
+		Name    string `json:"name"`
+		Content string `json:"content"`
+		Comment string `json:"comment"`
+		TTL     int    `json:"ttl"`
+		Proxied bool   `json:"proxied"`
+	}
+	Client struct {
+		BaseURL string
+		HTTP    *http.Client
+		Sleep   func(ctx context.Context, d time.Duration) error
+		token   string
+	}
+	apiError struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	envelope struct {
+		Success    bool            `json:"success"`
+		Errors     []apiError      `json:"errors"`
+		Result     json.RawMessage `json:"result"`
+		ResultInfo struct {
+			Page       int `json:"page"`
+			TotalPages int `json:"total_pages"`
+		} `json:"result_info"`
+	}
+	wireA struct {
+		Type string `json:"type"`
+		A
+	}
+	driver struct {
+		st        *settings.Store
+		newClient func(token string) *Client
+	}
+)
 
-// A is an A record.
-type A struct {
-	ID      string `json:"id,omitempty"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	Comment string `json:"comment"`
-	TTL     int    `json:"ttl"`
-	Proxied bool   `json:"proxied"`
-}
-
-// Client talks to the API with one token.
-type Client struct {
-	BaseURL string
-	HTTP    *http.Client
-	Sleep   func(ctx context.Context, d time.Duration) error
-	token   string
-}
-
-// New returns a client for token: 15 s per request.
 func New(token string) *Client {
 	return &Client{BaseURL: DefaultBaseURL, HTTP: &http.Client{Timeout: 15 * time.Second}, Sleep: sleep, token: token}
 }
@@ -63,25 +95,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-const maxRateLimited = 5
-
-var serverBackoff = []time.Duration{time.Second, 3 * time.Second, 9 * time.Second}
-
-type apiError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type envelope struct {
-	Success    bool            `json:"success"`
-	Errors     []apiError      `json:"errors"`
-	Result     json.RawMessage `json:"result"`
-	ResultInfo struct {
-		Page       int `json:"page"`
-		TotalPages int `json:"total_pages"`
-	} `json:"result_info"`
-}
-
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) (*envelope, error) {
 	var payload []byte
 	if body != nil {
@@ -95,16 +108,6 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		u += "?" + query.Encode()
 	}
 	rateLimited, serverErrors := 0, 0
-	retryServer := func() (bool, error) {
-		if serverErrors >= len(serverBackoff) {
-			return false, nil
-		}
-		if err := c.Sleep(ctx, serverBackoff[serverErrors]); err != nil {
-			return false, err
-		}
-		serverErrors++
-		return true, nil
-	}
 	for {
 		req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(payload))
 		if err != nil {
@@ -121,20 +124,24 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			raw, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 			_ = resp.Body.Close()
 		}
-		if err != nil {
+		if err != nil || resp.StatusCode >= 500 {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if again, serr := retryServer(); serr != nil {
-				return nil, serr
-			} else if again {
+			if serverErrors < len(serverBackoff) {
+				if serr := c.Sleep(ctx, serverBackoff[serverErrors]); serr != nil {
+					return nil, serr
+				}
+				serverErrors++
 				continue
 			}
-			return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: %w", method, path, err))
+			if err != nil {
+				return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: %w", method, path, err))
+			}
+			return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: HTTP %d%s", method, path, resp.StatusCode, messageOf(raw)))
 		}
-
-		switch {
-		case resp.StatusCode == http.StatusTooManyRequests:
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests:
 			if rateLimited >= maxRateLimited {
 				return nil, fmt.Errorf("cloudflare: rate limited %d times in a row", rateLimited+1)
 			}
@@ -143,19 +150,11 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 				return nil, serr
 			}
 			continue
-		case resp.StatusCode >= 500:
-			if again, serr := retryServer(); serr != nil {
-				return nil, serr
-			} else if again {
-				continue
-			}
-			return nil, c.scrub(fmt.Errorf("cloudflare: %s %s: HTTP %d%s", method, path, resp.StatusCode, messageOf(raw)))
-		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		case http.StatusUnauthorized, http.StatusForbidden:
 			return nil, ErrTokenRejected
-		case resp.StatusCode == http.StatusNotFound:
+		case http.StatusNotFound:
 			return nil, ErrNotFound
 		}
-
 		var env envelope
 		if err := json.Unmarshal(raw, &env); err != nil {
 			return nil, fmt.Errorf("cloudflare: %s %s: HTTP %d, unreadable answer", method, path, resp.StatusCode)
@@ -165,6 +164,16 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		}
 		return &env, nil
 	}
+}
+
+func doJSON[T any](c *Client, ctx context.Context, method, path string, q url.Values, body any, what string) (out T, env *envelope, err error) {
+	if env, err = c.do(ctx, method, path, q, body); err != nil {
+		return out, nil, err
+	}
+	if err = json.Unmarshal(env.Result, &out); err != nil {
+		return out, env, fmt.Errorf("cloudflare: unreadable %s: %w", what, err)
+	}
+	return out, env, nil
 }
 
 func retryAfter(h string) time.Duration {
@@ -180,8 +189,7 @@ func firstMessage(errs []apiError, status int) string {
 	}
 	parts := make([]string, len(errs))
 	for i, e := range errs {
-		parts[i] = e.Message
-		if e.Code != 0 {
+		if parts[i] = e.Message; e.Code != 0 {
 			parts[i] += " (" + strconv.Itoa(e.Code) + ")"
 		}
 	}
@@ -203,89 +211,167 @@ func (c *Client) scrub(err error) error {
 	return errors.New(strings.ReplaceAll(err.Error(), c.token, "•••"))
 }
 
-// VerifyToken asks Cloudflare whether the token is active.
-func (c *Client) VerifyToken(ctx context.Context) error {
-	env, err := c.do(ctx, http.MethodGet, "/user/tokens/verify", nil, nil)
-	if err != nil {
-		return err
-	}
-	var r struct{ Status string }
-	if err := json.Unmarshal(env.Result, &r); err != nil || r.Status != "active" {
-		return ErrTokenRejected
-	}
-	return nil
+func wire(a A) wireA {
+	return wireA{Type: "A", A: A{Name: a.Name, Content: a.Content, TTL: 60, Comment: a.Comment}}
 }
 
-// Zones lists every zone the token can see.
-func (c *Client) Zones(ctx context.Context) ([]Zone, error) {
-	var out []Zone
+func (c *Client) VerifyToken(ctx context.Context) error {
+	r, _, err := doJSON[struct{ Status string }](c, ctx, http.MethodGet, "/user/tokens/verify", nil, nil, "token")
+	if err == nil && r.Status != "active" {
+		return ErrTokenRejected
+	}
+	return err
+}
+
+func (c *Client) Zones(ctx context.Context) (out []Zone, err error) {
 	for page := 1; ; page++ {
-		env, err := c.do(ctx, http.MethodGet, "/zones", url.Values{"per_page": {"50"}, "page": {strconv.Itoa(page)}}, nil)
+		zs, env, err := doJSON[[]Zone](c, ctx, http.MethodGet, "/zones", url.Values{"per_page": {"50"}, "page": {strconv.Itoa(page)}}, nil, "zone list")
 		if err != nil {
 			return nil, err
 		}
-		var zs []Zone
-		if err := json.Unmarshal(env.Result, &zs); err != nil {
-			return nil, fmt.Errorf("cloudflare: unreadable zone list: %w", err)
-		}
-		out = append(out, zs...)
-		if page >= env.ResultInfo.TotalPages {
+		if out = append(out, zs...); page >= env.ResultInfo.TotalPages {
 			return out, nil
 		}
 	}
 }
 
-type wireA struct {
-	Type string `json:"type"`
-	A
-}
-
-func wire(a A) wireA {
-	return wireA{Type: "A", A: A{Name: a.Name, Content: a.Content, TTL: 60, Proxied: false, Comment: a.Comment}}
-}
-
-func (c *Client) doRecord(ctx context.Context, method, path string, body any) (A, error) {
-	env, err := c.do(ctx, method, path, nil, body)
-	if err != nil {
-		return A{}, err
-	}
-	var r A
-	if err := json.Unmarshal(env.Result, &r); err != nil {
-		return A{}, fmt.Errorf("cloudflare: unreadable record: %w", err)
-	}
-	return r, nil
-}
-
-// FindA lists the A records at name.
 func (c *Client) FindA(ctx context.Context, zoneID, name string) ([]A, error) {
-	env, err := c.do(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records", url.Values{"type": {"A"}, "name": {name}}, nil)
-	if err != nil {
-		return nil, err
-	}
-	var out []A
-	if err := json.Unmarshal(env.Result, &out); err != nil {
-		return nil, fmt.Errorf("cloudflare: unreadable record list: %w", err)
-	}
-	return out, nil
+	out, _, err := doJSON[[]A](c, ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records", url.Values{"type": {"A"}, "name": {name}}, nil, "record list")
+	return out, err
 }
-
-// GetA fetches a record by id; ErrNotFound when gone.
 func (c *Client) GetA(ctx context.Context, zoneID, id string) (A, error) {
-	return c.doRecord(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records/"+id, nil)
+	r, _, err := doJSON[A](c, ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records/"+id, nil, nil, "record")
+	return r, err
 }
-
-// CreateA writes a new record (DNS-only, TTL 60).
 func (c *Client) CreateA(ctx context.Context, zoneID string, a A) (A, error) {
-	return c.doRecord(ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", wire(a))
+	r, _, err := doJSON[A](c, ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", nil, wire(a), "record")
+	return r, err
 }
-
-// UpdateA replaces record id with a (DNS-only, TTL 60).
 func (c *Client) UpdateA(ctx context.Context, zoneID, id string, a A) (A, error) {
-	return c.doRecord(ctx, http.MethodPut, "/zones/"+zoneID+"/dns_records/"+id, wire(a))
+	r, _, err := doJSON[A](c, ctx, http.MethodPut, "/zones/"+zoneID+"/dns_records/"+id, nil, wire(a), "record")
+	return r, err
 }
-
-// DeleteRecord removes record id; ErrNotFound when already gone.
 func (c *Client) DeleteRecord(ctx context.Context, zoneID, id string) error {
 	_, err := c.do(ctx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+id, nil, nil)
 	return err
+}
+
+// --- dns.Driver
+
+func NewDriver(st *settings.Store, newClient func(token string) *Client) dns.Driver {
+	if newClient == nil {
+		newClient = New
+	}
+	return &driver{st: st, newClient: newClient}
+}
+
+func wrapZoneErr(err error, zone string) error {
+	if errors.Is(err, ErrTokenRejected) {
+		return jobs.Permanent(fmt.Errorf("%w on %s", ErrTokenRejected, zone))
+	}
+	return err
+}
+
+func (d *driver) client(ctx context.Context) (*Client, error) {
+	tok, err := d.st.Get(ctx, TokenKey)
+	if err != nil || tok == "" {
+		return nil, cmp.Or(err, dns.ErrNotConfigured)
+	}
+	return d.newClient(tok), nil
+}
+
+func (d *driver) Covers(ctx context.Context, name string) (string, bool, error) {
+	v, err := d.st.Get(ctx, ZonesKey)
+	if err != nil {
+		return "", false, err
+	}
+	z, ok := dns.ZoneFor(name, dns.SplitZones(v))
+	return z, ok, nil
+}
+
+func (d *driver) Ensure(ctx context.Context, name, ip, serverName string, overwrite bool) (rec dns.Record, err error) {
+	c, err := d.client(ctx)
+	if err != nil {
+		return rec, err
+	}
+	zone, ok, err := d.Covers(ctx, name)
+	if err != nil || !ok {
+		return rec, cmp.Or(err, fmt.Errorf("%w: %s", dns.ErrNotCovered, name))
+	}
+	defer func() { err = wrapZoneErr(err, zone) }()
+	zs, err := c.Zones(ctx)
+	if err != nil {
+		return rec, err
+	}
+	var zoneID string
+	for _, z := range zs {
+		if strings.EqualFold(z.Name, zone) {
+			zoneID, zone = z.ID, z.Name
+			break
+		}
+	}
+	if zoneID == "" {
+		return rec, jobs.Permanent(fmt.Errorf("cloudflare: the token does not see the zone %s", zone))
+	}
+	mine, want := dns.Comment(serverName), A{Name: name, Content: ip, Comment: dns.Comment(serverName)}
+	rec = dns.Record{Provider: provider, ZoneID: zoneID, Zone: zone, Name: name, Type: "A", Content: ip}
+	existing, err := c.FindA(ctx, zoneID, name)
+	if err != nil {
+		return dns.Record{}, err
+	}
+	if len(existing) == 0 {
+		made, err := c.CreateA(ctx, zoneID, want)
+		rec.RecordID = made.ID
+		return rec, err
+	}
+	if len(existing) == 1 && existing[0].Comment == mine {
+		cur := existing[0]
+		rec.RecordID = cur.ID
+		if cur.Content != ip || cur.Proxied || cur.TTL != 60 {
+			_, err = c.UpdateA(ctx, zoneID, cur.ID, want)
+		}
+		return rec, err
+	}
+	if !overwrite {
+		contents := make([]string, len(existing))
+		for i, e := range existing {
+			contents[i] = e.Content
+		}
+		return dns.Record{}, &dns.ConflictError{Name: name, Content: strings.Join(contents, ", "), Comment: existing[0].Comment}
+	}
+	if _, err := c.UpdateA(ctx, zoneID, existing[0].ID, want); err != nil {
+		return dns.Record{}, err
+	}
+	for _, extra := range existing[1:] {
+		if err := c.DeleteRecord(ctx, zoneID, extra.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return dns.Record{}, err
+		}
+	}
+	rec.RecordID = existing[0].ID
+	return rec, nil
+}
+
+func (d *driver) Remove(ctx context.Context, r dns.Record, serverName, ip string) (removed bool, kept dns.Kept, err error) {
+	c, err := d.client(ctx)
+	if err != nil {
+		return false, kept, err
+	}
+	defer func() { err = wrapZoneErr(err, r.Zone) }()
+	cur, err := c.GetA(ctx, r.ZoneID, r.RecordID)
+	if errors.Is(err, ErrNotFound) {
+		return true, kept, nil
+	}
+	if err != nil {
+		return false, kept, err
+	}
+	if cur.Content != ip {
+		return false, dns.Kept{Reason: "points to " + cur.Content}, nil
+	}
+	if cur.Comment != dns.Comment(serverName) {
+		return false, dns.Kept{Reason: "comment changed"}, nil
+	}
+	if err := c.DeleteRecord(ctx, r.ZoneID, r.RecordID); err != nil && !errors.Is(err, ErrNotFound) {
+		return false, kept, err
+	}
+	return true, kept, nil
 }

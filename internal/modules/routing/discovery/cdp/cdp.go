@@ -2,6 +2,7 @@
 package cdp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,11 +44,7 @@ func New(raw string) (*Browser, error) {
 	if err != nil || u.Hostname() == "" {
 		return nil, fmt.Errorf("cdp: %q is not a URL", raw)
 	}
-	port := u.Port()
-	if port == "" {
-		port = "9222"
-	}
-	return &Browser{host: u.Hostname(), port: port, client: &http.Client{Timeout: 10 * time.Second}}, nil
+	return &Browser{host: u.Hostname(), port: cmp.Or(u.Port(), "9222"), client: &http.Client{Timeout: 10 * time.Second}}, nil
 }
 
 func (b *Browser) Peer() string { return net.JoinHostPort(b.host, b.port) }
@@ -57,31 +54,30 @@ type version struct {
 	WebSocket string `json:"webSocketDebuggerUrl"`
 }
 
-func (b *Browser) endpoint(ctx context.Context) (version, string, error) {
+func (b *Browser) endpoint(ctx context.Context) (v version, wsURL string, err error) {
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", b.host)
 	if err != nil || len(ips) == 0 {
-		return version{}, "", fmt.Errorf("cdp: resolve %s: %w", b.host, err)
+		return v, "", fmt.Errorf("cdp: resolve %s: %w", b.host, err)
 	}
 	addr := net.JoinHostPort(ips[0].Unmap().String(), b.port)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/json/version", nil)
 	if err != nil {
-		return version{}, "", err
+		return v, "", err
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return version{}, "", fmt.Errorf("cdp: %w", err)
+		return v, "", fmt.Errorf("cdp: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return version{}, "", fmt.Errorf("cdp: /json/version answered %s", resp.Status)
+		return v, "", fmt.Errorf("cdp: /json/version answered %s", resp.Status)
 	}
-	var v version
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&v); err != nil {
-		return version{}, "", fmt.Errorf("cdp: /json/version: %w", err)
+		return v, "", fmt.Errorf("cdp: /json/version: %w", err)
 	}
 	ws, err := url.Parse(v.WebSocket)
 	if v.WebSocket == "" || err != nil {
-		return version{}, "", fmt.Errorf("cdp: webSocketDebuggerUrl: %v", err)
+		return v, "", fmt.Errorf("cdp: webSocketDebuggerUrl: %v", err)
 	}
 	ws.Host = addr
 	return v, ws.String(), nil
@@ -101,10 +97,7 @@ func (b *Browser) Visit(ctx context.Context, v discovery.Visit) (discovery.Resul
 	defer cancelAlloc()
 	tab, cancel := chromedp.NewContext(alloc, chromedp.WithNewBrowserContext(func(p *target.CreateBrowserContextParams) { p.ProxyServer = v.Proxy }))
 	defer cancel()
-	timeout := v.PageTimeout
-	if timeout <= 0 {
-		timeout = discovery.PageTimeout
-	}
+	timeout := cmp.Or(v.PageTimeout, discovery.PageTimeout)
 	home, err := b.open(tab, v.URL, 0, v.MaxHosts, timeout)
 	if err != nil {
 		return discovery.Result{}, err
@@ -162,10 +155,11 @@ func combine(pages []loaded, maxHosts int) discovery.Result {
 func (b *Browser) open(tab context.Context, u string, n, maxHosts int, timeout time.Duration) (loaded, error) {
 	rec := newRecorder(maxHosts, n)
 	rec.listen(tab)
-	if _, err := chromedp.Call(tab, network.Enable, network.EnableParams{}); err != nil {
-		return loaded{}, fmt.Errorf("cdp: open a tab: %w", err)
+	_, err := chromedp.Call(tab, network.Enable, network.EnableParams{})
+	if err == nil {
+		_, err = chromedp.Call(tab, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{Width: 1280, Height: 800, DeviceScaleFactor: 1})
 	}
-	if _, err := chromedp.Call(tab, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{Width: 1280, Height: 800, DeviceScaleFactor: 1}); err != nil {
+	if err != nil {
 		return loaded{}, fmt.Errorf("cdp: open a tab: %w", err)
 	}
 	pg, title, links, err := b.page(tab, u, timeout, rec)
@@ -176,8 +170,7 @@ func (b *Browser) open(tab context.Context, u string, n, maxHosts int, timeout t
 	return loaded{page: pg, title: title, links: links, reqs: reqs, capped: capped}, nil
 }
 
-func sameSiteLinks(links []string, home, site string, n int) []string {
-	var out []string
+func sameSiteLinks(links []string, home, site string, n int) (out []string) {
 	base, _, _ := strings.Cut(home, "#")
 	for _, l := range links {
 		if len(out) >= n {
@@ -263,6 +256,8 @@ func newRecorder(maxHosts, page int) *recorder {
 	}
 }
 
+func (r *recorder) lock(fn func()) { r.mu.Lock(); defer r.mu.Unlock(); fn() }
+
 func (r *recorder) requestWillBeSent(e network.EventRequestWillBeSent) {
 	if e.RedirectResponse != nil {
 		if i, ok := r.byID[e.RequestID]; ok {
@@ -289,23 +284,17 @@ func (r *recorder) listen(tab context.Context) {
 		}
 		r.last = time.Now()
 	})
-	on(tab, r, network.WebSocketCreated, func(e network.EventWebSocketCreated) {
-		r.add(e.RequestID, e.URL, "WebSocket")
-		r.last = time.Now()
-	})
+	on(tab, r, network.WebSocketCreated, func(e network.EventWebSocketCreated) { r.add(e.RequestID, e.URL, "WebSocket"); r.last = time.Now() })
 	on(tab, r, network.WebSocketFrameError, func(e network.EventWebSocketFrameError) { r.failed[e.RequestID] = e.ErrorMessage })
 }
 
 func on[E any](tab context.Context, r *recorder, ev cdp.Event[E], f func(E)) {
-	events := chromedp.Events(tab, ev)
 	go func() {
-		for e, err := range events {
+		for e, err := range chromedp.Events(tab, ev) {
 			if err != nil {
 				return
 			}
-			r.mu.Lock()
-			f(e)
-			r.mu.Unlock()
+			r.lock(func() { f(e) })
 		}
 	}()
 }
@@ -328,13 +317,10 @@ func (r *recorder) add(id network.RequestID, rawURL, typ string) {
 }
 
 func (r *recorder) waitIdle(ctx context.Context) {
-	r.mu.Lock()
-	r.last = time.Now()
-	r.mu.Unlock()
+	r.lock(func() { r.last = time.Now() })
 	for deadline := time.Now().Add(idleAtMost); time.Now().Before(deadline) && ctx.Err() == nil; {
-		r.mu.Lock()
-		idle := time.Since(r.last) >= idleFor
-		r.mu.Unlock()
+		var idle bool
+		r.lock(func() { idle = time.Since(r.last) >= idleFor })
 		if idle {
 			return
 		}
@@ -345,30 +331,26 @@ func (r *recorder) waitIdle(ctx context.Context) {
 	}
 }
 
-func (r *recorder) status(loader network.RequestID) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	i, ok := r.byID[loader]
-	if !ok {
-		return 0
-	}
-	if st, ok := r.final[loader]; ok {
-		return st
-	}
-	return r.reqs[i].Status
+func (r *recorder) status(loader network.RequestID) (st int) {
+	r.lock(func() {
+		if i, ok := r.byID[loader]; ok {
+			st = cmp.Or(r.final[loader], r.reqs[i].Status)
+		}
+	})
+	return st
 }
 
-func (r *recorder) result() ([]discovery.Request, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	reqs := slices.Clone(r.reqs)
-	for id, i := range r.byID {
-		if st, ok := r.final[id]; ok {
-			reqs[i].Status = st
+func (r *recorder) result() (reqs []discovery.Request, capped bool) {
+	r.lock(func() {
+		reqs, capped = slices.Clone(r.reqs), r.capped
+		for id, i := range r.byID {
+			if st, ok := r.final[id]; ok {
+				reqs[i].Status = st
+			}
+			if f, ok := r.failed[id]; ok {
+				reqs[i].Failed = f
+			}
 		}
-		if f, ok := r.failed[id]; ok {
-			reqs[i].Failed = f
-		}
-	}
-	return reqs, r.capped
+	})
+	return reqs, capped
 }

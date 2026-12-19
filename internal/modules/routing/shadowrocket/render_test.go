@@ -9,6 +9,7 @@ import (
 
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
 	"github.com/tikhonp/proxier/internal/modules/routing/own"
+	"github.com/tikhonp/proxier/internal/modules/routing/routingtest"
 	"github.com/tikhonp/proxier/internal/modules/routing/shadowrocket"
 	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
 )
@@ -40,51 +41,36 @@ func TestRenderValidateAndRules(t *testing.T) {
 		{"crlf preserved", "[General]\r\nx = 1\r\n\r\n[Rule]\r\nRULE-SET,https://example.com/a.list,REJECT\r\nFINAL,DIRECT\r\n",
 			"[General]\r\nx = 1\r\n\r\n[Rule]\r\nRULE-SET,https://example.com/a.list,REJECT\r\n" + strings.ReplaceAll(ours, "\n", "\r\n") + "FINAL,DIRECT\r\n"},
 	} {
-		if out, err := shadowrocket.Render([]byte(tc.base), "Main", blocks, "PROXY", at); err != nil || string(out) != tc.want {
-			t.Errorf("%s: err=%v\ngot:\n%q\nwant:\n%q", tc.name, err, string(out), tc.want)
-		}
+		out, err := shadowrocket.Render([]byte(tc.base), "Main", blocks, "PROXY", at)
+		routingtest.Check(t, err == nil && string(out) == tc.want, "%s: err=%v\ngot:\n%q\nwant:\n%q", tc.name, err, string(out), tc.want)
 	}
 	for _, bad := range []string{"", "[General]\nx = 1\n", "[Rules]\n", "# [Rule]\n", "RULE-SET,x,REJECT\n"} {
-		if _, err := shadowrocket.Render([]byte(bad), "Main", blocks, "PROXY", at); !errors.Is(err, shadowrocket.ErrNoRule) {
-			t.Errorf("%q render: %v", bad, err)
-		}
-		if err := shadowrocket.Validate([]byte(bad)); !errors.Is(err, shadowrocket.ErrNoRule) {
-			t.Errorf("%q validate: %v", bad, err)
-		}
+		_, rerr := shadowrocket.Render([]byte(bad), "Main", blocks, "PROXY", at)
+		routingtest.Check(t, errors.Is(rerr, shadowrocket.ErrNoRule) && errors.Is(shadowrocket.Validate([]byte(bad)), shadowrocket.ErrNoRule), "%q: render=%v", bad, rerr)
 	}
-	if err := shadowrocket.Validate([]byte("  [RULE]  \n")); err != nil {
-		t.Errorf("[RULE] spaces: %v", err)
-	}
-	if err := shadowrocket.Validate([]byte("[Rule]\n" + strings.Repeat("#", shadowrocket.MaxBase))); !errors.Is(err, shadowrocket.ErrTooBig) {
-		t.Errorf("too big: %v", err)
-	}
-	if err := shadowrocket.Validate([]byte("[Rule]\n\xff\n")); !errors.Is(err, shadowrocket.ErrNotUTF8) {
-		t.Errorf("not utf8: %v", err)
-	}
+	routingtest.Check(t, shadowrocket.Validate([]byte("  [RULE]  \n")) == nil, "[RULE] spaces")
+	routingtest.Check(t, errors.Is(shadowrocket.Validate([]byte("[Rule]\n"+strings.Repeat("#", shadowrocket.MaxBase))), shadowrocket.ErrTooBig), "too big")
+	routingtest.Check(t, errors.Is(shadowrocket.Validate([]byte("[Rule]\n\xff\n")), shadowrocket.ErrNotUTF8), "not utf8")
 	out, err := shadowrocket.Render([]byte("[Rule]\nFINAL,DIRECT\n"), "Parents", blocks, "Proxy-Group-A", at.In(time.FixedZone("MSK", 3*3600)))
-	if err != nil || !strings.Contains(string(out), "# Services from routing list \"Parents\", by Proxier (2026-10-05 04:12 UTC)\n") || strings.Count(string(out), ",Proxy-Group-A") != 4 {
-		t.Fatalf("custom policy: %v\n%s", err, out)
-	}
+	routingtest.Check(t, err == nil && strings.Contains(string(out), "# Services from routing list \"Parents\", by Proxier (2026-10-05 04:12 UTC)\n") && strings.Count(string(out), ",Proxy-Group-A") == 4, "custom policy: %v\n%s", err, out)
 
-	view := func(ms ...own.Member) lists.View { return lists.View{Result: own.Compute(ms, nil, nil)} }
 	m := func(id int64, tag string, suffix, exact []string) own.Member {
 		return own.Member{ServiceID: id, Tag: tag, Set: snapshot.New(suffix, exact, nil)}
 	}
-	if got := shadowrocket.Rules(view(m(1, "anthropic", []string{"anthropic.com"}, nil), m(2, "mine", nil, []string{"console.anthropic.com"}))); !reflect.DeepEqual(got, []shadowrocket.Block{{Tag: "anthropic", Rules: []shadowrocket.Rule{{Name: "anthropic.com"}}}}) {
-		t.Errorf("cross-service cover: %+v", got)
+	rules := func(ms ...own.Member) []shadowrocket.Block {
+		return shadowrocket.Rules(lists.View{Result: own.Compute(ms, nil, nil)})
 	}
-	got := shadowrocket.Rules(view(
+	routingtest.Check(t, reflect.DeepEqual(rules(m(1, "anthropic", []string{"anthropic.com"}, nil), m(2, "mine", nil, []string{"console.anthropic.com"})),
+		[]shadowrocket.Block{{Tag: "anthropic", Rules: []shadowrocket.Rule{{Name: "anthropic.com"}}}}), "cross-service cover")
+	got := rules(
 		m(1, "google", []string{"youtube.com", "google.com"}, []string{"z.example.org", "a.example.net"}),
 		m(2, "youtube", []string{"youtube.com", "ytimg.com"}, nil),
-	))
+	)
 	want := []shadowrocket.Block{
 		{Tag: "google", Rules: []shadowrocket.Rule{{Name: "google.com"}, {Name: "youtube.com"}, {Name: "a.example.net", Exact: true}, {Name: "z.example.org", Exact: true}}},
 		{Tag: "youtube", Rules: []shadowrocket.Rule{{Name: "ytimg.com"}}},
 	}
-	if !reflect.DeepEqual(got, want) || shadowrocket.Count(got) != 5 {
-		t.Errorf("shared: %+v count=%d", got, shadowrocket.Count(got))
-	}
-	if got := shadowrocket.Rules(view(m(1, "google", []string{"google.com", "mail.google.com"}, []string{"google.com", "api.google.com", "other.org"}))); !reflect.DeepEqual(got, []shadowrocket.Block{{Tag: "google", Rules: []shadowrocket.Rule{{Name: "google.com"}, {Name: "other.org", Exact: true}}}}) {
-		t.Errorf("within-service cover: %+v", got)
-	}
+	routingtest.Check(t, reflect.DeepEqual(got, want) && shadowrocket.Count(got) == 5, "shared: %+v count=%d", got, shadowrocket.Count(got))
+	routingtest.Check(t, reflect.DeepEqual(rules(m(1, "google", []string{"google.com", "mail.google.com"}, []string{"google.com", "api.google.com", "other.org"})),
+		[]shadowrocket.Block{{Tag: "google", Rules: []shadowrocket.Rule{{Name: "google.com"}, {Name: "other.org", Exact: true}}}}), "within-service cover")
 }

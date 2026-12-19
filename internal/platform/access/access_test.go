@@ -6,21 +6,22 @@ import (
 	"testing"
 )
 
-func TestParseAndGrantLadder(t *testing.T) {
+func check(t *testing.T, ok bool, msg string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(msg, args...)
+	}
+}
+
+func TestAccessGrantsPresetsAndScopes(t *testing.T) {
 	for _, a := range []string{"every_member", ""} {
-		if _, err := ParseArea(a); !errors.Is(err, ErrInvalid) {
-			t.Errorf("ParseArea(%q) = %v", a, err)
-		}
+		_, err := ParseArea(a)
+		check(t, errors.Is(err, ErrInvalid), "ParseArea(%q) = %v", a, err)
 	}
-	if _, err := ParseLevel(Servers, "own"); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("servers own: %v", err)
-	}
-	if _, err := ParseLevel(Activity, "manage"); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("activity manage: %v", err)
-	}
-	if l, err := ParseLevel(Routing, "view_all"); err != nil || l != LevelViewAll {
-		t.Fatalf("routing view_all: %v %v", l, err)
-	}
+	_, e1 := ParseLevel(Servers, "own")
+	_, e2 := ParseLevel(Activity, "manage")
+	l, e3 := ParseLevel(Routing, "view_all")
+	check(t, errors.Is(e1, ErrInvalid) && errors.Is(e2, ErrInvalid) && e3 == nil && l == LevelViewAll, "ParseLevel")
 
 	g := Grant{}.With(Subscriptions, LevelViewAll).With(Servers, LevelView)
 	for _, c := range []struct {
@@ -32,77 +33,38 @@ func TestParseAndGrantLadder(t *testing.T) {
 		{Servers, LevelView, true}, {Servers, LevelManage, false}, {Servers, LevelOwn, false},
 		{Routing, LevelOwn, false}, {Settings, LevelManage, false}, {EveryMember, LevelNone, true}, {Area("nope"), LevelNone, false},
 	} {
-		if got := g.Can(c.area, c.min); got != c.want {
-			t.Errorf("Can(%s, %s) = %v, want %v", c.area, c.min, got, c.want)
-		}
+		check(t, g.Can(c.area, c.min) == c.want, "Can(%s,%s)", c.area, c.min)
 	}
-	if (Grant{}).Level(Servers) != LevelNone || (Grant{}).With(Settings, LevelNone) != (Grant{}) ||
-		PresetOf(PresetViewer.Grant().With(Settings, LevelNone)) != PresetViewer {
-		t.Fatal("zero/none grant equality failed")
-	}
+	check(t, (Grant{}).Level(Servers) == LevelNone && (Grant{}).With(Settings, LevelNone) == (Grant{}) && PresetOf(PresetViewer.Grant().With(Settings, LevelNone)) == PresetViewer, "zero/none")
 
-	defer func() {
-		if recover() == nil {
-			t.Fatal("With did not panic on invalid level")
-		}
-	}()
-	_ = Grant{}.With(Settings, LevelView)
-}
-
-func TestPresetsOverreachChangesAndWithin(t *testing.T) {
 	owner, op, viewer := PresetOwner.Grant(), PresetOperator.Grant(), PresetViewer.Grant()
 	for _, a := range Areas() {
-		if owner.Level(a) != a.Top() {
-			t.Errorf("owner %s = %s", a, owner.Level(a))
-		}
+		check(t, owner.Level(a) == a.Top(), "owner %s", a)
 	}
-	if op.Level(Settings) != LevelNone || op.Level(Servers) != LevelManage || op.Level(Routing) != LevelManageAll ||
-		viewer.String() != "servers=view,subscriptions=view_all,routing=view_all,routerscripts=view_all,activity=all,settings=none" ||
-		PresetOf(op) != PresetOperator || PresetOf(op.With(Servers, LevelView)) != "" {
-		t.Fatalf("presets: op=%s viewer=%s", op, viewer)
-	}
-
-	editor := Grant{}.With(Servers, LevelView).With(Settings, LevelManage)
-	from := Grant{}.With(Servers, LevelManage)
-	if len(Overreach(editor, from, from.With(Settings, LevelManage))) != 0 ||
-		len(Overreach(editor, from, from.With(Servers, LevelView))) != 0 ||
-		!slices.Equal(Overreach(editor, Grant{}, Grant{}.With(Servers, LevelView).With(Routing, LevelOwn)), []Area{Routing}) {
-		t.Fatal("Overreach mismatch")
-	}
-	if got := Changes(viewer, viewer.With(Servers, LevelManage).With(Activity, LevelOwn)); !slices.Equal(got, []string{"servers: view → manage", "activity: all → own"}) {
-		t.Fatalf("Changes = %v", got)
-	}
-	if got := viewer.Within(Grant{}.With(Servers, LevelView).With(Subscriptions, LevelManageAll)); got != (Grant{}.With(Servers, LevelView).With(Subscriptions, LevelViewAll)) {
-		t.Fatalf("Within = %s", got)
-	}
+	editor, from := Grant{}.With(Servers, LevelView).With(Settings, LevelManage), Grant{}.With(Servers, LevelManage)
+	check(t, op.Level(Settings) == LevelNone && op.Level(Servers) == LevelManage && op.Level(Routing) == LevelManageAll &&
+		viewer.String() == "servers=view,subscriptions=view_all,routing=view_all,routerscripts=view_all,activity=all,settings=none" &&
+		PresetOf(op) == PresetOperator && PresetOf(op.With(Servers, LevelView)) == "" &&
+		len(Overreach(editor, from, from.With(Settings, LevelManage))) == 0 && len(Overreach(editor, from, from.With(Servers, LevelView))) == 0 &&
+		slices.Equal(Overreach(editor, Grant{}, Grant{}.With(Servers, LevelView).With(Routing, LevelOwn)), []Area{Routing}) &&
+		slices.Equal(Changes(viewer, viewer.With(Servers, LevelManage).With(Activity, LevelOwn)), []string{"servers: view → manage", "activity: all → own"}) &&
+		viewer.Within(Grant{}.With(Servers, LevelView).With(Subscriptions, LevelManageAll)) == Grant{}.With(Servers, LevelView).With(Subscriptions, LevelViewAll), "presets/overreach/within")
 	for m, want := range map[string]Area{"servers": Servers, "routerscripts": RouterScripts, "platform": Settings} {
-		if AreaOfModule(m) != want {
-			t.Errorf("AreaOfModule(%s) = %s", m, AreaOfModule(m))
-		}
+		check(t, AreaOfModule(m) == want, "AreaOfModule(%s)", m)
 	}
-}
 
-func TestScopesAndSQLValue(t *testing.T) {
 	const me, other = 7, 9
 	for _, c := range []struct {
 		level                  Level
 		readsOther, writeOther bool
-	}{
-		{LevelOwn, false, false}, {LevelViewAll, true, false}, {LevelManageAll, true, true},
-	} {
+	}{{LevelOwn, false, false}, {LevelViewAll, true, false}, {LevelManageAll, true, true}} {
 		s := (Who{Member: me, Grant: Grant{}.With(Routing, c.level)}).Scope(Routing)
 		w := s.Writable()
-		if !s.Reads(me) || !s.Writes(me) || s.Reads(other) != c.readsOther || s.Writes(other) != c.writeOther ||
-			!w.Reads(me) || w.Reads(other) != c.writeOther {
-			t.Errorf("%s: scope mismatch", c.level)
-		}
+		check(t, s.Reads(me) && s.Writes(me) && s.Reads(other) == c.readsOther && s.Writes(other) == c.writeOther && w.Reads(me) && w.Reads(other) == c.writeOther, "%s scope", c.level)
 	}
-	if s := (Who{Member: me, Grant: PresetViewer.Grant()}).Scope(Subscriptions); !s.Reads(other) || s.Writes(other) {
-		t.Error("viewer subscriptions scope")
-	}
-	if (Who{Member: me}).Scope(Servers) != All || (Who{Member: me, Grant: Grant{}.With(Activity, LevelOwn)}).Scope(Activity).Reads(other) {
-		t.Error("servers/activity scope")
-	}
+	vs := (Who{Member: me, Grant: PresetViewer.Grant()}).Scope(Subscriptions)
+	check(t, vs.Reads(other) && !vs.Writes(other) && (Who{Member: me}).Scope(Servers) == All &&
+		!(Who{Member: me, Grant: Grant{}.With(Activity, LevelOwn)}).Scope(Activity).Reads(other) && !(Scope{}).Reads(0) && !(Scope{}).Writes(0), "scopes")
 	for _, c := range []struct {
 		s    Scope
 		want int64
@@ -111,11 +73,10 @@ func TestScopesAndSQLValue(t *testing.T) {
 		{Who{Member: 7, Grant: Grant{}.With(Routing, LevelViewAll)}.Scope(Routing), 0},
 		{Who{Member: 7, Grant: Grant{}.With(Routing, LevelViewAll)}.Scope(Routing).Writable(), 7},
 	} {
-		if v, err := c.s.Value(); err != nil || v != c.want {
-			t.Errorf("%s: %v %v, want %d", c.s, v, err, c.want)
-		}
+		v, err := c.s.Value()
+		check(t, err == nil && v == c.want, "%s: %v %v", c.s, v, err)
 	}
-	if (Scope{}).Reads(0) || (Scope{}).Writes(0) {
-		t.Error("zero Scope reaches member 0")
-	}
+
+	defer func() { check(t, recover() != nil, "With did not panic") }()
+	_ = Grant{}.With(Settings, LevelView)
 }

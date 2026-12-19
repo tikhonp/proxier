@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// Sent is a sendMessage or editMessageText call accepted by Fake.
 type Sent struct {
 	ChatID, Text, ParseMode string
 	PreviewsOff             bool
@@ -21,36 +21,29 @@ type Sent struct {
 	Edit                    bool
 	At                      time.Time
 }
-
-// Failure scripts an API error response.
 type Failure struct {
-	Code        int
-	Description string
-	RetryAfter  int
+	Code, RetryAfter int
+	Description      string
+}
+type rawUpdate struct {
+	id  int64
+	raw string
 }
 
-// Fake is an in-process Telegram Bot API for tests.
 type Fake struct {
-	Now func() time.Time
-	Bot User
-
-	token string
-	srv   *httptest.Server
-
-	mu      sync.Mutex
-	updates []struct {
-		id  int64
-		raw string
-	}
-	lastID   int64
-	messages int64
-	sent     []Sent
-	answers  []string
-	commands map[string][]BotCommand
-	failures []Failure
-	blocked  map[string]bool
-	down     bool
-	calls    []string
+	Now              func() time.Time
+	Bot              User
+	token            string
+	srv              *httptest.Server
+	mu               sync.Mutex
+	updates          []rawUpdate
+	lastID, messages int64
+	sent             []Sent
+	answers, calls   []string
+	commands         map[string][]BotCommand
+	failures         []Failure
+	blocked          map[string]bool
+	down             bool
 }
 
 func NewFake(t testing.TB, token string) *Fake {
@@ -64,8 +57,21 @@ func NewFake(t testing.TB, token string) *Fake {
 	return f
 }
 
-func (f *Fake) URL() string    { return f.srv.URL }
-func (f *Fake) lock(fn func()) { f.mu.Lock(); defer f.mu.Unlock(); fn() }
+func (f *Fake) URL() string       { return f.srv.URL }
+func (f *Fake) lock(fn func())    { f.mu.Lock(); defer f.mu.Unlock(); fn() }
+func (f *Fake) Pending() int      { f.mu.Lock(); defer f.mu.Unlock(); return len(f.updates) }
+func (f *Fake) Answers() []string { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.answers) }
+func (f *Fake) Commands(l string) []BotCommand {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.commands[l]
+}
+func (f *Fake) Sent() []Sent           { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.sent) }
+func (f *Fake) Calls() []string        { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.calls) }
+func (f *Fake) FailNext(fs ...Failure) { f.lock(func() { f.failures = append(f.failures, fs...) }) }
+func (f *Fake) Block(chatID string)    { f.lock(func() { f.blocked[chatID] = true }) }
+func (f *Fake) Unblock(chatID string)  { f.lock(func() { delete(f.blocked, chatID) }) }
+func (f *Fake) SetDown(down bool)      { f.lock(func() { f.down = down }) }
 
 func (f *Fake) AddUpdate(raw string) {
 	var u struct {
@@ -74,13 +80,7 @@ func (f *Fake) AddUpdate(raw string) {
 	if err := json.Unmarshal([]byte(raw), &u); err != nil {
 		panic(err)
 	}
-	f.lock(func() {
-		f.updates = append(f.updates, struct {
-			id  int64
-			raw string
-		}{u.ID, raw})
-		f.lastID = max(f.lastID, u.ID)
-	})
+	f.lock(func() { f.updates, f.lastID = append(f.updates, rawUpdate{u.ID, raw}), max(f.lastID, u.ID) })
 }
 
 func (f *Fake) nextUpdate(body map[string]any) {
@@ -88,65 +88,34 @@ func (f *Fake) nextUpdate(body map[string]any) {
 		f.lastID++
 		body["update_id"] = f.lastID
 		raw, _ := json.Marshal(body)
-		f.updates = append(f.updates, struct {
-			id  int64
-			raw string
-		}{f.lastID, string(raw)})
+		f.updates = append(f.updates, rawUpdate{f.lastID, string(raw)})
 	})
 }
-
+func fakeFrom(id int64, lang string) map[string]any {
+	m := map[string]any{"id": id, "is_bot": false, "first_name": "User"}
+	if lang != "" {
+		m["language_code"] = lang
+	}
+	return m
+}
 func (f *Fake) Message(chatID int64, lang, text string) {
-	f.nextUpdate(map[string]any{"message": map[string]any{
-		"message_id": 1, "text": text,
-		"chat": map[string]any{"id": chatID, "type": "private", "first_name": "User"},
-		"from": map[string]any{"id": chatID, "is_bot": false, "first_name": "User", "language_code": lang},
-	}})
+	f.nextUpdate(map[string]any{"message": map[string]any{"message_id": 1, "text": text, "chat": map[string]any{"id": chatID, "type": "private", "first_name": "User"}, "from": fakeFrom(chatID, lang)}})
 }
-
 func (f *Fake) GroupMessage(chatID, from int64, text string) {
-	f.nextUpdate(map[string]any{"message": map[string]any{
-		"message_id": 1, "text": text,
-		"chat": map[string]any{"id": chatID, "type": "group", "title": "Group"},
-		"from": map[string]any{"id": from, "is_bot": false, "first_name": "User"},
-	}})
+	f.nextUpdate(map[string]any{"message": map[string]any{"message_id": 1, "text": text, "chat": map[string]any{"id": chatID, "type": "group", "title": "Group"}, "from": fakeFrom(from, "")}})
 }
-
 func (f *Fake) Tap(chatID, messageID int64, data string) {
 	f.nextUpdate(map[string]any{"callback_query": map[string]any{
-		"id": fmt.Sprintf("cb-%d-%s", messageID, data), "data": data,
-		"from":    map[string]any{"id": chatID, "is_bot": false, "first_name": "User"},
+		"id": fmt.Sprintf("cb-%d-%s", messageID, data), "data": data, "from": fakeFrom(chatID, ""),
 		"message": map[string]any{"message_id": messageID, "chat": map[string]any{"id": chatID, "type": "private"}},
 	}})
 }
-
-func (f *Fake) Pending() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.updates) }
-func (f *Fake) Answers() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.answers...)
-}
-func (f *Fake) Commands(lang string) []BotCommand {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.commands[lang]
-}
-func (f *Fake) Sent() []Sent { f.mu.Lock(); defer f.mu.Unlock(); return append([]Sent(nil), f.sent...) }
-func (f *Fake) Calls() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.calls...)
-}
-func (f *Fake) FailNext(fs ...Failure) { f.lock(func() { f.failures = append(f.failures, fs...) }) }
-func (f *Fake) Block(chatID string)    { f.lock(func() { f.blocked[chatID] = true }) }
-func (f *Fake) Unblock(chatID string)  { f.lock(func() { delete(f.blocked, chatID) }) }
-func (f *Fake) SetDown(down bool)      { f.lock(func() { f.down = down }) }
 
 func answer(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
 }
-
 func refuse(w http.ResponseWriter, code int, desc string, retryAfter int) {
 	b := map[string]any{"ok": false, "error_code": code, "description": desc}
 	if retryAfter > 0 {
@@ -169,19 +138,31 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
 		return
 	}
+	var p struct {
+		Offset      int64        `json:"offset"`
+		ChatID      string       `json:"chat_id"`
+		MessageID   int64        `json:"message_id"`
+		Text        string       `json:"text"`
+		ParseMode   string       `json:"parse_mode"`
+		Commands    []BotCommand `json:"commands"`
+		Lang        string       `json:"language_code"`
+		LinkPreview struct {
+			Off bool `json:"is_disabled"`
+		} `json:"link_preview_options"`
+		Markup struct {
+			Keyboard [][]Button `json:"inline_keyboard"`
+		} `json:"reply_markup"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil && (method == "sendMessage" || method == "editMessageText") {
+		refuse(w, http.StatusBadRequest, "Bad Request: can't parse JSON", 0)
+		return
+	}
+	okRes := func(res any) { answer(w, 200, map[string]any{"ok": true, "result": res}) }
 	switch method {
 	case "getMe":
-		answer(w, 200, map[string]any{"ok": true, "result": map[string]any{
-			"id": f.Bot.ID, "is_bot": true, "username": f.Bot.Username, "first_name": f.Bot.FirstName}})
+		okRes(map[string]any{"id": f.Bot.ID, "is_bot": true, "username": f.Bot.Username, "first_name": f.Bot.FirstName})
 	case "getUpdates":
-		var p struct {
-			Offset int64 `json:"offset"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&p)
-		var left []struct {
-			id  int64
-			raw string
-		}
+		var left []rawUpdate
 		var raws []string
 		for _, u := range f.updates {
 			if u.id >= p.Offset {
@@ -189,39 +170,14 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.updates = left
-		answer(w, 200, map[string]any{"ok": true, "result": json.RawMessage("[" + strings.Join(raws, ",") + "]")})
+		okRes(json.RawMessage("[" + strings.Join(raws, ",") + "]"))
 	case "answerCallbackQuery":
-		var p struct {
-			Text string `json:"text"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&p)
 		f.answers = append(f.answers, p.Text)
-		answer(w, 200, map[string]any{"ok": true, "result": true})
+		okRes(true)
 	case "setMyCommands":
-		var p struct {
-			Commands []BotCommand `json:"commands"`
-			Lang     string       `json:"language_code"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&p)
 		f.commands[p.Lang] = p.Commands
-		answer(w, 200, map[string]any{"ok": true, "result": true})
+		okRes(true)
 	case "sendMessage", "editMessageText":
-		var p struct {
-			ChatID      string `json:"chat_id"`
-			MessageID   int64  `json:"message_id"`
-			Text        string `json:"text"`
-			ParseMode   string `json:"parse_mode"`
-			LinkPreview struct {
-				Off bool `json:"is_disabled"`
-			} `json:"link_preview_options"`
-			Markup struct {
-				Keyboard [][]Button `json:"inline_keyboard"`
-			} `json:"reply_markup"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			refuse(w, http.StatusBadRequest, "Bad Request: can't parse JSON", 0)
-			return
-		}
 		if len(f.failures) > 0 {
 			fl := f.failures[0]
 			f.failures = f.failures[1:]
@@ -243,7 +199,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			s.MessageID = f.messages
 		}
 		f.sent = append(f.sent, s)
-		answer(w, 200, map[string]any{"ok": true, "result": map[string]any{"message_id": s.MessageID}})
+		okRes(map[string]any{"message_id": s.MessageID})
 	default:
 		refuse(w, http.StatusNotFound, fmt.Sprintf("Not Found: method %s", method), 0)
 	}

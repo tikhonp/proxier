@@ -2,6 +2,7 @@
 package selector
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -41,21 +42,18 @@ type Selector struct {
 }
 
 func Parse(s string) (Selector, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
+	if s = strings.TrimSpace(s); s == "" {
 		return Selector{}, ErrEmpty
 	}
-	if m := namedURL.FindStringSubmatch(s); m != nil {
-		if err := checkURL(m[2]); err != nil {
-			return Selector{}, err
+	if m := namedURL.FindStringSubmatch(s); m != nil || strings.Contains(s, "://") {
+		raw, tag := s, ""
+		if m != nil {
+			raw, tag = m[2], strings.ToLower(m[1])
 		}
-		return Selector{Source: URL, URL: m[2], NamedTag: strings.ToLower(m[1])}, nil
-	}
-	if strings.Contains(s, "://") {
-		if err := checkURL(s); err != nil {
-			return Selector{}, err
+		if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return Selector{}, ErrBadURL
 		}
-		return Selector{Source: URL, URL: s}, nil
+		return Selector{Source: URL, URL: raw, NamedTag: tag}, nil
 	}
 	prefix, rest, found := strings.Cut(s, ":")
 	if !found {
@@ -87,14 +85,6 @@ func named(src Source, portal, name string) (Selector, error) {
 		return Selector{}, ErrBadName
 	}
 	return Selector{Source: src, Name: name, Portal: portal}, nil
-}
-
-func checkURL(s string) error {
-	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return ErrBadURL
-	}
-	return nil
 }
 
 func (s Selector) String() string {
@@ -135,9 +125,7 @@ func (s Selector) Tag() (string, error) {
 	case V2fly, Iplist:
 		t = s.Name
 	case URL:
-		if t = s.NamedTag; t == "" {
-			t = urlTag(s.URL)
-		}
+		t = cmp.Or(s.NamedTag, urlTag(s.URL))
 	default:
 		return "", ErrBadTag
 	}
@@ -149,11 +137,8 @@ func urlTag(raw string) string {
 	if err != nil {
 		return ""
 	}
-	q := u.Query()
-	for _, k := range []string{"site", "group"} {
-		if v := q.Get(k); v != "" {
-			return strings.ToLower(v)
-		}
+	if v := cmp.Or(u.Query().Get("site"), u.Query().Get("group")); v != "" {
+		return strings.ToLower(v)
 	}
 	p := strings.TrimRight(u.EscapedPath(), "/")
 	if p == "" {
@@ -178,13 +163,13 @@ func Slug(name string) string {
 			}
 			b.WriteRune(r)
 			dash = false
-			continue
+		} else {
+			dash = true
 		}
-		dash = true
 	}
-	s := b.String()
-	if len(s) > 63 {
-		s = strings.TrimRight(s[:63], "-")
+	if s := b.String(); len(s) > 63 {
+		return strings.TrimRight(s[:63], "-")
+	} else {
+		return s
 	}
-	return s
 }

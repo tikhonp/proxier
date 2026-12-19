@@ -11,20 +11,18 @@ import (
 
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/output"
+	"github.com/tikhonp/proxier/internal/modules/subscriptions/substest"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
 var (
 	now       = time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
 	moscow, _ = time.LoadLocation("Europe/Moscow")
+	cat       = func() *i18n.Catalog { c := i18n.NewCatalog(); _ = c.Add("subscriptions", output.Messages); return c }()
+	chk       = substest.Check
 )
 
-func chk(t *testing.T, ok bool, format string, a ...any) {
-	t.Helper()
-	if !ok {
-		t.Errorf(format, a...)
-	}
-}
 func ep(name, key, display string, id int64) endpoint.Endpoint {
 	host := name + ".hosts.proxier.test"
 	return endpoint.Endpoint{
@@ -35,51 +33,35 @@ func ep(name, key, display string, id int64) endpoint.Endpoint {
 func srv(id int64, name, display string) output.Server {
 	return output.Server{ID: id, Name: name, Health: "healthy", HealthSince: now.Add(-time.Hour), Endpoints: []endpoint.Endpoint{ep(name, "main", display, id)}}
 }
-func nl1() output.Server { return srv(1, "nl-1", "🇳🇱 Netherlands 1") }
-func de1() output.Server { return srv(2, "de-1", "🇩🇪 Germany 1") }
-func loc(lang i18n.Lang) *i18n.Localizer {
-	c := i18n.NewCatalog()
-	_ = c.Add("subscriptions", output.Messages)
-	return c.Localizer(lang, moscow)
-}
 func req(servers ...output.Server) output.Request {
 	return output.Request{Link: output.Link{State: "active"}, Title: "Family", UpdateHours: 12, Format: "uri-plain", Servers: servers, Contact: "@example_admin", Now: now}
 }
 func build(t *testing.T, r output.Request) output.Response {
-	t.Helper()
-	resp, err := output.Build(loc(i18n.EN), r)
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp, err := output.Build(cat.Localizer(i18n.EN, moscow), r)
+	sitetest.Must(t, err)
 	return resp
 }
 
 func TestBuildFormatsHeadersStubsAndEscape(t *testing.T) {
-	resp := build(t, req(nl1(), de1()))
-	chk(t, resp.Outcome == output.OK && len(resp.Lines) == 2 && string(resp.Body) == resp.Lines[0]+"\n"+resp.Lines[1]+"\n" && len(resp.Served) == 2 && len(resp.Hidden) == 0 && !resp.AllHidden, "build: %+v", resp)
-	for i, suf := range []string{"#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands%201", "#%F0%9F%87%A9%F0%9F%87%AA%20Germany%201"} {
-		chk(t, strings.HasPrefix(resp.Lines[i], "vless://") && strings.HasSuffix(resp.Lines[i], suf), "line %d: %s", i, resp.Lines[i])
-	}
-	_, err := output.Build(loc(i18n.EN), output.Request{Format: "mihomo"})
-	chk(t, err == output.ErrBadFormat, "unknown format: %v", err)
-	s := nl1()
-	s.Endpoints = append(s.Endpoints, ep("nl-1", "backup", "🇳🇱 Netherlands 1 · backup", 9))
-	r3 := build(t, req(s, de1()))
-	chk(t, len(r3.Lines) == 3 && strings.HasSuffix(r3.Lines[1], "backup") && strings.HasSuffix(r3.Lines[2], "Germany%201"), "multi-ep: %v", r3.Lines)
-	mr := req(nl1(), de1())
-	mr.Masked = true
-	mresp := build(t, mr)
-	for i, sv := range []output.Server{nl1(), de1()} {
+	nl, de := srv(1, "nl-1", "🇳🇱 Netherlands 1"), srv(2, "de-1", "🇩🇪 Germany 1")
+	resp := build(t, req(nl, de))
+	chk(t, resp.Outcome == output.OK && len(resp.Lines) == 2 && string(resp.Body) == resp.Lines[0]+"\n"+resp.Lines[1]+"\n" && len(resp.Served) == 2 && len(resp.Hidden) == 0 && !resp.AllHidden &&
+		strings.HasPrefix(resp.Lines[0], "vless://") && strings.HasSuffix(resp.Lines[0], "#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands%201") &&
+		strings.HasPrefix(resp.Lines[1], "vless://") && strings.HasSuffix(resp.Lines[1], "#%F0%9F%87%A9%F0%9F%87%AA%20Germany%201"), "build")
+	_, err := output.Build(cat.Localizer(i18n.EN, moscow), output.Request{Format: "mihomo"})
+	s := nl
+	s.Endpoints = append(slices.Clone(s.Endpoints), ep("nl-1", "backup", "🇳🇱 Netherlands 1 · backup", 9))
+	r3 := build(t, req(s, de))
+	chk(t, err == output.ErrBadFormat && len(r3.Lines) == 3 && strings.HasSuffix(r3.Lines[1], "backup") && strings.HasSuffix(r3.Lines[2], "Germany%201"), "bad format/multi-ep")
+	mr, br := req(nl, de), req(nl, de)
+	mr.Masked, br.Format = true, "uri-base64"
+	ml := build(t, mr).Lines
+	for i, sv := range []output.Server{nl, de} {
 		e := sv.Endpoints[0]
-		chk(t, !strings.Contains(mresp.Lines[i], e.Credential) && !strings.Contains(mresp.Lines[i], strings.TrimPrefix(e.Params["path"], "/")) &&
-			strings.HasPrefix(mresp.Lines[i], "vless://••••••••@"+e.Host+":443?") && strings.Contains(mresp.Lines[i], "&path=%2F••••••••&"), "masked %d: %s", i, mresp.Lines[i])
+		chk(t, !strings.Contains(ml[i], e.Credential) && !strings.Contains(ml[i], strings.TrimPrefix(e.Params["path"], "/")) && strings.HasPrefix(ml[i], "vless://••••••••@"+e.Host+":443?") && strings.Contains(ml[i], "&path=%2F••••••••&"), "masked %d", i)
 	}
-
-	br := req(nl1(), de1())
-	br.Format = "uri-base64"
-	chk(t, string(build(t, br).Body) == base64.StdEncoding.EncodeToString(resp.Body), "base64 body")
 	f, _ := output.Lookup("uri-base64")
-	chk(t, string(f.Render([]string{"a"})) == "YQo=" && slices.Equal(output.Names(), []string{"uri-plain", "uri-base64"}), "format lookup/names")
+	chk(t, string(build(t, br).Body) == base64.StdEncoding.EncodeToString(resp.Body) && string(f.Render([]string{"a"})) == "YQo=" && slices.Equal(output.Names(), []string{"uri-plain", "uri-base64"}), "base64/names")
 	both, plainOnly := []string{"uri-plain", "uri-base64"}, []string{"uri-plain"}
 	for _, c := range []struct {
 		q, def, over, want string
@@ -91,36 +73,30 @@ func TestBuildFormatsHeadersStubsAndEscape(t *testing.T) {
 		{"", "uri-plain", "", "uri-plain", both, false}, {"", "uri-plain", "uri-base64", "uri-base64", both, false}, {"", "uri-plain", "uri-base64", "uri-plain", plainOnly, false},
 	} {
 		got, err := output.PickFormat(c.q, c.allowed, c.def, c.over)
-		chk(t, (err != nil) == c.err && got == c.want && (!c.err || err == output.ErrBadFormat), "%+v: %q %v", c, got, err)
+		chk(t, (err != nil) == c.err && got == c.want && (!c.err || err == output.ErrBadFormat), "%+v", c)
 	}
-	expires := time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC)
-	wantH := []output.Header{
+	expires, past, noEp := time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC), now.Add(-time.Hour), nl
+	noEp.Endpoints = nil
+	chk(t, slices.Equal(output.Headers("Семья", 12, expires), []output.Header{
 		{Name: "profile-title", Value: "base64:0KHQtdC80YzRjw=="}, {Name: "profile-update-interval", Value: "12"},
 		{Name: "subscription-userinfo", Value: "upload=0; download=0; total=0; expire=1796158799"}, {Name: "content-disposition", Value: "inline; filename*=UTF-8''%D0%A1%D0%B5%D0%BC%D1%8C%D1%8F.txt"},
-	}
-	chk(t, slices.Equal(output.Headers("Семья", 12, expires), wantH) && output.Headers("Family", 24, time.Time{})[2].Value == "upload=0; download=0; total=0; expire=0", "headers")
-
-	past, noEp := now.Add(-time.Hour), nl1()
-	noEp.Endpoints = nil
+	}) && output.Headers("Family", 24, time.Time{})[2].Value == "upload=0; download=0; total=0; expire=0", "headers")
 	for _, c := range []struct {
 		link    output.Link
 		servers []output.Server
 		want    string
 	}{
-		{output.Link{State: "deleted", Expires: past}, nil, output.StubDeleted},
-		{output.Link{State: "disabled", Expires: past}, []output.Server{nl1()}, output.StubDisabled},
-		{output.Link{State: "active", Expires: past}, nil, output.StubExpired},
-		{output.Link{State: "active", Expires: now}, []output.Server{nl1()}, output.StubExpired},
-		{output.Link{State: "active", Expires: now.Add(time.Second)}, nil, output.StubEmpty},
-		{output.Link{State: "active"}, []output.Server{noEp}, output.StubEmpty},
-		{output.Link{State: "active"}, []output.Server{nl1()}, output.OK},
+		{output.Link{State: "deleted", Expires: past}, nil, output.StubDeleted}, {output.Link{State: "disabled", Expires: past}, []output.Server{nl}, output.StubDisabled},
+		{output.Link{State: "active", Expires: past}, nil, output.StubExpired}, {output.Link{State: "active", Expires: now}, []output.Server{nl}, output.StubExpired},
+		{output.Link{State: "active", Expires: now.Add(time.Second)}, nil, output.StubEmpty}, {output.Link{State: "active"}, []output.Server{noEp}, output.StubEmpty},
+		{output.Link{State: "active"}, []output.Server{nl}, output.OK},
 	} {
 		r := req(c.servers...)
 		r.Link = c.link
 		got := build(t, r)
-		chk(t, got.Outcome == c.want && len(got.Headers) == 4 && (c.want == output.OK || (len(got.Lines) == 1 && strings.HasPrefix(got.Lines[0], "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?"))), "%+v: %s", c.link, got.Outcome)
+		chk(t, got.Outcome == c.want && len(got.Headers) == 4 && (c.want == output.OK || len(got.Lines) == 1 && strings.HasPrefix(got.Lines[0], "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?")), "%+v", c.link)
 	}
-	en, ru := loc(i18n.EN), loc(i18n.RU)
+	en, ru := cat.Localizer(i18n.EN, moscow), cat.Localizer(i18n.RU, moscow)
 	for _, c := range []struct {
 		l                      *i18n.Localizer
 		outcome, contact, want string
@@ -134,75 +110,61 @@ func TestBuildFormatsHeadersStubsAndEscape(t *testing.T) {
 	} {
 		chk(t, output.StubText(c.l, c.outcome, expires, c.contact) == c.want, "%s %s", c.l.Lang, c.outcome)
 	}
-	const wantURI = "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?encryption=none&type=tcp&security=none#%E2%9B%94%20Link%20disabled%20%C2%B7%20%40example_admin"
-	chk(t, output.StubURI(output.StubText(en, output.StubDisabled, time.Time{}, "@example_admin")) == wantURI && output.Escape("aZ09-._~ /") == "aZ09-._~%20%2F", "StubURI or Escape")
+	chk(t, output.StubURI(output.StubText(en, output.StubDisabled, time.Time{}, "@example_admin")) == "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?encryption=none&type=tcp&security=none#%E2%9B%94%20Link%20disabled%20%C2%B7%20%40example_admin" &&
+		output.Escape("aZ09-._~ /") == "aZ09-._~%20%2F", "StubURI/Escape")
 }
-
 func TestHideAndScoreNames(t *testing.T) {
-	h := output.Hide{On: true, States: []string{"blocked", "down"}, Grace: 30 * time.Minute}
+	nl, de, h := srv(1, "nl-1", "🇳🇱 Netherlands 1"), srv(2, "de-1", "🇩🇪 Germany 1"), output.Hide{On: true, States: []string{"blocked", "down"}, Grace: 30 * time.Minute}
 	sv := func(base output.Server, health string, age time.Duration) output.Server {
 		base.Health, base.HealthSince = health, now.Add(-age)
 		return base
 	}
 	for _, c := range []struct {
-		name               string
 		servers            []output.Server
 		hide               output.Hide
 		wantServed, wantHd int
 		wantAll            bool
 	}{
-		{"inside grace", []output.Server{nl1(), sv(de1(), "blocked", 10*time.Minute)}, h, 2, 0, false},
-		{"past grace", []output.Server{nl1(), sv(de1(), "blocked", 31*time.Minute)}, h, 1, 1, false},
-		{"paused never hides", []output.Server{nl1(), sv(de1(), "paused", 48*time.Hour)}, output.Hide{On: true, States: []string{"blocked", "down", "paused"}, Grace: 30 * time.Minute}, 2, 0, false},
-		{"hide off", []output.Server{nl1(), sv(de1(), "blocked", time.Hour)}, output.Hide{States: h.States, Grace: h.Grace}, 2, 0, false},
-		{"unchosen state", []output.Server{nl1(), sv(de1(), "degraded", time.Hour)}, h, 2, 0, false},
-		{"all hidden fallback", []output.Server{sv(nl1(), "down", time.Hour), sv(de1(), "blocked", 2*time.Hour)}, h, 2, 0, true},
-		{"empty", nil, h, 0, 0, false},
+		{[]output.Server{nl, sv(de, "blocked", 10*time.Minute)}, h, 2, 0, false}, {[]output.Server{nl, sv(de, "blocked", 31*time.Minute)}, h, 1, 1, false},
+		{[]output.Server{nl, sv(de, "paused", 48*time.Hour)}, output.Hide{On: true, States: []string{"blocked", "down", "paused"}, Grace: 30 * time.Minute}, 2, 0, false},
+		{[]output.Server{nl, sv(de, "blocked", time.Hour)}, output.Hide{States: h.States, Grace: h.Grace}, 2, 0, false}, {[]output.Server{nl, sv(de, "degraded", time.Hour)}, h, 2, 0, false},
+		{[]output.Server{sv(nl, "down", time.Hour), sv(de, "blocked", 2*time.Hour)}, h, 2, 0, true}, {nil, h, 0, 0, false},
 	} {
 		served, hidden, all := output.Select(c.servers, c.hide, now)
-		chk(t, len(served) == c.wantServed && len(hidden) == c.wantHd && all == c.wantAll, "%s", c.name)
+		chk(t, len(served) == c.wantServed && len(hidden) == c.wantHd && all == c.wantAll, "select")
 	}
-	ar := req(sv(nl1(), "down", time.Hour), sv(de1(), "blocked", 2*time.Hour))
+	ar := req(sv(nl, "down", time.Hour), sv(de, "blocked", 2*time.Hour))
 	ar.Hide = h
-	ab := build(t, ar)
-	chk(t, ab.AllHidden && len(ab.Lines) == 2, "all hidden build")
-
-	s := nl1()
+	s := nl
+	s.Endpoints = append(slices.Clone(s.Endpoints), ep("nl-1", "extra", "🇳🇱 Netherlands 1 · extra", 9))
 	s.Endpoints[0].DisplayName += " · main"
-	s.Endpoints = append(s.Endpoints, ep("nl-1", "extra", "🇳🇱 Netherlands 1 · extra", 9))
 	s.Scores = map[string]map[string]float64{"main": {"ip": 85.5, "claude": 0, "chatgpt": 63}}
-	suffix := map[string]string{"": "", "ip": " · IP 85.5", "claude": " · Claude 0", "chatgpt": " · ChatGPT 63"}
-	wantBase := []string{"🇳🇱 Netherlands 1 · main", "🇳🇱 Netherlands 1 · extra", "🇩🇪 Germany 1"}
+	chk(t, build(t, ar).AllHidden && len(build(t, ar).Lines) == 2, "all hidden")
+	suffix, wantBase := map[string]string{"": "", "ip": " · IP 85.5", "claude": " · Claude 0", "chatgpt": " · ChatGPT 63"}, []string{"🇳🇱 Netherlands 1 · main", "🇳🇱 Netherlands 1 · extra", "🇩🇪 Germany 1"}
 	for _, mode := range output.ScoreModes {
 		for _, format := range output.Names() {
 			for _, masked := range []bool{false, true} {
-				r := req(s, de1())
+				r := req(s, de)
 				r.ScoreNames, r.Format, r.Masked = mode, format, masked
 				resp := build(t, r)
+				base, _ := output.URIs(r.Servers, masked)
 				body := resp.Body
 				if format == "uri-base64" {
 					body, _ = base64.StdEncoding.DecodeString(string(body))
 				}
 				chk(t, string(body) == strings.Join(resp.Lines, "\n")+"\n" && s.Endpoints[0].DisplayName == "🇳🇱 Netherlands 1 · main", "format/mutation")
-				base, _ := output.URIs(r.Servers, masked)
 				for i, line := range resp.Lines {
 					gotConn, frag, _ := strings.Cut(line, "#")
 					wantConn, _, _ := strings.Cut(base[i], "#")
 					name, err := url.PathUnescape(frag)
-					want := wantBase[i]
-					if i == 0 {
-						want += suffix[mode]
-					}
-					chk(t, err == nil && name == want && gotConn == wantConn, "%s %s masked=%t [%d]: %q vs %q", mode, format, masked, i, name, want)
+					chk(t, err == nil && name == wantBase[i]+map[bool]string{true: suffix[mode]}[i == 0] && gotConn == wantConn, "%s %s [%d]", mode, format, i)
 				}
 			}
 		}
 	}
 	for _, state := range []string{"disabled", "deleted"} {
-		r := req(s)
-		r.Link.State, r.ScoreNames = state, "claude"
-		with := build(t, r).Lines
-		r.ScoreNames = ""
-		chk(t, slices.Equal(with, build(t, r).Lines), "%s stub decorated", state)
+		r, r0 := req(s), req(s)
+		r.Link.State, r0.Link.State, r.ScoreNames = state, state, "claude"
+		chk(t, slices.Equal(build(t, r).Lines, build(t, r0).Lines), "%s stub", state)
 	}
 }

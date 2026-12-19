@@ -18,46 +18,33 @@ import (
 	"time"
 )
 
-// DefaultBaseURL is the public service.
 const DefaultBaseURL = "https://check-host.net"
 
-// Node is a check-host node: its name is what a request names.
-type Node struct {
-	Name    string
-	Country string // ISO alpha-2, lower case as the service writes it
-	City    string
-}
+type (
+	Node       struct{ Name, Country, City string }
+	NodeResult struct {
+		Node      string
+		OK        bool
+		ConnectMS int
+		Error     string
+	}
+	Route struct {
+		Name  string
+		HTTP  *http.Client
+		Close func() error
+	}
+	Client struct {
+		BaseURL    string
+		HTTP       *http.Client
+		Poll, Wait time.Duration
+		Via        func(ctx context.Context) (Route, error)
+		route      *Route
+		viaTried   bool
+	}
+)
 
-// NodeResult is one node's answer to a TCP check.
-type NodeResult struct {
-	Node      string
-	OK        bool
-	ConnectMS int
-	Error     string // node's reason or "no answer" when wait ended
-}
+var ErrUnavailable = errors.New("check-host is unavailable")
 
-// Client talks to check-host.net. Zero values use defaults (public base URL,
-// 2s poll, 30s wait). A client serves one check and remembers any Via route.
-type Client struct {
-	BaseURL string
-	HTTP    *http.Client
-	Poll    time.Duration
-	Wait    time.Duration
-	// Via opens a fallback route at most once on the first transport failure.
-	Via func(ctx context.Context) (Route, error)
-
-	route    *Route
-	viaTried bool
-}
-
-// Route is a way to the service other than the direct one.
-type Route struct {
-	Name  string
-	HTTP  *http.Client
-	Close func() error
-}
-
-// Through names the route the client switched to; "" while it goes direct.
 func (c *Client) Through() string {
 	if c.route == nil {
 		return ""
@@ -65,16 +52,12 @@ func (c *Client) Through() string {
 	return c.route.Name
 }
 
-// Close ends the route the client switched to, if any.
 func (c *Client) Close() error {
 	if c.route == nil || c.route.Close == nil {
 		return nil
 	}
 	return c.route.Close()
 }
-
-// ErrUnavailable wraps every failure to get an answer from the service.
-var ErrUnavailable = errors.New("check-host is unavailable")
 
 func (c *Client) get(ctx context.Context, path string, q url.Values, into any) error {
 	u := strings.TrimRight(cmp.Or(c.BaseURL, DefaultBaseURL), "/") + path
@@ -115,10 +98,7 @@ func (c *Client) send(ctx context.Context, u string) (*http.Response, error) {
 		}
 		return resp, nil
 	}
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
-	}
+	hc := cmp.Or(c.HTTP, &http.Client{Timeout: 15 * time.Second})
 	resp, err := do(hc)
 	if err == nil {
 		return resp, nil
@@ -132,14 +112,13 @@ func (c *Client) send(ctx context.Context, u string) (*http.Response, error) {
 		return nil, fmt.Errorf("%w: %v; no way around it: %v", ErrUnavailable, err, verr)
 	}
 	c.route = &r
-	resp, rerr := do(r.HTTP)
-	if rerr != nil {
+	if resp, rerr := do(r.HTTP); rerr != nil {
 		return nil, fmt.Errorf("%w: %v; through %s: %v", ErrUnavailable, err, r.Name, rerr)
+	} else {
+		return resp, nil
 	}
-	return resp, nil
 }
 
-// Nodes lists the nodes, sorted by name.
 func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	var resp struct {
 		Nodes map[string]struct {
@@ -164,7 +143,6 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	return out, nil
 }
 
-// CheckTCP asks nodes to connect to hostPort and polls until each answers or wait ends.
 func (c *Client) CheckTCP(ctx context.Context, hostPort string, nodes []string) ([]NodeResult, error) {
 	var start struct {
 		OK        int    `json:"ok"`
@@ -177,8 +155,7 @@ func (c *Client) CheckTCP(ctx context.Context, hostPort string, nodes []string) 
 	if start.RequestID == "" || (start.OK != 1 && start.Error != "") {
 		return nil, fmt.Errorf("%w: the check was refused: %s", ErrUnavailable, start.Error)
 	}
-	poll, wait := cmp.Or(c.Poll, 2*time.Second), cmp.Or(c.Wait, 30*time.Second)
-	deadline := time.Now().Add(wait)
+	poll, deadline := cmp.Or(c.Poll, 2*time.Second), time.Now().Add(cmp.Or(c.Wait, 30*time.Second))
 	var res map[string]json.RawMessage
 	for {
 		res = nil

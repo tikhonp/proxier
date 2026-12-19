@@ -4,7 +4,7 @@ import "testing"
 
 func TestCountry(t *testing.T) {
 	for _, lang := range []string{"en", "ru"} {
-		for _, c := range Codes() {
+		for _, c := range all() {
 			if got := Parse(Label(c, lang)); got != c {
 				t.Fatalf("Parse(Label(%s, %s)) = %q", c, lang, got)
 			}
