@@ -97,10 +97,12 @@ func TestMihomoPages(t *testing.T) {
 	p.go_("/routing/mihomo/configs", vals("name", "Mac Studio", "template", "1", "list", "1", "link_mode", mihomo.LinkCreate, "subscription", i64s(subID), "link_name", "studio-auto"), "/routing/mihomo/configs/2?created=1")
 	assert(t, h.Links.Issued() == 1, "expected 1 issued link, got %d", h.Links.Issued())
 
-	// Index lists configs & templates and never leaks tokens.
-	idx := p.get("/routing/mihomo", "2 host configs", "2 shared templates", ">mac-mini<", ">mac-studio<", "link mac-link · template v3", "…/r/••••••/mac-mini.yaml", ">macOS<", "2 configs")
+	// Index lists configs & templates, reflects renamed link names live, and never leaks tokens.
+	h.Links.Rename(link1, "mac-link-renamed")
+	idx := p.get("/routing/mihomo", "2 host configs", "2 shared templates", ">mac-mini<", ">mac-studio<", "link mac-link-renamed · template v3", "…/r/••••••/mac-mini.yaml", ">macOS<", "2 configs")
 	lacks(t, idx, cfgTok, rulesTok, lnk1Tok)
 	sitetest.AssertNoInline(t, "mihomo index", idx)
+	h.Links.Rename(link1, "mac-link")
 
 	// Config detail page: masked preview does not leak upstream tokens; URL/QR/download work; uses <dl class="kv area-body">.
 	const cfg = "/routing/mihomo/configs/1"
@@ -268,9 +270,11 @@ func TestMihomoPagesAccess(t *testing.T) {
 	anna.getCode(tplP, 200)
 	anna.getCode(cfgP, 200)
 
-	// Vera (Viewer) reads everything without mutation controls and gets 403 on edits.
+	// Vera (Viewer) reads everything without mutation controls and gets 403 on edits and ?template= preselects.
 	vera.get("/routing/mihomo", ">Anna macOS<", ">anna-mac<")
-	lacks(t, vera.get(tplP, "<h1>Anna macOS</h1>", "owner anna"), tplP+`/edit"`, tplP+`/delete"`, `/restore"`)
+	lacks(t, vera.get(tplP, "<h1>Anna macOS</h1>", "owner anna"), tplP+`/edit"`, tplP+`/delete"`, `/restore"`, `/configs/new?template=`)
+	vera.getCode("/routing/mihomo/configs/new?template="+i64s(tplID), 403)
+	boris.getCode("/routing/mihomo/configs/new?template="+i64s(tplID), 404)
 	lacks(t, vera.get(tplP+"/versions/1", "Anna macOS: v1"), `/restore"`)
 	vera.get(tplP+"/versions/2/diff", "Anna macOS: v1 → v2")
 	lacks(t, vera.get(cfgP, "<h1>anna-mac</h1>", "owner anna"), cfgP+`/edit"`, cfgP+`/token"`, cfgP+`/disable"`, cfgP+`/delete"`)
@@ -326,12 +330,13 @@ func TestMihomoPagesAccess(t *testing.T) {
 	sitetest.Must(t, err)
 	assert(t, cfgAfterAdminEdit.LinkID == annaLink, "admin edit silently overwrote anna's link: %+v", cfgAfterAdminEdit)
 
-	// Remove Anna's own config, add Admin's config on Anna's template -> Anna sees 0 visible configs on /delete,
-	// yet Delete is disabled because t.Configs == 1.
+	// Remove Anna's own config, add Admin's config on Anna's template -> Anna sees 0 visible configs on her template page
+	// and /delete, yet both report 1 config in use (not "No host configs use this template yet") and disable Delete.
 	sitetest.Must(t, h.Mod.Mihomo.DeleteConfig(bg(), cfgID, annaW.Scope(access.Routing), "member:2"))
 	_ = mustID(t)(h.Mod.Mihomo.CreateConfig(bg(), rtAdminW, mihomo.NewConfig{
 		Name: "admin-on-anna-tpl", TemplateID: tplID, ListID: annaList, LinkMode: mihomo.LinkExisting, LinkID: rtAdminLink,
 	}, "member:8"))
+	lacks(t, anna.get(tplP, "Configs · 1", "Used by 1 config owned by another member."), "No host configs use this template yet.")
 	anna.get(tplP+"/delete", "1 config still uses Anna macOS", "disabled")
 	anna.post(tplP+"/delete", nil, http.StatusConflict, "Not deleted: a config still uses this template.")
 }

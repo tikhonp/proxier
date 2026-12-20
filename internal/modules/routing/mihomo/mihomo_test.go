@@ -131,15 +131,15 @@ func TestValidateAndRender(t *testing.T) {
 		t.Errorf("empty YAML parse: err=%v payload=%v", err, parsed.Payload)
 	}
 
-	// Multiline and control-character list names are sanitized in header comments.
-	dirtyName := "Main\n+.evil.example\r\n\tbad"
+	// Multiline, Unicode line/paragraph separator, and control-character list names are sanitized in header comments.
+	dirtyName := "Main\n+.evil.example\r\n\tbad\u2028+.sep1.example\u2029+.sep2.example"
 	dirtyTxt := string(mihomo.RenderRulesText(dirtyName, res))
 	dirtyYAML := mihomo.RenderRulesYAML(dirtyName, res)
-	if strings.Contains(dirtyTxt, "\n+.evil.example") || strings.Count(dirtyTxt, "\n") != strings.Count(wantTxt, "\n") {
+	if strings.Contains(dirtyTxt, "\n+.evil.example") || strings.ContainsAny(dirtyTxt, "\u2028\u2029") || strings.Count(dirtyTxt, "\n") != strings.Count(wantTxt, "\n") {
 		t.Errorf("RenderRulesText did not sanitize multiline list name:\n%s", dirtyTxt)
 	}
 	parsed.Payload = nil
-	if err := yaml.Unmarshal(dirtyYAML, &parsed); err != nil || len(parsed.Payload) != 4 || strings.Count(string(dirtyYAML), "\n") != strings.Count(wantYAML, "\n") {
+	if err := yaml.Unmarshal(dirtyYAML, &parsed); err != nil || strings.ContainsAny(string(dirtyYAML), "\u2028\u2029") || len(parsed.Payload) != 4 || strings.Count(string(dirtyYAML), "\n") != strings.Count(wantYAML, "\n") {
 		t.Errorf("RenderRulesYAML did not sanitize multiline list name: err=%v payload=%v\n%s", err, parsed.Payload, string(dirtyYAML))
 	}
 

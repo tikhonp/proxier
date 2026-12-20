@@ -90,7 +90,7 @@ templ mihomoTplPage(s ui.Shell, v mihomoTplView) {
 		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, v.T.ID, v.T.Name, ""), Title: v.T.Name, Note: v.Line}) {
 			<div class="actions">
 				@optAct(canChange, actG("mihomo.template.edit", base+"/edit", "e", ui.Primary, false))
-				@ui.ActionButton(actG("mihomo.config.new", mihomoCfgPath+"/new?template="+i64(v.T.ID), "n", ui.Ordinary, false))
+				@optAct(canChange, actG("mihomo.config.new", mihomoCfgPath+"/new?template="+i64(v.T.ID), "n", ui.Ordinary, false))
 			</div>
 		}
 		@optBand("pine", v.Band)
@@ -101,14 +101,15 @@ templ mihomoTplPage(s ui.Shell, v mihomoTplView) {
 				}
 			</div>
 			<div class="col-r">
-				@ui.Area(tr(ctx, "mihomo.template.area.configs", A{"n": len(v.Configs)}), "") {
-					@optP("subtle area-body", cond(len(v.Configs) == 0, tr(ctx, "mihomo.template.configs.none")))
+				@ui.Area(tr(ctx, "mihomo.template.area.configs", A{"n": v.T.Configs}), "") {
+					@optP("subtle area-body", cond(v.T.Configs == 0, tr(ctx, "mihomo.template.configs.none")))
 					for _, cfg := range v.Configs {
 						<a href={ templ.SafeURL(mihomoCfgHref(cfg.ID)) } class="row target pc-row">
 							@ui.Status(pick(cfg.Enabled, "ok", "off"), cfg.Name)
 							<span class="sm subtle">{ joinDot(cfg.List, mihomoLastFetch(ctx, cfg)) }</span>
 						</a>
 					}
+					@optP("subtle area-body", cond(v.T.Configs > len(v.Configs), trN(ctx, "mihomo.template.configs.other", v.T.Configs-len(v.Configs))))
 				}
 				@ui.Area(tr(ctx, "mihomo.template.area.versions"), "") {
 					for _, ver := range v.Versions {

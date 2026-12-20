@@ -479,6 +479,13 @@ func (f *FakeLinks) SetFormats(id int64, formats string) {
 		f.links[i].link.Formats = formats
 	}
 }
+func (f *FakeLinks) Rename(id int64, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.links, func(l fakeLink) bool { return l.link.ID == id }); i >= 0 {
+		f.links[i].link.Name = name
+	}
+}
 func (f *FakeLinks) SetState(id int64, state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

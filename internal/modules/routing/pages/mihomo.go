@@ -112,7 +112,20 @@ func (h *handler) registerMihomo(rt web.AreaRoutes) {
 		return redirIf(c, err, mihomoPath)
 	}))
 
-	rt.Manage.GET(mihomoCfgPath+"/new", h.mihomoCfgNewPage)
+	rt.Manage.GET(mihomoCfgPath+"/new", func(c *echo.Context) error {
+		ctx := c.Request().Context()
+		tplID := web.QueryID(c, "template")
+		if tplID != 0 {
+			if _, err := loadTW(ctx, tplID); err != nil {
+				return err
+			}
+		}
+		listID, err := h.defaultListID(ctx)
+		if err != nil {
+			return err
+		}
+		return h.renderMihomoCfgNew(c, http.StatusOK, mihomoCfgFormView{ListID: listID, TemplateID: tplID})
+	})
 	rt.Manage.POST(mihomoCfgPath, h.mihomoCfgCreate)
 	rt.View.GET(mihomoCfgPath+"/:id", withID(loadC, h.mihomoCfgPage))
 	rt.Manage.GET(mihomoCfgPath+"/:id/url", withID(loadC, h.mihomoCfgFrag(true)))
@@ -196,6 +209,20 @@ func (h *handler) mihomoIndex(c *echo.Context) error {
 	ctx, err := c.Request().Context(), error(nil)
 	sc := scope(ctx)
 	tpls, cfgs := ok1(&err, h.Mihomo.ListTemplates, ctx, sc), ok1(&err, h.Mihomo.ListConfigs, ctx, sc)
+	if err == nil && len(cfgs) > 0 && h.Links != nil && web.Can(ctx, access.Subscriptions, access.LevelOwn) {
+		var lnks []subscriptions.IssuedLink
+		if lnks, err = h.Links.Links(ctx, web.Scope(ctx, access.Subscriptions)); err == nil {
+			names := make(map[int64]string, len(lnks))
+			for _, l := range lnks {
+				names[l.ID] = l.Name
+			}
+			for i := range cfgs {
+				if live, ok := names[cfgs[i].LinkID]; ok && live != "" {
+					cfgs[i].LinkName = live
+				}
+			}
+		}
+	}
 	return renderIf(c, err, mihomoIndexPage(h.sh(c, mihomoPath, "mihomo.title"), tpls, cfgs))
 }
 
@@ -340,14 +367,6 @@ func (h *handler) renderMihomoCfgNew(c *echo.Context, status int, v mihomoCfgFor
 		v.SubscriptionID = v.Subs[0].ID
 	}
 	return web.Render(c, status, mihomoCfgNewPage(h.sh(c, mihomoPath, "mihomo.config.new.title"), v))
-}
-
-func (h *handler) mihomoCfgNewPage(c *echo.Context) error {
-	listID, err := h.defaultListID(c.Request().Context())
-	if err != nil {
-		return err
-	}
-	return h.renderMihomoCfgNew(c, http.StatusOK, mihomoCfgFormView{ListID: listID, TemplateID: web.QueryID(c, "template")})
 }
 
 func (h *handler) mihomoCfgCreate(c *echo.Context) error {

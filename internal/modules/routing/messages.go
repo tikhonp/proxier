@@ -1161,6 +1161,7 @@ var messages = i18n.Messages{
 	"mihomo.template.area.yaml":                             {EN: "Template YAML", RU: "YAML шаблона"},
 	"mihomo.template.area.configs":                          {EN: "Configs · {n}", RU: "Конфиги · {n}"},
 	"mihomo.template.configs.none":                          {EN: "No host configs use this template yet.", RU: "Этот шаблон пока не используется ни в одном конфиге."},
+	"mihomo.template.configs.other":                         {EN: "Used by {n} config owned by another member.|Used by {n} configs owned by other members.", RU: "Используется в {n} конфиге другого участника.|Используется в {n} конфигах других участников.|Используется в {n} конфигах других участников."},
 	"mihomo.template.area.versions":                         {EN: "Versions", RU: "Версии"},
 	"mihomo.template.band.created":                          {EN: "Template created.", RU: "Шаблон создан."},
 	"mihomo.template.band.saved":                            {EN: "Saved as v{version}. Every config using this template renders it on its next fetch.", RU: "Сохранено как v{version}. Все конфиги на этом шаблоне получат её при следующей загрузке."},
