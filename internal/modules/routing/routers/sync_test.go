@@ -116,201 +116,235 @@ func TestJumpUserCommandsAndHops(t *testing.T) {
 }
 
 func TestSyncCoalesceOwnershipAndSubdomains(t *testing.T) {
-	// First sync records mtvpn tags without pushing; coalesces changes & refreshes; removes cleanly.
-	h := routingtest.New(t)
-	h.Up.V2fly("openai", "openai.com\nchatgpt.com\nfull:api.openai.com\n")
-	h.List("Main", h.Upstream("v2fly:openai"), h.Custom("mine", "example.org", "full:x.example.net"))
-	r, id := h.Router("Home", 0)
-	r.Seed("openai", entries("openai.com", "chatgpt.com", "full:api.openai.com")...)
-	r.Seed("mine", entries("example.org", "full:x.example.net")...)
-	h.SyncNow(id)
-	h.Check(len(r.Imports()) == 0 && lastSync(t, h, id).Recorded == 2 && applied(t, h, id)["openai"].Suffix == 2 && router(t, h, id).InfraPins == 2, "first sync")
-	h.SyncNow(id)
-	h.Check(lastSync(t, h, id).Unchanged == 2 && len(h.Events("routing.router_synced")) == 1, "second sync wasn't quiet no-op")
-	for i, name := range []string{"a", "b", "c", "d", "e"} {
-		h.Up.V2fly(name, name+".com\n")
-		h.List("Main", h.Upstream("v2fly:"+name))
-		if i < 4 {
-			h.Step(2 * time.Second)
+	t.Run("coalesce and remove", func(t *testing.T) {
+		// First sync records mtvpn tags without pushing; coalesces changes & refreshes; removes cleanly.
+		h := routingtest.New(t)
+		h.Up.V2fly("openai", "openai.com\nchatgpt.com\nfull:api.openai.com\n")
+		h.List("Main", h.Upstream("v2fly:openai"), h.Custom("mine", "example.org", "full:x.example.net"))
+		r, id := h.Router("Home", 0)
+		r.Seed("openai", entries("openai.com", "chatgpt.com", "full:api.openai.com")...)
+		r.Seed("mine", entries("example.org", "full:x.example.net")...)
+		h.SyncNow(id)
+		h.Check(len(r.Imports()) == 0 && lastSync(t, h, id).Recorded == 2 && applied(t, h, id)["openai"].Suffix == 2 && router(t, h, id).InfraPins == 2, "first sync")
+		h.SyncNow(id)
+		h.Check(lastSync(t, h, id).Unchanged == 2 && len(h.Events("routing.router_synced")) == 1, "second sync wasn't quiet no-op")
+		for i, name := range []string{"a", "b", "c", "d", "e"} {
+			h.Up.V2fly(name, name+".com\n")
+			h.List("Main", h.Upstream("v2fly:"+name))
+			if i < 4 {
+				h.Step(2 * time.Second)
+			}
 		}
-	}
-	jobs := h.JobsOf(routers.JobSync)
-	last := jobs[len(jobs)-1]
-	h.Check(last.Merged == 4 && last.RunAfter.Equal(h.Clock().Add(5*time.Second)) && len(r.Imports()) == 0, "coalesce: %+v", last)
-	h.Step(6 * time.Second)
-	ops, err := routeros.ParseScript(r.Import(1))
-	h.Check(err == nil && len(ops) == 5 && len(r.Files()) == 0, "coalesced blocks: %d %v %v", len(ops), err, r.Files())
-	h.Up.V2fly("a", "a.com\na2.com\n")
-	h.Up.V2fly("b", "b.com\nb2.com\n")
-	sa, _ := h.Mod.Services.ByTag(bg, "a", access.All)
-	sb, _ := h.Mod.Services.ByTag(bg, "b", access.All)
-	beforeJobs := len(h.JobsOf(routers.JobSync))
-	for _, sid := range []int64{sa.ID, sb.ID} {
-		routingtest.Must(h.Mod.Refresh.Refresh(bg, sid, false, "admin"))(t)
-	}
-	h.Check(len(h.JobsOf(routers.JobSync)) == beforeJobs+1, "two refreshes didn't coalesce")
-	h.Step(31 * time.Second)
-	h.Check(slices.Equal(r.Names("a"), []string{"a.com", "a2.com"}) && slices.Equal(r.Names("b"), []string{"b.com", "b2.com"}), "refreshed")
-	sitetest.Must(t, h.Mod.Lists.Remove(bg, 1, access.All, sa.ID, "admin"))
-	h.Step(31 * time.Second)
-	_, still := applied(t, h, id)["a"]
-	h.Check(!still && !r.Holds("a.com") && lastSync(t, h, id).Plan[0].Why == routers.WhyLeftList, "removed service remained")
+		jobs := h.JobsOf(routers.JobSync)
+		last := jobs[len(jobs)-1]
+		h.Check(last.Merged == 4 && last.RunAfter.Equal(h.Clock().Add(5*time.Second)) && len(r.Imports()) == 0, "coalesce: %+v", last)
+		h.Step(6 * time.Second)
+		ops, err := routeros.ParseScript(r.Import(1))
+		h.Check(err == nil && len(ops) == 5 && len(r.Files()) == 0, "coalesced blocks: %d %v %v", len(ops), err, r.Files())
+		h.Up.V2fly("a", "a.com\na2.com\n")
+		h.Up.V2fly("b", "b.com\nb2.com\n")
+		sa, _ := h.Mod.Services.ByTag(bg, "a", access.All)
+		sb, _ := h.Mod.Services.ByTag(bg, "b", access.All)
+		beforeJobs := len(h.JobsOf(routers.JobSync))
+		for _, sid := range []int64{sa.ID, sb.ID} {
+			routingtest.Must(h.Mod.Refresh.Refresh(bg, sid, false, "admin"))(t)
+		}
+		h.Check(len(h.JobsOf(routers.JobSync)) == beforeJobs+1, "two refreshes didn't coalesce")
+		h.Step(31 * time.Second)
+		h.Check(slices.Equal(r.Names("a"), []string{"a.com", "a2.com"}) && slices.Equal(r.Names("b"), []string{"b.com", "b2.com"}), "refreshed")
+		sitetest.Must(t, h.Mod.Lists.Remove(bg, 1, access.All, sa.ID, "admin"))
+		h.Step(31 * time.Second)
+		_, still := applied(t, h, id)["a"]
+		h.Check(!still && !r.Holds("a.com") && lastSync(t, h, id).Plan[0].Why == routers.WhyLeftList, "removed service remained")
+	})
 
 	// Gaining tag pushed before losing/leaving tag; shared domain never dropped mid-sync.
 	for _, leave := range []bool{false, true} {
-		h2 := routingtest.New(t)
-		h2.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
-		anth, mine := h2.Upstream("v2fly:anthropic"), h2.Custom("mine", "claude.ai", "mine.org")
-		main := h2.List("Main", anth, mine)
-		r2, id2 := h2.Router("Home", 0)
-		h2.SyncNow(id2)
-		r2.OnImport(func(int) { h2.Check(r2.Holds("claude.ai"), "claude.ai lost mid-sync") })
-		if leave {
-			sitetest.Must(t, h2.Mod.Lists.Remove(bg, main, access.All, anth, "admin"))
-		} else {
-			_, _, err := h2.Mod.Lists.Move(bg, main, access.All, mine, false, "admin")
-			sitetest.Must(t, err)
-		}
-		h2.Step(31 * time.Second)
-		body, want2 := string(r2.Import(2)), store.Pick(leave, "# remove anthropic", "# update anthropic")
-		i1, i2 := strings.Index(body, "# update mine"), strings.Index(body, want2)
-		h2.Check(i1 >= 0 && i1 < i2, "leave=%v push order", leave)
+		t.Run(fmt.Sprintf("ownership_leave_%v", leave), func(t *testing.T) {
+			h2 := routingtest.New(t)
+			h2.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
+			anth, mine := h2.Upstream("v2fly:anthropic"), h2.Custom("mine", "claude.ai", "mine.org")
+			main := h2.List("Main", anth, mine)
+			r2, id2 := h2.Router("Home", 0)
+			h2.SyncNow(id2)
+			r2.OnImport(func(int) { h2.Check(r2.Holds("claude.ai"), "claude.ai lost mid-sync") })
+			if leave {
+				sitetest.Must(t, h2.Mod.Lists.Remove(bg, main, access.All, anth, "admin"))
+			} else {
+				_, _, err := h2.Mod.Lists.Move(bg, main, access.All, mine, false, "admin")
+				sitetest.Must(t, err)
+			}
+			h2.Step(31 * time.Second)
+			body, want2 := string(r2.Import(2)), store.Pick(leave, "# remove anthropic", "# update anthropic")
+			i1, i2 := strings.Index(body, "# update mine"), strings.Index(body, want2)
+			h2.Check(i1 >= 0 && i1 < i2, "leave=%v push order", leave)
+		})
 	}
 
-	// ADR 0016 subdomains, infra pins, untagged adoption, duplicate healing, rename push order.
-	h3 := routingtest.New(t)
-	h3.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
-	h3.Up.V2fly("google", "google.com\ndns.google\n")
-	mine := h3.Custom("mine", "full:console.anthropic.com", "api.claude.ai")
-	main := h3.List("Main", h3.Upstream("v2fly:anthropic"), mine, h3.Upstream("v2fly:google"))
-	r3, id3 := h3.Router("Home", 0)
-	r3.SeedUntagged("google.com", false)
-	r3.SeedUntagged("example.org", false)
-	job := h3.SyncNow(id3)
-	h3.Check(slices.Equal(r3.Names("mine"), []string{"api.claude.ai", "console.anthropic.com"}) && slices.Equal(r3.Names("google"), []string{"google.com"}) && r3.Untagged() == 2 && r3.Holds("example.org"), "initial")
-	sitetest.MustContain(t, h3.JobLog(job), "dns.google: skipped, it is an infra pin (mtvpn:doh) on Home.")
-	imports := len(r3.Imports())
-	_, _, err = h3.Mod.Lists.Move(bg, main, access.All, mine, false, "admin")
-	sitetest.Must(t, err)
-	h3.Step(31 * time.Second)
-	h3.Check(len(r3.Imports()) == imports, "subdomain reorder pushed")
-	r3.DuplicateEntries("google")
-	h3.SyncNow(id3)
-	dns, list := r3.Tag("google")
-	h3.Check(len(dns) == 1 && len(list) == 1, "duplicates not healed")
-	setCustom(t, h3, mine, "personal", "api.claude.ai")
-	h3.Step(31 * time.Second)
-	body := string(r3.Import(len(r3.Imports())))
-	p1, p2 := strings.Index(body, "# update personal"), strings.Index(body, "# remove mine")
-	h3.Check(p1 >= 0 && p1 < p2, "rename order")
+	t.Run("subdomains pins duplicates rename", func(t *testing.T) {
+		// ADR 0016 subdomains, infra pins, untagged adoption, duplicate healing, rename push order.
+		h3 := routingtest.New(t)
+		h3.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
+		h3.Up.V2fly("google", "google.com\ndns.google\n")
+		mine := h3.Custom("mine", "full:console.anthropic.com", "api.claude.ai")
+		main := h3.List("Main", h3.Upstream("v2fly:anthropic"), mine, h3.Upstream("v2fly:google"))
+		r3, id3 := h3.Router("Home", 0)
+		r3.SeedUntagged("google.com", false)
+		r3.SeedUntagged("example.org", false)
+		job := h3.SyncNow(id3)
+		h3.Check(slices.Equal(r3.Names("mine"), []string{"api.claude.ai", "console.anthropic.com"}) && slices.Equal(r3.Names("google"), []string{"google.com"}) && r3.Untagged() == 2 && r3.Holds("example.org"), "initial")
+		sitetest.MustContain(t, h3.JobLog(job), "dns.google: skipped, it is an infra pin (mtvpn:doh) on Home.")
+		imports := len(r3.Imports())
+		_, _, err := h3.Mod.Lists.Move(bg, main, access.All, mine, false, "admin")
+		sitetest.Must(t, err)
+		h3.Step(31 * time.Second)
+		h3.Check(len(r3.Imports()) == imports, "subdomain reorder pushed")
+		r3.DuplicateEntries("google")
+		h3.SyncNow(id3)
+		dns, list := r3.Tag("google")
+		h3.Check(len(dns) == 1 && len(list) == 1, "duplicates not healed")
+		setCustom(t, h3, mine, "personal", "api.claude.ai")
+		h3.Step(31 * time.Second)
+		body := string(r3.Import(len(r3.Imports())))
+		p1, p2 := strings.Index(body, "# update personal"), strings.Index(body, "# remove mine")
+		h3.Check(p1 >= 0 && p1 < p2, "rename order")
+	})
 }
 
 func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
-	// Offline 4 attempts + backoff + recovery, quiet single-failure recovery, refused key, rotated host key.
-	h := routingtest.New(t)
-	r, id := h.Router("Home", 0)
-	r.Offline(true)
-	h.StartJobs()
-	h.Up.V2fly("openai", "openai.com\n")
-	h.List("Main", h.Upstream("v2fly:openai"))
-	h.Step(31 * time.Second)
-	for i, wait := range []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour} {
+	t.Run("offline backoff recovery auth hostkey", func(t *testing.T) {
+		// Offline 4 attempts + backoff + recovery, quiet single-failure recovery, refused key, rotated host key.
+		h := routingtest.New(t)
+		r, id := h.Router("Home", 0)
+		r.Offline(true)
+		h.StartJobs()
+		h.Up.V2fly("openai", "openai.com\n")
+		h.List("Main", h.Upstream("v2fly:openai"))
+		h.Step(31 * time.Second)
+		for i, wait := range []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour} {
+			ev := h.Events("routing.router_sync_failed")
+			h.Check(len(ev) == i+1 && !events.Bool(ev[i].Payload, "final") && !h.Notifies(ev[i]), "attempt %d", i+1)
+			h.Step(wait - time.Second)
+			h.Check(len(h.Events("routing.router_sync_failed")) == i+1, "attempt %d early", i+2)
+			h.Step(time.Second)
+		}
 		ev := h.Events("routing.router_sync_failed")
-		h.Check(len(ev) == i+1 && !events.Bool(ev[i].Payload, "final") && !h.Notifies(ev[i]), "attempt %d", i+1)
-		h.Step(wait - time.Second)
-		h.Check(len(h.Events("routing.router_sync_failed")) == i+1, "attempt %d early", i+2)
-		h.Step(time.Second)
-	}
-	ev := h.Events("routing.router_sync_failed")
-	h.Check(len(ev) == 4 && events.Bool(ev[3].Payload, "final") && h.Notifies(ev[3]) && len(h.Events("job.failed")) == 0, "4th attempt")
-	r.Offline(false)
-	h.SyncNow(id)
-	rec := h.Events("routing.router_recovered")
-	h.Check(len(rec) == 1 && h.Notifies(rec[0]) && events.Int(rec[0].Payload, "failures") == 4, "recovered")
-	r.Offline(true)
-	h.SyncNow(id)
-	r.Offline(false)
-	h.Step(5 * time.Minute)
-	rec = h.Events("routing.router_recovered")
-	h.Check(len(rec) == 2 && !h.Notifies(rec[1]), "quiet recovery")
-	r2, id2 := h.Router("Refused", 0)
-	r2.Server.BlockLogins("*", true)
-	h.SyncNow(id2)
-	h.Check(lastSync(t, h, id2).Hop == "router" && strings.Contains(lastSync(t, h, id2).Error, "refused Proxier's key"), "refused key")
-	r3, id3 := h.Router("Rotated", 0)
-	r3.Server.RotateHostKey()
-	st, _ := h.Job(h.SyncNow(id3))
-	h.Check(st == "failed" && len(r3.Imports()) == 0 && len(h.Events("ssh.host_key_changed")) == 1, "host key changed: %s", st)
+		h.Check(len(ev) == 4 && events.Bool(ev[3].Payload, "final") && h.Notifies(ev[3]) && len(h.Events("job.failed")) == 0, "4th attempt")
+		r.Offline(false)
+		h.SyncNow(id)
+		rec := h.Events("routing.router_recovered")
+		h.Check(len(rec) == 1 && h.Notifies(rec[0]) && events.Int(rec[0].Payload, "failures") == 4, "recovered")
+		r.Offline(true)
+		h.SyncNow(id)
+		r.Offline(false)
+		h.Step(5 * time.Minute)
+		rec = h.Events("routing.router_recovered")
+		h.Check(len(rec) == 2 && !h.Notifies(rec[1]), "quiet recovery")
+		r2, id2 := h.Router("Refused", 0)
+		r2.Server.BlockLogins("*", true)
+		h.SyncNow(id2)
+		h.Check(lastSync(t, h, id2).Hop == "router" && strings.Contains(lastSync(t, h, id2).Error, "refused Proxier's key"), "refused key")
+		r3, id3 := h.Router("Rotated", 0)
+		r3.Server.RotateHostKey()
+		st, _ := h.Job(h.SyncNow(id3))
+		h.Check(st == "failed" && len(r3.Imports()) == 0 && len(h.Events("ssh.host_key_changed")) == 1, "host key changed: %s", st)
+	})
 
-	// Partial file error keeps landed tags; verify catches mismatch; 6000-domain split.
-	h2 := routingtest.New(t)
-	a, b, c := h2.Custom("a", routingtest.Names("a", 0, 1990)...), h2.Custom("b", "b-old.com"), h2.Custom("c", "c-old.com")
-	h2.List("Main", a, b, c)
-	rf, rid := h2.Router("Home", 0)
-	h2.SyncNow(rid)
-	oldC := applied(t, h2, rid)["c"]
-	setCustom(t, h2, a, "a", routingtest.Names("a", 0, 1999)...)
-	setCustom(t, h2, b, "b", "b-old.com", "b-new.com")
-	setCustom(t, h2, c, "c", "c-old.com", "c-new.com")
-	n := len(rf.Imports())
-	rf.FailAtBlock(n+2, 2, "syntax error (line 9 column 12)")
-	h2.Step(31 * time.Second)
-	got := applied(t, h2, rid)
-	h2.Check(len(rf.Files()) == 0 && got["c"] == oldC && got["b"].Hash == routeros.EntriesHash(entries("b-old.com", "b-new.com")), "partial push")
-	h2.Step(5 * time.Minute)
-	ops, _ := routeros.ParseScript(rf.Import(n + 3))
-	h2.Check(len(ops) == 1 && ops[0].Tag == "c" && lastSync(t, h2, rid).State == "done", "retry c only")
+	t.Run("partial push keeps landed tags", func(t *testing.T) {
+		h2 := routingtest.New(t)
+		a, b, c := h2.Custom("a", routingtest.Names("a", 0, 1990)...), h2.Custom("b", "b-old.com"), h2.Custom("c", "c-old.com")
+		h2.List("Main", a, b, c)
+		rf, rid := h2.Router("Home", 0)
+		h2.SyncNow(rid)
+		oldC := applied(t, h2, rid)["c"]
+		setCustom(t, h2, a, "a", routingtest.Names("a", 0, 1999)...)
+		setCustom(t, h2, b, "b", "b-old.com", "b-new.com")
+		setCustom(t, h2, c, "c", "c-old.com", "c-new.com")
+		n := len(rf.Imports())
+		rf.FailAtBlock(n+2, 2, "syntax error (line 9 column 12)")
+		h2.Step(31 * time.Second)
+		got := applied(t, h2, rid)
+		h2.Check(len(rf.Files()) == 0 && got["c"] == oldC && got["b"].Hash == routeros.EntriesHash(entries("b-old.com", "b-new.com")), "partial push")
+		h2.Step(5 * time.Minute)
+		ops, _ := routeros.ParseScript(rf.Import(n + 3))
+		h2.Check(len(ops) == 1 && ops[0].Tag == "c" && lastSync(t, h2, rid).State == "done", "retry c only")
+	})
 
-	h3 := routingtest.New(t)
-	h3.Up.V2fly("openai", routingtest.Lines("o", 0, 5))
-	h3.Up.V2fly("big", routingtest.Lines("big", 0, 6000))
-	h3.List("Main", h3.Upstream("v2fly:openai"))
-	rv, rvid := h3.Router("Verify", 0)
-	rv.DropListAdds("openai", 2)
-	h3.SyncNow(rvid)
-	sv := lastSync(t, h3, rvid)
-	h3.Check(sv.State == "failed" && sv.Step == "verify" && sv.Error == "openai: 3 names on the router, 5 expected.", "verify: %+v", sv)
-	h3.Step(5 * time.Minute)
-	h3.List("Main", h3.Upstream("v2fly:big"))
-	h3.Step(31 * time.Second)
-	h3.Check(len(rv.Names("big")) == 6000 && applied(t, h3, rvid)["big"].Suffix == 6000, "big split: %d", len(rv.Names("big")))
+	t.Run("verify mismatch and 6000-domain split", func(t *testing.T) {
+		h3 := routingtest.New(t)
+		h3.Up.V2fly("openai", routingtest.Lines("o", 0, 5))
+		h3.Up.V2fly("big", routingtest.Lines("big", 0, 6000))
+		h3.List("Main", h3.Upstream("v2fly:openai"))
+		rv, rvid := h3.Router("Verify", 0)
+		rv.DropListAdds("openai", 2)
+		h3.SyncNow(rvid)
+		sv := lastSync(t, h3, rvid)
+		h3.Check(sv.State == "failed" && sv.Step == "verify" && sv.Error == "openai: 3 names on the router, 5 expected.", "verify: %+v", sv)
+		h3.Step(5 * time.Minute)
+		h3.List("Main", h3.Upstream("v2fly:big"))
+		h3.Step(31 * time.Second)
+		h3.Check(len(rv.Names("big")) == 6000 && applied(t, h3, rvid)["big"].Suffix == 6000, "big split: %d", len(rv.Names("big")))
+	})
 
-	// Marker skips paused/untested; Preview read-only + switch-list + offline preview.
-	h4 := routingtest.New(t)
-	_, active := h4.Router("Active", 0)
-	_, paused := h4.Router("Paused", 0)
-	h4.Exec(`UPDATE routing_routers SET state = 'paused' WHERE id = ?`, paused)
-	untested := routingtest.Must(h4.Mod.Routers.Create(bg, routingtest.Owner, "Untested", 1, routers.Connection{Host: "10.20.9.1"}, 0, "admin"))(t)
-	h4.Up.V2fly("openai", "openai.com\n")
-	oa, mine := h4.Upstream("v2fly:openai"), h4.Custom("mine", "mine.org")
-	h4.List("Main", oa, mine)
-	other := h4.List("Other", oa)
-	sitetest.Must(t, h4.Mod.Routers.SetList(bg, untested, access.All, other, "admin"))
-	for _, j := range h4.JobsOf(routers.JobSync) {
-		h4.Check(routerOf(t, j.Payload) == active, "marked inactive router")
-	}
-	rf4 := h4.RouterFake(active)
-	preview := func() routers.Sync {
-		h4.StartJobs()
-		pid := routingtest.Must(h4.Mod.Routers.Preview(bg, active, access.All, "admin"))(t)
-		h4.Settle()
-		return routingtest.Must(h4.Mod.Routers.SyncRecord(bg, active, pid))(t)
-	}
-	h4.Check(preview().Added == 2 && len(rf4.Imports()) == 0, "preview mutated")
-	h4.SyncNow(active)
-	sitetest.Must(t, h4.Mod.Routers.SetList(bg, active, access.All, other, "admin"))
-	p2 := preview()
-	h4.Check(p2.Removed == 1 && p2.Unchanged == 1 && strings.Contains(p2.Script, `remove [find comment="mine"`), "switch preview")
-	rf4.Offline(true)
-	h4.Check(preview().State == "failed" && router(t, h4, active).Failures == 0, "failed preview counted failure")
+	t.Run("marker and preview", func(t *testing.T) {
+		// Marker skips paused/untested; Preview read-only + switch-list + offline preview.
+		h4 := routingtest.New(t)
+		_, active := h4.Router("Active", 0)
+		_, paused := h4.Router("Paused", 0)
+		h4.Exec(`UPDATE routing_routers SET state = 'paused' WHERE id = ?`, paused)
+		untested := routingtest.Must(h4.Mod.Routers.Create(bg, routingtest.Owner, "Untested", 1, routers.Connection{Host: "10.20.9.1"}, 0, "admin"))(t)
+		h4.Up.V2fly("openai", "openai.com\n")
+		oa, mine := h4.Upstream("v2fly:openai"), h4.Custom("mine", "mine.org")
+		h4.List("Main", oa, mine)
+		other := h4.List("Other", oa)
+		sitetest.Must(t, h4.Mod.Routers.SetList(bg, untested, access.All, other, "admin"))
+		for _, j := range h4.JobsOf(routers.JobSync) {
+			h4.Check(routerOf(t, j.Payload) == active, "marked inactive router")
+		}
+		rf4 := h4.RouterFake(active)
+		preview := func() routers.Sync {
+			h4.StartJobs()
+			pid := routingtest.Must(h4.Mod.Routers.Preview(bg, active, access.All, "admin"))(t)
+			h4.Settle()
+			return routingtest.Must(h4.Mod.Routers.SyncRecord(bg, active, pid))(t)
+		}
+		h4.Check(preview().Added == 2 && len(rf4.Imports()) == 0, "preview mutated")
+		h4.SyncNow(active)
+		sitetest.Must(t, h4.Mod.Routers.SetList(bg, active, access.All, other, "admin"))
+		p2 := preview()
+		h4.Check(p2.Removed == 1 && p2.Unchanged == 1 && strings.Contains(p2.Script, `remove [find comment="mine"`), "switch preview")
+		rf4.Offline(true)
+		h4.Check(preview().State == "failed" && router(t, h4, active).Failures == 0, "failed preview counted failure")
+	})
 
 	// Keepalive regression (ADR 0010): direct & behind jump.
-	for name, opts := range map[string][]routingtest.RouterOption{"direct": nil, "jump": {routingtest.ViaJump()}} {
-		hk, rk, rkID := openaiRouter(t, opts...)
-		hk.App.SSH.KeepAlive = 20 * time.Millisecond
-		time.AfterFunc(100*time.Millisecond, rk.Hold(1))
-		st, e := hk.Job(hk.SyncNow(rkID))
-		hk.Check(st == "succeeded" && applied(t, hk, rkID)["openai"].Hash == openaiHash, "keepalive %s: %s %s", name, st, e)
+	for _, tc := range []struct {
+		name string
+		opts []routingtest.RouterOption
+	}{{"direct", nil}, {"jump", []routingtest.RouterOption{routingtest.ViaJump()}}} {
+		t.Run("keepalive/"+tc.name, func(t *testing.T) {
+			hk, rk, rkID := openaiRouter(t, tc.opts...)
+			hk.App.SSH.KeepAlive = 50 * time.Millisecond
+			rel := rk.Hold(1)
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				defer rel()
+				for len(rk.Imports()) == 0 {
+					select {
+					case <-done:
+						return
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+				select {
+				case <-done:
+				case <-time.After(200 * time.Millisecond):
+				}
+			}()
+			st, e := hk.Job(hk.SyncNow(rkID))
+			hk.Check(st == "succeeded" && len(hk.Events("routing.router_sync_failed")) == 0 && len(rk.Imports()) == 1 && applied(t, hk, rkID)["openai"].Hash == openaiHash, "keepalive %s: %s %s", tc.name, st, e)
+		})
 	}
 
 	// Forgotten import, stalled jump link, lost session: reconnect, cleanup, record landed, retry no-op.
@@ -323,7 +357,7 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 			h.Mod.Routers.ImportTimeout = func(int) time.Duration { return 300 * time.Millisecond }
 		}},
 		{"jump link stalls", "", func(h *routingtest.Harness, r *routerostest.Router, id int64) {
-			h.App.SSH.KeepAlive = 20 * time.Millisecond
+			h.App.SSH.KeepAlive = 50 * time.Millisecond
 			links := sshxtest.NewLinks()
 			h.App.SSH.Dial = links.Dial
 			jump := h.JumpFake(id)
@@ -354,67 +388,84 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 
 	// Cancel & restart during forgotten import; upload stall; slow DNS padding; end-jobs & permission warning.
 	for _, cancel := range []bool{true, false} {
-		hh, rr, rid := openaiRouter(t, routingtest.ViaJump())
-		rr.ForgetImport(1)
-		hh.StartJobs()
-		job, _ := hh.Mod.Routers.SyncNow(bg, rid, access.All, "admin")
-		hh.WaitFor("import", func() bool { return len(rr.Imports()) == 1 })
-		file := routeros.FileName(strconv.FormatInt(job, 10), 1)
-		if cancel {
-			sitetest.Must(t, hh.App.Jobs.Cancel(bg, job, "admin"))
-			hh.Settle()
-		} else {
-			hh.StopJobs()
-		}
-		st, _ := hh.Job(job)
-		hh.Check(st == store.Pick(cancel, "cancelled", "interrupted") && slices.Contains(rr.Files(), file), "cancel=%v: %s", cancel, st)
-		if cancel {
-			job = hh.SyncNow(rid)
-		} else {
+		t.Run(fmt.Sprintf("forgotten_cancel_%v", cancel), func(t *testing.T) {
+			hh, rr, rid := openaiRouter(t, routingtest.ViaJump())
+			rr.ForgetImport(1)
 			hh.StartJobs()
-			hh.Settle()
-		}
-		st, _ = hh.Job(job)
-		hh.Check(st == "succeeded" && len(rr.Files()) == 0 && len(rr.Imports()) == 1, "after cancel=%v: %s", cancel, st)
+			job, _ := hh.Mod.Routers.SyncNow(bg, rid, access.All, "admin")
+			hh.WaitFor("import", func() bool { return len(rr.Imports()) == 1 })
+			file := routeros.FileName(strconv.FormatInt(job, 10), 1)
+			if cancel {
+				sitetest.Must(t, hh.App.Jobs.Cancel(bg, job, "admin"))
+				hh.Settle()
+			} else {
+				hh.StopJobs()
+			}
+			st, _ := hh.Job(job)
+			hh.Check(st == store.Pick(cancel, "cancelled", "interrupted") && slices.Contains(rr.Files(), file), "cancel=%v: %s", cancel, st)
+			if cancel {
+				job = hh.SyncNow(rid)
+			} else {
+				hh.StartJobs()
+				hh.Settle()
+			}
+			st, _ = hh.Job(job)
+			hh.Check(st == "succeeded" && len(rr.Files()) == 0 && len(rr.Imports()) == 1, "after cancel=%v: %s", cancel, st)
+		})
 	}
 
-	hu, ru, idu := openaiRouter(t, routingtest.ViaJump())
-	hu.App.SSH.KeepAlive = 20 * time.Millisecond
-	links := sshxtest.NewLinks()
-	hu.App.SSH.Dial = links.Dial
-	var once sync.Once
-	ru.Server.OnUpload(func(string) { once.Do(func() { links.Stall(hu.JumpFake(idu).Addr) }) })
-	jobU := hu.SyncNow(idu)
-	evU := hu.Events("routing.router_sync_failed")
-	hu.Check(len(evU) == 1 && strings.Contains(evU[0].Payload["error"].(string), "the connection to the router was lost"), "upload stall")
-	hu.Step(5 * time.Minute)
-	st, _ = hu.Job(jobU)
-	hu.Check(st == "succeeded" && len(ru.Imports()) == 1, "upload retry: %s", st)
+	t.Run("upload stall", func(t *testing.T) {
+		hu, ru, idu := openaiRouter(t, routingtest.ViaJump())
+		hu.App.SSH.KeepAlive = 50 * time.Millisecond
+		links := sshxtest.NewLinks()
+		hu.App.SSH.Dial = links.Dial
+		var once sync.Once
+		ru.Server.OnUpload(func(string) { once.Do(func() { links.Stall(hu.JumpFake(idu).Addr) }) })
+		jobU := hu.SyncNow(idu)
+		evU := hu.Events("routing.router_sync_failed")
+		hu.Check(len(evU) == 1 && strings.Contains(evU[0].Payload["error"].(string), "the connection to the router was lost"), "upload stall")
+		hu.Step(5 * time.Minute)
+		st, _ := hu.Job(jobU)
+		hu.Check(st == "succeeded" && len(ru.Imports()) == 1, "upload retry: %s", st)
+	})
 
-	hs, rs, ids := openaiRouter(t)
-	rs.SlowDNSRead(200 * time.Millisecond)
-	rel := rs.Hold(1)
-	go func() {
-		for len(rs.Imports()) == 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		time.Sleep(300 * time.Millisecond)
-		rel()
-	}()
-	hs.Mod.Routers.ImportTimeout = func(int) time.Duration { return 100 * time.Millisecond }
-	st, e := hs.Job(hs.SyncNow(ids))
-	hs.Check(st == "succeeded", "slow read padding: %s %s", st, e)
+	t.Run("slow DNS padding", func(t *testing.T) {
+		hs, rs, ids := openaiRouter(t)
+		rs.SlowDNSRead(200 * time.Millisecond)
+		rel := rs.Hold(1)
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			defer rel()
+			for len(rs.Imports()) == 0 {
+				select {
+				case <-done:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(300 * time.Millisecond):
+			}
+		}()
+		hs.Mod.Routers.ImportTimeout = func(int) time.Duration { return 100 * time.Millisecond }
+		st, e := hs.Job(hs.SyncNow(ids))
+		hs.Check(st == "succeeded", "slow read padding: %s %s", st, e)
+	})
 
-	he, re, ide := openaiRouter(t)
-	re.Hold(1)
-	he.Mod.Routers.ImportTimeout = func(int) time.Duration { return 300 * time.Millisecond }
-	jobE := he.SyncNow(ide)
-	he.Check(slices.Equal(re.Ended(), []int{1}) && len(re.Tags()) == 0, "ended held import: %v", re.Ended())
-	he.Step(5 * time.Minute)
-	st, _ = he.Job(jobE)
-	he.Check(st == "succeeded" && len(re.Names("openai")) == 2, "retry after end-jobs: %s", st)
-	re.DenyEndJobs()
-	sitetest.MustContain(t, he.JobLog(he.SyncNow(ide)), "Ending leftover commands failed: not enough permissions")
+	t.Run("end-jobs and permission warning", func(t *testing.T) {
+		he, re, ide := openaiRouter(t)
+		re.Hold(1)
+		he.Mod.Routers.ImportTimeout = func(int) time.Duration { return 300 * time.Millisecond }
+		jobE := he.SyncNow(ide)
+		he.Check(slices.Equal(re.Ended(), []int{1}) && len(re.Tags()) == 0, "ended held import: %v", re.Ended())
+		he.Step(5 * time.Minute)
+		st, _ := he.Job(jobE)
+		he.Check(st == "succeeded" && len(re.Names("openai")) == 2, "retry after end-jobs: %s", st)
+		re.DenyEndJobs()
+		sitetest.MustContain(t, he.JobLog(he.SyncNow(ide)), "Ending leftover commands failed: not enough permissions")
+	})
 }
 
 func TestRestartDuringImport(t *testing.T) {
