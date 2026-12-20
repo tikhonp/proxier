@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/modules/routing/catalog"
 	"github.com/tikhonp/proxier/internal/modules/routing/change"
 	"github.com/tikhonp/proxier/internal/modules/routing/conf"
@@ -20,6 +21,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/discovery/cdp"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
 	"github.com/tikhonp/proxier/internal/modules/routing/migrations"
+	"github.com/tikhonp/proxier/internal/modules/routing/mihomo"
 	"github.com/tikhonp/proxier/internal/modules/routing/mtvpn"
 	"github.com/tikhonp/proxier/internal/modules/routing/pages"
 	"github.com/tikhonp/proxier/internal/modules/routing/refresh"
@@ -32,6 +34,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/sources"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/modules/servers"
+	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/auth"
 	"github.com/tikhonp/proxier/internal/platform/db"
@@ -75,7 +78,7 @@ var (
 		events.Type{Name: "routing.catalog_refreshed", Description: "The catalog was refreshed."},
 		events.Type{Name: "routing.catalog_refresh_failed", Notify: true, Emoji: "🔴", Description: "A catalog source has failed to refresh for three days."},
 		events.Type{Name: "routing.list_created", Description: "A routing list was created."},
-		events.Type{Name: "routing.list_updated", Description: "A routing list's services, order, name, description or default changed.", Variant: lists.Change},
+		events.Type{Name: "routing.list_updated", Description: "A routing list's services, order, name, description, default or rule-provider URL changed.", Variant: lists.Change},
 		events.Type{Name: "routing.list_deleted", Description: "A routing list was deleted."},
 		events.Type{Name: "routing.list_refused_server_hostname", Description: "A change was refused: it would route a server's own hostname."},
 		events.Type{Name: "routing.shadowrocket_created", Description: "A Shadowrocket config was created."},
@@ -83,6 +86,12 @@ var (
 		events.Type{Name: "routing.shadowrocket_deleted", Description: "A Shadowrocket config was deleted."},
 		events.Type{Name: "routing.shadowrocket_agent_session_opened", Notify: true, Emoji: "🤖", Description: "A config's base config was handed to an agent: anyone holding the prompt can change it until the session ends."},
 		events.Type{Name: "routing.shadowrocket_agent_session_closed", Description: "An agent session on a base config ended (expired, revoked, replaced)."},
+		events.Type{Name: "routing.mihomo_template_created", Description: "A Mihomo template was created."},
+		events.Type{Name: "routing.mihomo_template_updated", Description: "A Mihomo template changed."},
+		events.Type{Name: "routing.mihomo_template_deleted", Description: "A Mihomo template was deleted."},
+		events.Type{Name: "routing.mihomo_config_created", Description: "A Mihomo config was created."},
+		events.Type{Name: "routing.mihomo_config_updated", Description: "A Mihomo config changed."},
+		events.Type{Name: "routing.mihomo_config_deleted", Description: "A Mihomo config was deleted."},
 		events.Type{Name: "routing.router_added", Description: "A router was added."},
 		events.Type{Name: "routing.router_updated", Description: "A router's name, connection, names or list changed."},
 		events.Type{Name: "routing.router_connected", Description: "A router connected for the first time."},
@@ -97,24 +106,28 @@ var (
 		events.Type{Name: "routing.unmanaged_tag_ignored", Description: "An unmanaged tag was ignored, or no longer ignored."},
 		events.Type{Name: "routing.discovery_completed", Description: "A discovery run finished."},
 		events.Type{Name: "routing.discovery_failed", Description: "A discovery run failed."},
-		events.Type{Name: "routing.handed_over", Description: "A removed member's lists, routers, Shadowrocket configs, custom services, imports and discovery runs went to their heir (subject: the removed member)."},
+		events.Type{Name: "routing.handed_over", Description: "A removed member's lists, routers, Shadowrocket configs, Mihomo templates and configs, custom services, imports and discovery runs went to their heir (subject: the removed member)."},
 	)
 
 	ownedTables = []auth.OwnedTable{
 		{Table: "routing_lists", Kind: "lists", Subject: "routing_list"},
 		{Table: "routing_routers", Kind: "routers", Subject: "router"},
 		{Table: "routing_shadowrocket", Kind: "shadowrocket", Subject: "shadowrocket"},
+		{Table: "routing_mihomo_templates", Kind: "mihomo_templates", Subject: "mihomo_template"},
+		{Table: "routing_mihomo_configs", Kind: "mihomo_configs", Subject: "mihomo_config"},
 		{Table: "routing_services", Kind: "services", Subject: "service"},
 		{Table: "routing_imports", Kind: "imports"},
 		{Table: "routing_discovery_runs", Kind: "discovery", Subject: "discovery"},
 	}
 
 	subjectTables = map[string][3]string{
-		"service":      {"tag", "routing_services", "/routing/services/"},
-		"shadowrocket": {"name", "routing_shadowrocket", "/routing/shadowrocket/"},
-		"router":       {"name", "routing_routers", "/routing/routers/"},
-		"routing_list": {"name", "routing_lists", "/routing/lists/"},
-		"discovery":    {"host", "routing_discovery_runs", "/routing/discover/"},
+		"service":         {"tag", "routing_services", "/routing/services/"},
+		"shadowrocket":    {"name", "routing_shadowrocket", "/routing/shadowrocket/"},
+		"mihomo_template": {"name", "routing_mihomo_templates", "/routing/mihomo/templates/"},
+		"mihomo_config":   {"name", "routing_mihomo_configs", "/routing/mihomo/configs/"},
+		"router":          {"name", "routing_routers", "/routing/routers/"},
+		"routing_list":    {"name", "routing_lists", "/routing/lists/"},
+		"discovery":       {"host", "routing_discovery_runs", "/routing/discover/"},
 	}
 )
 
@@ -122,6 +135,7 @@ type Ports struct {
 	Hostnames servers.ServerHostnames
 	Catalog   servers.EndpointCatalog
 	Dialer    servers.ProxyDialer
+	Links     subscriptions.LinkIssuer
 }
 
 type Module struct {
@@ -134,6 +148,7 @@ type Module struct {
 	Catalog           *catalog.Service
 	Shadowrocket      *shadowrocket.Service
 	ShadowrocketAgent *sragent.Service
+	Mihomo            *mihomo.Service
 	Import            *mtvpn.Service
 	Routers           *routers.Service
 	Discovery         *discovery.Service
@@ -154,7 +169,7 @@ func (*Module) EventTypes() []events.Type            { return Events }
 func (*Module) SettingsSections() []settings.Section { return []settings.Section{conf.Section} }
 func (*Module) Messages() i18n.Messages              { return messages }
 func (*Module) SubjectTypes() []string {
-	return []string{"service", "routing_list", "routing", "shadowrocket", "router", "discovery"}
+	return []string{"service", "routing_list", "routing", "shadowrocket", "mihomo_template", "mihomo_config", "router", "discovery"}
 }
 func (*Module) SettingsPages() []ui.SettingsPage {
 	return []ui.SettingsPage{{Slug: "routing", Area: access.Settings, Title: "settings.routing", Order: 38}}
@@ -167,6 +182,7 @@ func (*Module) Nav() []ui.NavItem {
 		{Group: "routing", Area: access.Routing, Label: "discovery.nav", Href: "/routing/discover", Order: 40, GoKey: "o"},
 		{Group: "routing", Area: access.Routing, Label: "routers.nav", Href: "/routing/routers", Order: 50, GoKey: "r"},
 		{Group: "routing", Area: access.Routing, Label: "shadowrocket.nav", Href: "/routing/shadowrocket", Order: 60, GoKey: "h"},
+		{Group: "routing", Area: access.Routing, Label: "mihomo.nav", Href: "/routing/mihomo", Order: 70, GoKey: "m"},
 	}
 }
 
@@ -183,11 +199,12 @@ func (m *Module) Init(d module.Deps) error {
 		},
 		Refused: func(ctx context.Context, err error, actor string) { m.Lists.Refused(ctx, err, actor) },
 	})
-	m.Lists = lists.New(lists.Deps{DB: d.DB, Events: d.Events, Services: m.Services, Hostnames: m.ports.Hostnames, Marker: m, Now: now, Log: d.Log})
+	m.Lists = lists.New(lists.Deps{DB: d.DB, Vault: d.Vault, Events: d.Events, Services: m.Services, Hostnames: m.ports.Hostnames, Marker: m, BaseURL: d.Cfg.BaseURL, Now: now, Log: d.Log})
 	m.Refresh = refresh.New(refresh.Deps{DB: d.DB, Events: d.Events, Settings: d.Settings, Jobs: d.Jobs, Services: m.Services, Lists: m.Lists, Resolver: jRes, Marker: m, Now: now, Log: d.Log})
 	m.Catalog = catalog.New(catalog.Deps{DB: d.DB, Events: d.Events, Settings: d.Settings, Jobs: d.Jobs, Services: m.Services, Lists: m.Lists, Fetch: jFetch, Endpoints: m.Endpoints, Now: now, Log: d.Log})
 	m.Shadowrocket = shadowrocket.NewService(shadowrocket.Deps{DB: d.DB, Vault: d.Vault, Events: d.Events, Lists: m.Lists, Fetch: iFetch, BaseURL: d.Cfg.BaseURL, Now: now, Log: d.Log})
 	m.ShadowrocketAgent = sragent.New(sragent.Deps{DB: d.DB, Events: d.Events, Vault: d.Vault, Shadowrocket: m.Shadowrocket, BaseURL: d.Cfg.BaseURL.String(), Now: now, Log: d.Log})
+	m.Mihomo = mihomo.NewService(mihomo.Deps{DB: d.DB, Vault: d.Vault, Events: d.Events, Lists: m.Lists, Links: m.ports.Links, BaseURL: d.Cfg.BaseURL, Now: now, Log: d.Log})
 	m.Import = mtvpn.New(mtvpn.Deps{DB: d.DB, Events: d.Events, Jobs: d.Jobs, Services: m.Services, Lists: m.Lists, Shadowrocket: m.Shadowrocket, Resolver: jRes, Fetch: iFetch, Now: now, Log: d.Log})
 	m.Routers = routers.New(routers.Deps{DB: d.DB, Events: d.Events, Settings: d.Settings, Jobs: d.Jobs, SSH: d.SSH, Tailnet: d.Tailnet, Lists: m.Lists, Services: m.Services, Catalog: m.Catalog, Now: now, Log: d.Log})
 	m.Marker = m.Routers.Marker()
@@ -251,15 +268,30 @@ func (m *Module) Mark(ctx context.Context, tx *sqlx.Tx, c change.Change) error {
 
 func (m *Module) Routes(r web.Routes) {
 	pages.Register(r, m.pageDeps())
-	m.Shadowrocket.Register(r.Public)
+	r.Public.GET("/r/:token/:file", m.servePublic)
+	r.Public.HEAD("/r/:token/:file", m.servePublic)
 	m.ShadowrocketAgent.Routes(r.Public)
+}
+
+func (m *Module) servePublic(c *echo.Context) error {
+	file := c.Param("file")
+	switch {
+	case strings.HasSuffix(file, ".conf"):
+		return m.Shadowrocket.Serve(c)
+	case file == "rules.txt" || file == "rules.yaml":
+		return m.Mihomo.ServeRules(c)
+	case strings.HasSuffix(file, ".yaml"):
+		return m.Mihomo.ServeConfig(c)
+	default:
+		return echo.ErrNotFound
+	}
 }
 
 func (m *Module) pageDeps() pages.Deps {
 	return pages.Deps{
 		Services: m.Services, Lists: m.Lists, Refresh: m.Refresh, Catalog: m.Catalog, Jobs: m.deps.Jobs, Settings: m.deps.Settings,
-		Shadowrocket: m.Shadowrocket, ShadowrocketAgent: m.ShadowrocketAgent, Import: m.Import, Routers: m.Routers, SSH: m.deps.SSH,
-		Discovery: m.Discovery, DB: m.deps.DB, Now: func() time.Time { return m.Now() },
+		Shadowrocket: m.Shadowrocket, ShadowrocketAgent: m.ShadowrocketAgent, Mihomo: m.Mihomo, Links: m.ports.Links,
+		Import: m.Import, Routers: m.Routers, SSH: m.deps.SSH, Discovery: m.Discovery, DB: m.deps.DB, Now: func() time.Time { return m.Now() },
 	}
 }
 
@@ -347,6 +379,24 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 	configs, err := m.Shadowrocket.List(ctx, scope)
 	for _, c := range configs {
 		if matches(c.Name) && add(c.Name, "/routing/shadowrocket/", c.ID, i18n.T(ctx, "shadowrocket.search", i18n.Args{"list": c.List})) {
+			return out, nil
+		}
+	}
+	if err != nil {
+		return out, err
+	}
+	mtpls, err := m.Mihomo.ListTemplates(ctx, scope)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range mtpls {
+		if matches(t.Name) && add(t.Name, "/routing/mihomo/templates/", t.ID, i18n.N(ctx, "mihomo.search.template", int64(t.Configs), i18n.Args{"version": t.Version})) {
+			return out, nil
+		}
+	}
+	mcfgs, err := m.Mihomo.ListConfigs(ctx, scope)
+	for _, c := range mcfgs {
+		if matches(c.Name) && add(c.Name, "/routing/mihomo/configs/", c.ID, i18n.T(ctx, "mihomo.search.config", i18n.Args{"list": c.List, "template": c.Template})) {
 			return out, nil
 		}
 	}

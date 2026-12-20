@@ -45,3 +45,7 @@ Exercise template and router-script agent sessions with supported clients, inclu
 ## AI IP reputation
 
 Confirm Net.Coffee automated-use permission, quotas and attribution requirements. Its anonymous API works, but no integration contract has been found. Compare results for ordinary IPv4 and IPv6 proxy exits against its pages. Verify how supported client apps preserve the selected endpoint when refreshed display names gain a different score. No Codex API exit-IP detection method is verified. See [Net.Coffee](./integrations/net-coffee.md).
+
+## Mihomo on macOS
+
+Verify Homebrew `mihomo` on a live macOS machine with `vless-xhttp-tls` endpoints from `/s/{token}?format=mihomo`. Confirm that the installed `mihomo` binary accepts `network: xhttp` and the `xhttp-opts` fields (`path`, `host`, `mode`) and passes traffic through a live Xray XHTTP server. Confirm that `proxy-providers` and `rule-providers` (`/r/{token}/rules.txt` and `/r/{token}/rules.yaml`) refresh in memory without dropping TUN connections, and check how `mihomo` handles the stub entry on disabled, expired or deleted links. See [Mihomo](./integrations/mihomo.md).

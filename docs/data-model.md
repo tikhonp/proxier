@@ -79,7 +79,7 @@ erDiagram
 
 | Entity | Important fields | Notes |
 |---|---|---|
-| **Subscription** | owner (a member), name (unique, exact match, whoever owns it), title (shown in apps), description, default format, allowed formats, score name mode, update interval (hours), hide unhealthy (on/off, which states, grace minutes), add new servers automatically + since when it is on, when `all_unhealthy` was last raised, created | |
+| **Subscription** | owner (a member), name (unique, exact match, whoever owns it), title (shown in apps), description, default format, allowed formats (defaults to `uri-plain`, `uri-base64`, `mihomo`; `uri-plain` default), score name mode, update interval (hours), hide unhealthy (on/off, which states, grace minutes), add new servers automatically + since when it is on, when `all_unhealthy` was last raised, created | |
 | **Subscription server** | subscription, server (ID from servers), server name (a copy made when it was added: names never change or get reused), position (dense 1…n), added | Order is the order apps show. A member the catalog no longer serves stays, "not in service", until its retirement removes it. |
 | **Link** | owner (a member), subscription, name (unique among links that aren't deleted), note, token 🔒 + token HMAC (unique), state (active / disabled / deleted), expiry (the first moment it is expired), language, format override, alert thresholds (override), alerts muted, when it was last alerted / warned of expiry / told it expired, created, disabled at, deleted at, last fetch (time, app, network) | Deleted links keep their token for the tombstone period ([link lifecycle](./processes/subscriptions/link-lifecycle.md)) even if their subscription is deleted; after the period ends the token is erased. |
 | **Fetch** | link, time, IP, network (IPv4 /24 or IPv6 /48), user agent, app, format (one of the subscription formats, or `page` for the link's page in a browser), outcome (ok / stub-disabled / stub-expired / stub-deleted / stub-empty) | Retention: the `subscriptions.fetch_retention` setting (90 days). |
@@ -96,15 +96,18 @@ erDiagram
     SERVICE ||--o{ LIST_SERVICE : "belongs to"
     ROUTING_LIST ||--o{ ROUTER : "is followed by"
     ROUTING_LIST ||--o{ SHADOWROCKET_CONFIG : "is followed by"
+    ROUTING_LIST ||--o{ MIHOMO_CONFIG : "is followed by"
     ROUTER ||--o{ APPLIED_TAG : holds
     ROUTER ||--o{ ROUTER_SYNC : "is synced by"
     SHADOWROCKET_CONFIG ||--o{ BASE_CONFIG_VERSION : has
+    MIHOMO_TEMPLATE ||--o{ MIHOMO_TEMPLATE_VERSION : has
+    MIHOMO_TEMPLATE ||--o{ MIHOMO_CONFIG : renders
     DISCOVERY_RUN ||--o{ DISCOVERED_HOST : finds
 ```
 
 Tables `routing_*`. The module's first migration inserts "Main" as the default list.
 
-Lists, routers, Shadowrocket configs, imports and discovery runs have an **owner**, `owner_id`: a member (no foreign key, the members are the platform's; migration 00003 gave every existing row member 1, the column's default only for those rows). A service's `owner_id` is a member for a custom service and 0 for the shared ones (`v2fly`, `iplist`, `url`); two triggers hold custom ⇔ owner > 0, which `ALTER TABLE` can't add as a check. Every query a member's request makes takes an `access.Scope` and keeps a row with `? IN (0, owner_id)` ([members](./processes/platform/members.md)).
+Lists, routers, Shadowrocket configs, Mihomo templates, Mihomo configs, imports and discovery runs have an **owner**, `owner_id`: a member (no foreign key, the members are the platform's; migration 00003 gave every existing row member 1, the column's default only for those rows). A service's `owner_id` is a member for a custom service and 0 for the shared ones (`v2fly`, `iplist`, `url`); two triggers hold custom ⇔ owner > 0, which `ALTER TABLE` can't add as a check. Every query a member's request makes takes an `access.Scope` and keeps a row with `? IN (0, owner_id)` ([members](./processes/platform/members.md)).
 
 | Entity | Important fields | Notes |
 |---|---|---|
@@ -115,7 +118,7 @@ Lists, routers, Shadowrocket configs, imports and discovery runs have an **owner
 | **Service** | owner (custom; 0 shared), tag (unique across every member), source (`v2fly` / `iplist` / `url` / `custom`), selector (the stored spelling; empty for custom), name (custom), description, origin (custom: '' / discovery / import / router), last checked, last error, consecutive failures, failing notified | The accepted snapshot is found by its status, not stored here. |
 | **Snapshot** | service, status (accepted / superseded / rejected), selector, portal and kind (iplist: site or group), suffix and exact names (sorted text, newline-joined), skipped entries (JSON), counts, hash, added / removed (against the accepted one before), rejection reason and percent lost, forced by, made by the daily round, dismissed, fetched, accepted | Exactly one accepted snapshot per service (a partial unique index). Snapshots are text, never one row per name. |
 | **Custom domain** | service, domain (punycode), exact, note (≤ 200) | Custom services only. Each save that changes the names also writes a snapshot. |
-| **Routing list** | owner, name, description, default | Exactly one default, every member's start. |
+| **Routing list** | owner, name, description, default, optional `rules_token` 🔒 + `rules_token_lookup` (HMAC, unique when set) | Exactly one default, every member's start. When `rules_token` is set, the list serves `/r/{token}/rules.txt` and `/r/{token}/rules.yaml`. |
 | **List service** | list, service, position (dense, 1..n), added | Position breaks ties in domain ownership ([ADR 0013](./adr/0013-one-owner-service-per-domain.md)). A service in a list can't be deleted. |
 | **Router** | owner, name, routing list, state (awaiting / active / paused / removing), host, port, user, jump host (host, port, user), first hop through the tailnet, address-list name, DoH-forwarder name, RouterOS version, board, connected, last seen, last sync (time, result, error), consecutive failures, failure notified, drift (tags, checked), unmanaged tags notified, untagged and infra-pin counts at the last read, awaiting until, created by | |
 | **Applied tag** | router, tag, entries hash, suffix and exact counts, applied at | What Proxier last installed. |
@@ -126,6 +129,9 @@ Lists, routers, Shadowrocket configs, imports and discovery runs have an **owner
 | **Base config version** | config, number, content, note, created | |
 | **Shadowrocket fetch** | config, time, IP, user agent | Retention 90 days. |
 | **Agent session** (Shadowrocket) | config, token lookup (HMAC; the token itself is never stored), problem, agent, opened, expires, closed and why (expired / revoked / replaced), saves, request counters | At most one open per config. Deleted with its config. |
+| **Mihomo template** (`routing_mihomo_templates`) | owner, name (unique), created | Shared versioned `config.yaml` template. Deleted only while no Mihomo config uses it. |
+| **Mihomo template version** (`routing_mihomo_template_versions`) | template, number (1, 2, ...), content, note, created | Immutable YAML snapshot, deleted on cascade with its template. |
+| **Mihomo config** (`routing_mihomo_configs`) | owner, name (unique file stem without `.yaml`), template, routing list, link (ID from subscriptions and cached `link_name`, no cross-module foreign key), token 🔒 + token lookup (HMAC, unique), enabled, created, last fetch (time, user agent) | Per-host `config.yaml` served at `/r/{token}/{name}.yaml`. Stores only the latest fetch time and user agent, with no fetch log table. |
 | **Import** | owner, state (preview / running / done / failed), routing list, rows (JSON), ignored keys, fetched base config and its URL, Shadowrocket choice and outcome (JSON), service lists that failed (JSON), job, times | Never the imported file's text. |
 | **Discovery run** | owner, input, URL visited, host, registrable domain, via (direct / server / auto), server (ID from servers, and its name), depth, state, job, title, suggestions (JSON), visits (JSON), capped, error, created, finished | Retention 30 days; screenshots are files under the data directory. |
 | **Discovered host** | run, hostname, registrable domain, class (first-party / CDN / tracker / third-party / IP literal), requests, failure on the direct visit, the visits that saw it | |

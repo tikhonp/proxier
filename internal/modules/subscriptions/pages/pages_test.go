@@ -82,6 +82,7 @@ func TestSubscriptionListPagePreviewAndSettings(t *testing.T) {
 		"apps show “Family” · 2 servers · 0 links", "Delete…", "Servers · 2", "data-sortable", `data-sort-id="1"`, `data-sort-id="2"`, "data-sort-handle",
 		`data-key="J"`, `data-key="K"`, "data-row-only", "data-sortable-form", `name="order" value="1,2"`, "Settings", `name="update_hours" value="12"`, "Save settings",
 		"Preview", "200 OK", "profile-title: base64:RmFtaWx5", "vless://••••••••@nl-1.hosts.proxier.test:443", "%2F••••••••", "Links · 0", "No links yet.",
+		`value="mihomo" checked`, `name="default_format" value="mihomo"`,
 		"Activity", "Created subscription Family", "Added nl-1", "Added de-1", `data-key="K" data-row-only disabled aria-label="Move nl-1 up"`,
 		`data-key="J" data-row-only disabled aria-label="Move de-1 down"`, `disabled title="Every active server is in it already."`,
 	}, []string{substest.Credential(1), substest.Credential(2), substest.Path(1)})
@@ -94,7 +95,14 @@ func TestSubscriptionListPagePreviewAndSettings(t *testing.T) {
 	no(t, hiddenAgain, `<input type="hidden" name="reveal" value="1">`)
 	no(t, g("/subscriptions/1/preview?format=uri-base64&reveal=1", sitetest.HX), "vless://")
 	has(t, g("/subscriptions/1/preview?format=uri-base64", sitetest.HX), "vless://••••••••@", "Sent base64-encoded")
-	code(t, h.Login.Get("/subscriptions/1/preview?format=mihomo", sitetest.HX), 400)
+	mihomoMasked := g("/subscriptions/1/preview?format=mihomo", sitetest.HX)
+	has(t, mihomoMasked, "content-type: text/yaml; charset=utf-8", "filename*=UTF-8&#39;&#39;Family.yaml", "proxies:", "type: vless", "uuid: ••••••••", "path: /••••••••", "network: xhttp", `<option value="mihomo" selected>mihomo</option>`, "Credentials and paths are masked until you reveal them.")
+	no(t, mihomoMasked, substest.Credential(1), substest.Credential(2), substest.Path(1), "Sent base64-encoded")
+	mihomoRev := h.Login.Get("/subscriptions/1/preview?format=mihomo&reveal=1", sitetest.HX)
+	mchk(t, mihomoRev.Code == 200 && mihomoRev.Header().Get("Cache-Control") == "no-store", "mihomo reveal")
+	has(t, mihomoRev.Body.String(), "content-type: text/yaml; charset=utf-8", "filename*=UTF-8&#39;&#39;Family.yaml", "proxies:", "uuid: "+substest.Credential(1), "path: "+substest.Path(2), `<input type="hidden" name="reveal" value="1">`)
+	no(t, mihomoRev.Body.String(), "••••••••", "preview-notes", "masked until")
+	code(t, h.Login.Get("/subscriptions/1/preview?format=sing-box", sitetest.HX), 400)
 	code(t, h.Login.Get("/subscriptions/99"), 404)
 	notes := regexp.MustCompile(`<div class="foot preview-notes">(.*?)</div>`)
 	for _, body := range []string{subHTML, g("/subscriptions/1/preview?format=uri-plain&reveal=0", sitetest.HX)} {
@@ -110,7 +118,7 @@ func TestSubscriptionListPagePreviewAndSettings(t *testing.T) {
 	h.Exec(`INSERT INTO subs_links (subscription_id, name, state, language, created_at, deleted_at) VALUES (1, 'Mom', 'active', 'ru', '2026-10-01T00:00:00.000Z', NULL), (1, 'Dad', 'deleted', 'ru', '2026-09-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`)
 	checkPage(t, h.Login, "/subscriptions", []string{
 		"Family", "shown in apps as “Семья”", "Friends", "nl-1", "de-1", "st-blocked", "· de-1 hidden now",
-		"uri-plain (default), uri-base64", "on · 30 min", "off", `data-href="/subscriptions/1"`, `<span class="pc-show-s">1 link</span>`, `<span class="pc-show-s">0 links</span>`,
+		"uri-plain (default), uri-base64, mihomo", "on · 30 min", "off", `data-href="/subscriptions/1"`, `<span class="pc-show-s">1 link</span>`, `<span class="pc-show-s">0 links</span>`,
 		`<span class="pc-show-s">Formats: </span>uri-plain (default)`, `<span class="pc-show-s">Hide unhealthy: </span>on · 30 min`,
 	}, []string{"No subscriptions yet"})
 	checkPage(t, h.Login, "/subscriptions/1/delete", []string{"Delete Family?", "Links still point to it", "Mom", `class="pc-btn pc-dng" disabled`}, []string{"Dad", "Deleted links"})
@@ -163,6 +171,15 @@ func TestSubscriptionListPagePreviewAndSettings(t *testing.T) {
 	r(op, form, op+"?saved=0")
 	has(t, g(op+"?saved=0"), "No changes.")
 	chk(t, len(h.Events("subscription.updated")) == beforeUpd+1, "unchanged")
+	mihomoForm := formValues(h, ops, "default_format", "mihomo")
+	mihomoForm["format"] = []string{"uri-plain", "mihomo"}
+	r(op, mihomoForm, op+"?saved=1")
+	has(t, g(op+"?saved=1"), "content-type: text/yaml; charset=utf-8", "proxies:", `value="mihomo" checked`, `name="default_format" value="mihomo" checked`)
+	chk(t, h.GetSub(ops).DefaultFormat == "mihomo" && slices.Equal(h.GetSub(ops).Formats, []string{"uri-plain", "mihomo"}), "saved mihomo")
+	noMihomo := formValues(h, ops, "default_format", "uri-plain")
+	noMihomo["format"] = []string{"uri-plain"}
+	r(op, noMihomo, op+"?saved=1")
+	code(t, h.Login.Get(op+"/preview?format=mihomo", sitetest.HX), 400)
 	getS := func(k string) string { v, _ := h.App.Settings.Get(t.Context(), k); return v }
 	defaults := func(over ...string) url.Values {
 		v := vals(over...)
@@ -298,15 +315,17 @@ func TestLinkListFiltersNewFormAndDetail(t *testing.T) {
 	r2(href+"/expiry", vals("expiry", "on", "expiry_date", "2026-12-01", "expiry_time", "18:00"), href)
 	has(t, g2(href+"/expiry"), `value="on" checked`, `value="2026-12-01"`, `value="18:00"`, "Works until 1 Dec 2026, 18:00, Europe/Moscow time.")
 	has(t, g2(href), "Friends · until 1 Dec 2026, 18:00 · English")
-	has(t, g2(href+"/edit"), "Edit Alex", "The subscription&#39;s default (uri-plain)", `<option value="uri-base64">`)
+	has(t, g2(href+"/edit"), "Edit Alex", "The subscription&#39;s default (uri-plain)", `<option value="uri-base64">`, `<option value="mihomo">`)
 	has(t, p2(href+"/edit", vals("name", "", "language", "en"), 422), "Give it a name.")
+	r2(href+"/edit", vals("name", "Alex — Pixel", "language", "ru", "format", "mihomo", "note", "new phone"), href)
+	checkPage(t, h2.Login, href, []string{"<dd>mihomo</dd>", "content-type: text/yaml; charset=utf-8", "filename*=UTF-8&#39;&#39;Friends.yaml", "proxies:", "uuid: ••••••••", "path: /••••••••"}, []string{substest.Credential(2)})
 	r2(href+"/edit", vals("name", "Alex — Pixel", "language", "ru", "format", "uri-base64", "note", "new phone"), href)
 	r2(href+"/delete", nil, "/links")
-	for _, typ := range []string{"link.disabled", "link.enabled", "link.token_regenerated", "link.subscription_changed", "link.expiry_changed", "link.changed", "link.deleted"} {
+	for _, typ := range []string{"link.disabled", "link.enabled", "link.token_regenerated", "link.subscription_changed", "link.expiry_changed", "link.deleted"} {
 		ev := h2.Events(typ)
 		chk(t, len(ev) == 1 && ev[0].Actor == events.MemberActor(1) && ev[0].Subject.String() == "link:"+strconv.FormatInt(id, 10), "%s", typ)
 	}
-	chk(t, h2.Events("link.changed")[0].Payload["fields"] == "name, note, language, format", "fields")
+	chk(t, len(h2.Events("link.changed")) == 2 && h2.Events("link.changed")[0].Payload["fields"] == "name, note, language, format" && h2.Events("link.changed")[1].Payload["fields"] == "format", "fields")
 
 	mom, momTok := h2.Link(fam2, "Mom2")
 	dad2, _ := h2.Link(fam2, "Dad2")

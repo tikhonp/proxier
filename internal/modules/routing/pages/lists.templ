@@ -49,7 +49,7 @@ templ rlistPage(s ui.Shell, v listPageView) {
 				<div class="actions">@ui.ActionButton(actG("lists.add", listHref(l.ID)+"/add", "n", ui.Primary, false))</div>
 			}
 		</div>
-		@ui.OptAlert("pine", "status", v.Band)
+		@ui.OptAlert(v.BandKind, "status", v.Band)
 		<div class="subcols">
 			<div class="col-l">@membersArea(v.Members)</div>
 			<div class="col-r">
@@ -65,6 +65,26 @@ templ rlistPage(s ui.Shell, v listPageView) {
 							<span class="sm subtle">{ joinDot(t.Word, t.Note) }</span>
 						</div>
 					}
+				}
+				@ui.Area(tr(ctx, "lists.area.rules"), "") {
+					<div class="area-body stacked">
+						if l.HasRulesToken {
+							@ui.SecretURL(listRulesURLView(ctx, l.ID, v.RulesTxtURL, v.RulesMaskedTxt, false))
+							<div class="inline-fields">
+								<button type="button" class="pc-btn pc-sm" data-copy={ v.RulesYAMLURL } data-action="lists.rules.copy_yaml">{ tr(ctx, "lists.rules.copy_yaml") }</button>
+								if v.Members.CanChange {
+									@ui.ActionButton(confirmAct("lists.rules.regenerate", "lists.rules.regenerate", listHref(l.ID)+"/rules-token/regenerate", ui.Ordinary, true, "", 2, tr(ctx, "lists.rules.regen.title", A{"name": l.Name}), tr(ctx, "lists.rules.regen.body")))
+									@ui.ActionButton(confirmAct("lists.rules.disable", "lists.rules.disable", listHref(l.ID)+"/rules-token/disable", ui.Ordinary, true, "", 1, tr(ctx, "lists.rules.disable.title", A{"name": l.Name}), tr(ctx, "lists.rules.disable.body")))
+								}
+							</div>
+							<p class="sm subtle">{ tr(ctx, "lists.rules.note") }</p>
+						} else {
+							<p class="sm subtle">{ tr(ctx, "lists.rules.off") }</p>
+							if v.Members.CanChange {
+								<div>@ui.ActionButton(actP("lists.rules.enable", listHref(l.ID)+"/rules-token/enable", "", ui.Ordinary, true))</div>
+							}
+						}
+					</div>
 				}
 				@ui.Area(tr(ctx, "lists.area.warnings", A{"n": len(v.Warnings)}), "") {
 					@optP("subtle area-body", cond(len(v.Warnings) == 0, tr(ctx, "lists.warnings.none")))

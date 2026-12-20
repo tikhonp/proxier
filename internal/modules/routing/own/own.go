@@ -57,6 +57,38 @@ func (r Result) Count() (n int) {
 	return n
 }
 
+// Prune drops every rule already covered by a suffix domain in r, for targets
+// whose suffix matching covers all subdomains (Shadowrocket, Mihomo).
+func Prune(r Result) Result {
+	suffixes := map[string]bool{}
+	for _, o := range r.Services {
+		for _, n := range o.Suffix {
+			suffixes[n] = true
+		}
+	}
+	under := func(n string) bool {
+		return slices.ContainsFunc(domain.Parents(n), func(p string) bool { return suffixes[p] })
+	}
+	out := Result{Services: make([]Owned, 0, len(r.Services))}
+	for _, o := range r.Services {
+		kept := Owned{ServiceID: o.ServiceID, Tag: o.Tag, Total: o.Total}
+		for _, n := range o.Suffix {
+			if !under(n) {
+				kept.Suffix = append(kept.Suffix, n)
+			}
+		}
+		for _, n := range o.Exact {
+			if !suffixes[n] && !under(n) {
+				kept.Exact = append(kept.Exact, n)
+			}
+		}
+		if kept.Count() > 0 {
+			out.Services = append(out.Services, kept)
+		}
+	}
+	return out
+}
+
 func cmpName(aName string, aExact bool, bName string, bExact bool) int {
 	return cmp.Or(strings.Compare(aName, bName), cmp.Compare(b2i(aExact), b2i(bExact)))
 }

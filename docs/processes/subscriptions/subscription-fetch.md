@@ -2,7 +2,7 @@
 
 **Actors**: a client app (any app that understands subscription URLs), or the link holder's browser; the public endpoint `GET /s/{token}`; servers (through `EndpointCatalog`).
 
-This is the only thing link holders ever touch. An app requests the link's URL and receives connection URIs in the link's format, with headers that tell it the title, the refresh interval and the expiry. A browser that opens the URL gets the link's page instead, which helps the person install an app and add the link to it. Outputs are computed on every fetch from current data. Nothing is cached, so a rotation or a health change is visible on the very next fetch. Format details: [subscription format](../../integrations/subscription-format.md).
+This is the only thing link holders ever touch. An app requests the link's URL and receives connection URIs or a Mihomo YAML proxy list in the link's format, with headers that tell it the title, the refresh interval and the expiry. A browser that opens the URL gets the link's page instead, which helps the person install an app and add the link to it. Outputs are computed on every fetch from current data. Nothing is cached, so a rotation or a health change is visible on the very next fetch. Format details: [subscription format](../../integrations/subscription-format.md).
 
 ## Steps
 
@@ -17,13 +17,13 @@ This is the only thing link holders ever touch. An app requests the link's URL a
    | disabled | stub "⛔ Link disabled · {contact}" | `stub-disabled` |
    | expired | stub "⏳ Expired on {date} · {contact}" | `stub-expired` |
    | the subscription has no servers | stub "⚠️ No servers yet" | `stub-empty` |
-   | otherwise | the servers' connection URIs | `ok` |
+   | otherwise | the servers' connection URIs, or YAML `proxies:` entries for `mihomo` | `ok` |
 
 5. For `ok`:
    1. Take the subscription's servers in order, then each server's endpoints in endpoint order.
    2. If **hide unhealthy** is on, drop the servers whose health state has been a hidden state for at least the grace period.
    3. If that drops every server, keep them all and raise `subscription.all_unhealthy` (at most once an hour per subscription).
-   4. Build each connection URI through the endpoint type, named with the endpoint's display name ("🇳🇱 Netherlands 1": the server's country, its English name, whatever the link's language; the link's language changes only its stub entries).
+   4. Build each entry through the endpoint type: a connection URI for `uri-plain` and `uri-base64`, or a YAML proxy entry for `mihomo`. Each entry uses the endpoint's display name ("🇳🇱 Netherlands 1": the server's country, its English name, whatever the link's language; the link's language changes only its stub entries).
 6. Choose the browser page or connection list. With no `?format=` override, a **Browser** user agent receives the page only when `Accept` contains `text/html`. Browser detection requires Mozilla and no recognized app. See [app detection](../../integrations/subscription-format.md#app-detection).
 
    A **Link preview** user agent receives the page regardless of `Accept`, provided it has no format override. Other requests receive the list, including apps asking for HTML, browsers asking for `*/*` and browsers specifying `?format=`. The page uses the link's language. See [browser page](../../integrations/subscription-format.md#browser-page).
@@ -36,13 +36,13 @@ This is the only thing link holders ever touch. An app requests the link's URL a
 
 | Header | Value |
 |---|---|
-| `Content-Type` | `text/plain; charset=utf-8` |
+| `Content-Type` | `text/plain; charset=utf-8` for `uri-plain` and `uri-base64`; `text/yaml; charset=utf-8` for `mihomo` |
 | `Cache-Control` | `no-store` |
 | `X-Robots-Tag` | `noindex` |
 | `profile-title` | `base64:` + base64 of the subscription's title |
 | `profile-update-interval` | the subscription's update interval, in hours |
 | `subscription-userinfo` | `upload=0; download=0; total=0; expire=<unix time of the last second the link works, or 0>` |
-| `content-disposition` | `inline; filename*=UTF-8''<percent-encoded title>.txt` |
+| `content-disposition` | `inline; filename*=UTF-8''<percent-encoded title>.txt` for `uri-plain` and `uri-base64`, or `.yaml` for `mihomo` |
 
 Stub entries are served with the same headers and a `200`, so apps accept them and replace their list. The four `profile-*`, `subscription-userinfo` and `content-disposition` names are sent in lower case, as written.
 
@@ -55,7 +55,7 @@ The page is `200` with `Content-Type: text/html; charset=utf-8`, `Cache-Control:
 - A response never reveals whether a token exists beyond what its output says: unknown tokens all get the same `404`.
 - Optional score suffixes come only from the servers catalog. Fetches perform no remote reputation request. Missing, stale, invalidated or disabled scores add no suffix.
 - The output is computed fresh on every request. No caching anywhere, including the gateway (`no-store`).
-- A format's output never contains anything but connection URIs: no comments, nothing about members. The page shows the subscription's title, the link's expiry, its URL, the apps and the contact: nothing about servers, members or other links.
+- A format's output contains only the rendered proxy entries (`vless://` lines or YAML `proxies:` entries), with no comments and nothing about members. The page shows the subscription's title, the link's expiry, its URL, the apps and the contact: nothing about servers, members or other links.
 - The client IP is `X-Real-IP` when the request comes from a trusted proxy, otherwise the socket address.
 - `HEAD` returns the same headers as `GET` without a body, the page's for a browser, and doesn't record a fetch.
 - Tokens are case-sensitive, and a trailing slash is not part of the token (`/s/{token}/` is the same URL).
@@ -64,8 +64,10 @@ The page is `200` with `Content-Type: text/html; charset=utf-8`, `Cache-Control:
 ## Edge cases (each is a test)
 
 - Valid active link, "Family" = nl-1, de-1 → two `vless://` lines in order, named "🇳🇱 Netherlands 1" and "🇩🇪 Germany 1", plus the headers.
-- The same with `?format=uri-base64` (allowed) → the base64 of the two lines.
-- `?format=mihomo` (not a format) → `400`.
+- The same with `?format=uri-base64` (allowed) returns the base64 of the two lines.
+- The same with `?format=mihomo` (allowed) returns `200`, `Content-Type: text/yaml; charset=utf-8`, `content-disposition` ending in `.yaml`, and a YAML `proxies:` list with `vless-xhttp-tls` entries.
+- `?format=mihomo` on a disabled, expired, deleted or empty link returns `200` with a single unreachable YAML stub proxy carrying the localized stub text.
+- `?format=mihomo` when disallowed on the subscription, or an unknown format name, returns `400`.
 - A token that doesn't exist → `404`, nothing recorded.
 - A regenerated link's old token → `404`.
 - Disabled link → `200`, one stub entry named "⛔ Link disabled · @owner".

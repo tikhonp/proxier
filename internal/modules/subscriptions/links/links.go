@@ -559,7 +559,7 @@ func (s *Service) servePublic(c *echo.Context) error {
 	if query == "" {
 		h.Set("Vary", "Accept, User-Agent")
 	}
-	ct, recFmt, body := "text/plain; charset=utf-8", sv.Format, sv.Body
+	ct, recFmt, body := cmp.Or(sv.ContentType, "text/plain; charset=utf-8"), sv.Format, sv.Body
 	if query == "" && (app == previewApp || app == "Browser" && strings.Contains(strings.ToLower(strings.Join(req.Header.Values("Accept"), ",")), "text/html")) {
 		ct, recFmt = "text/html; charset=utf-8", "page"
 		if !isHead {

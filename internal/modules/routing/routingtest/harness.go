@@ -4,6 +4,8 @@ package routingtest
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"maps"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/routing"
@@ -46,6 +49,7 @@ type Harness struct {
 	Login   *sitetest.Login
 	Up      *sourcestest.Upstream
 	Servers *Servers
+	Links   *FakeLinks
 	Marks   *change.Recorder
 
 	mu       sync.Mutex
@@ -56,8 +60,10 @@ type Harness struct {
 
 type Option func(*options)
 type options struct {
-	log     io.Writer
-	browser discovery.Browser
+	log      io.Writer
+	browser  discovery.Browser
+	links    subscriptions.LinkIssuer
+	linksSet bool
 }
 type RouterOption func(*routerOpts)
 type routerOpts struct {
@@ -66,9 +72,12 @@ type routerOpts struct {
 }
 
 func WithBrowser(b discovery.Browser) Option { return func(o *options) { o.browser = b } }
-func LogTo(w io.Writer) Option               { return func(o *options) { o.log = w } }
-func ViaJump() RouterOption                  { return func(o *routerOpts) { o.jump = true } }
-func OwnedBy(w access.Who) RouterOption      { return func(o *routerOpts) { o.who = w } }
+func WithLinks(l subscriptions.LinkIssuer) Option {
+	return func(o *options) { o.links, o.linksSet = l, true }
+}
+func LogTo(w io.Writer) Option          { return func(o *options) { o.log = w } }
+func ViaJump() RouterOption             { return func(o *routerOpts) { o.jump = true } }
+func OwnedBy(w access.Who) RouterOption { return func(o *routerOpts) { o.who = w } }
 
 func Check(t testing.TB, ok bool, format string, args ...any) {
 	if t.Helper(); !ok {
@@ -96,7 +105,15 @@ func New(t *testing.T, opts ...Option) *Harness {
 		opt(&o)
 	}
 	srv, marks, up := &Servers{}, &change.Recorder{}, sourcestest.New(t)
-	mod := routing.New(routing.Ports{Hostnames: srv, Catalog: srv, Dialer: srv})
+	var fakeLinks *FakeLinks
+	linksPort := o.links
+	if !o.linksSet {
+		fakeLinks = &FakeLinks{}
+		linksPort = fakeLinks
+	} else if fl, ok := o.links.(*FakeLinks); ok {
+		fakeLinks = fl
+	}
+	mod := routing.New(routing.Ports{Hostnames: srv, Catalog: srv, Dialer: srv, Links: linksPort})
 	mod.Endpoints, mod.Marker = up.Endpoints(), marks
 	if o.browser != nil {
 		mod.Browser, mod.ChromiumPeer = o.browser, "127.0.0.1:9222"
@@ -104,7 +121,7 @@ func New(t *testing.T, opts ...Option) *Harness {
 	site := sitetest.New(t, sitetest.Options{Modules: []module.Module{mod}, Log: o.log})
 	site.SetNow(time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))
 	mod.Now, mod.Marker, site.App.Jobs.Now = site.Clock, tee{marks, mod.Marker}, site.Clock
-	return &Harness{Site: site, Mod: mod, Login: site.SignIn(""), Up: up, Servers: srv, Marks: marks}
+	return &Harness{Site: site, Mod: mod, Login: site.SignIn(""), Up: up, Servers: srv, Links: fakeLinks, Marks: marks}
 }
 
 type tee struct{ a, b change.Marker }
@@ -321,7 +338,7 @@ func WithServers(t *testing.T) (*serverstest.Harness, *routing.Module) {
 	h := serverstest.NewHarness(t, serverstest.StubProxy(), serverstest.WithModules(func(m *servers.Module) []module.Module {
 		subs := subscriptions.New(subscriptions.Ports{Catalog: m.EndpointCatalog(), Rotator: m.Rotator()})
 		m.SetUsage(subs.Usage())
-		rt = routing.New(routing.Ports{Hostnames: m.ServerHostnames(), Catalog: m.EndpointCatalog(), Dialer: m.ProxyDialer()})
+		rt = routing.New(routing.Ports{Hostnames: m.ServerHostnames(), Catalog: m.EndpointCatalog(), Dialer: m.ProxyDialer(), Links: subs.LinkIssuer()})
 		rt.Endpoints = up.Endpoints()
 		m.SetRouting(rt.Guard())
 		return []module.Module{subs, rt}
@@ -399,7 +416,132 @@ func (s *Servers) Server(_ context.Context, id int64) (ep servers.ServerEndpoint
 }
 
 var (
-	_ servers.ServerHostnames = (*Servers)(nil)
-	_ servers.EndpointCatalog = (*Servers)(nil)
-	_ servers.ProxyDialer     = (*Servers)(nil)
+	_ servers.ServerHostnames  = (*Servers)(nil)
+	_ servers.EndpointCatalog  = (*Servers)(nil)
+	_ servers.ProxyDialer      = (*Servers)(nil)
+	_ subscriptions.LinkIssuer = (*FakeLinks)(nil)
 )
+
+// FakeLinks is an in-memory subscriptions.LinkIssuer for routing unit and page tests.
+type FakeLinks struct {
+	mu     sync.Mutex
+	subs   []fakeSub
+	links  []fakeLink
+	issued int
+	seq    int
+}
+type fakeSub struct {
+	id, owner int64
+	name      string
+	servers   int
+}
+type fakeLink struct {
+	owner int64
+	link  subscriptions.IssuedLink
+}
+
+func (f *FakeLinks) nextURL(name string) string {
+	f.seq++
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", name, f.seq)))
+	return "http://proxier.test/s/" + hex.EncodeToString(sum[:16])
+}
+func (f *FakeLinks) AddSub(owner int64, name string, servers int) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := int64(len(f.subs) + 1)
+	f.subs = append(f.subs, fakeSub{id: id, owner: owner, name: name, servers: servers})
+	return id
+}
+func (f *FakeLinks) addLink(owner int64, name, sub, state string) subscriptions.IssuedLink {
+	l := subscriptions.IssuedLink{ID: int64(len(f.links) + 1), Name: name, Subscription: sub, State: state, URL: f.nextURL(name)}
+	f.links = append(f.links, fakeLink{owner: owner, link: l})
+	return l
+}
+func (f *FakeLinks) Add(owner int64, name, sub, state string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.addLink(owner, name, sub, cmp.Or(state, "active")).ID
+}
+func (f *FakeLinks) SetState(id int64, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.links, func(l fakeLink) bool { return l.link.ID == id }); i >= 0 {
+		f.links[i].link.State = state
+	}
+}
+func (f *FakeLinks) Delete(id int64) { f.SetState(id, "deleted") }
+func (f *FakeLinks) Regenerate(id int64) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.links, func(l fakeLink) bool { return l.link.ID == id }); i >= 0 {
+		f.links[i].link.URL = f.nextURL(f.links[i].link.Name)
+		return f.links[i].link.URL
+	}
+	return ""
+}
+func (f *FakeLinks) Issued() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.issued
+}
+func (f *FakeLinks) Subscriptions(_ context.Context, scope access.Scope) (out []subscriptions.IssuerSubscription, _ error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.subs {
+		if scope.Reads(s.owner) {
+			out = append(out, subscriptions.IssuerSubscription{ID: s.id, Name: s.name, Servers: s.servers})
+		}
+	}
+	slices.SortFunc(out, func(a, b subscriptions.IssuerSubscription) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+func (f *FakeLinks) Links(_ context.Context, scope access.Scope) (out []subscriptions.IssuedLink, _ error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range f.links {
+		if entry.link.State != "deleted" && scope.Reads(entry.owner) {
+			l := entry.link
+			l.URL = ""
+			out = append(out, l)
+		}
+	}
+	slices.SortFunc(out, func(a, b subscriptions.IssuedLink) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+func (f *FakeLinks) Link(_ context.Context, id int64, scope access.Scope) (subscriptions.IssuedLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.links, func(l fakeLink) bool { return l.link.ID == id }); i >= 0 && scope.Reads(f.links[i].owner) {
+		l := f.links[i].link
+		if l.State == "deleted" {
+			l.URL = ""
+		}
+		return l, nil
+	}
+	return subscriptions.IssuedLink{}, subscriptions.ErrLinkNotFound
+}
+func (f *FakeLinks) Issue(_ context.Context, _ *sqlx.Tx, w access.Who, name string, subID int64, _ string) (subscriptions.IssuedLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name, fe, subName := strings.TrimSpace(name), subscriptions.FieldErrors{}, ""
+	if n := utf8.RuneCountInString(name); n < 1 || n > 60 {
+		fe["name"] = "links.err.name"
+	} else if slices.ContainsFunc(f.links, func(l fakeLink) bool { return l.link.Name == name && l.link.State != "deleted" }) {
+		fe["name"] = "links.err.name_taken"
+	}
+	subScope := w.Scope(access.Subscriptions).Writable()
+	if i := slices.IndexFunc(f.subs, func(s fakeSub) bool { return s.id == subID && subScope.Reads(s.owner) }); i >= 0 {
+		subName = f.subs[i].name
+	} else {
+		fe["subscription"] = "links.err.subscription"
+	}
+	if len(fe) > 0 {
+		return subscriptions.IssuedLink{}, fe
+	}
+	f.issued++
+	return f.addLink(w.Member, name, subName, "active"), nil
+}

@@ -27,13 +27,60 @@ func TestSubscriptionsMigrationsAndConstraints(t *testing.T) {
 	if n := count(); n != 7 {
 		t.Fatalf("up: %d", n)
 	}
-	for range 3 {
+	for range 4 {
 		sitetest.Must(t, db.MigrateDown(ctx, d0, dbtest.Discard, src))
 	}
 	if n := count(); n != 0 {
 		t.Fatalf("down: %d", n)
 	}
 	sitetest.Must(t, db.MigrateUp(ctx, d0, dbtest.Discard, srcs...))
+
+	// Migration 00004: backfill default formats without clobbering custom subsets, and clean down/up round-trip.
+	dbtest.DownTo(t, d0, src, 3)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (1, 'Default', 'Default', 'uri-plain,uri-base64', 'uri-plain', ?)`, now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (2, 'DefaultB64', 'DefaultB64', 'uri-plain,uri-base64', 'uri-base64', ?)`, now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (3, 'PlainOnly', 'PlainOnly', 'uri-plain', 'uri-plain', ?)`, now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (4, 'B64Only', 'B64Only', 'uri-base64', 'uri-base64', ?)`, now)
+	sitetest.Must(t, db.MigrateUp(ctx, d0, dbtest.Discard, src))
+	type subFmt struct {
+		Name, Formats, DefaultFormat string
+	}
+	wantFmts := func(want []subFmt) {
+		t.Helper()
+		got, err := db.Select[subFmt](ctx, d0.R, `SELECT name, formats, default_format AS defaultformat FROM subs_subscriptions ORDER BY id`)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("formats: got %+v (err %v), want %+v", got, err, want)
+		}
+	}
+	wantFmts([]subFmt{
+		{"Default", "uri-plain,uri-base64,mihomo", "uri-plain"},
+		{"DefaultB64", "uri-plain,uri-base64,mihomo", "uri-base64"},
+		{"PlainOnly", "uri-plain", "uri-plain"},
+		{"B64Only", "uri-base64", "uri-base64"},
+	})
+	dbtest.MustExec(t, d0, `UPDATE subs_subscriptions SET default_format = 'mihomo' WHERE id = 1`)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_links (subscription_id, name, token, token_lookup, state, language, format, created_at) VALUES (1, 'MihomoLink', ?, ?, 'active', 'en', 'mihomo', ?)`, []byte("m"), []byte("lm"), now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_links (subscription_id, name, token, token_lookup, state, language, format, created_at) VALUES (2, 'B64Link', ?, ?, 'active', 'en', 'uri-base64', ?)`, []byte("b"), []byte("lb"), now)
+	dbtest.DownTo(t, d0, src, 3)
+	wantFmts([]subFmt{
+		{"Default", "uri-plain,uri-base64", "uri-plain"},
+		{"DefaultB64", "uri-plain,uri-base64", "uri-base64"},
+		{"PlainOnly", "uri-plain", "uri-plain"},
+		{"B64Only", "uri-base64", "uri-base64"},
+	})
+	if mFmt, err := db.Get[sql.NullString](ctx, d0.R, `SELECT format FROM subs_links WHERE name = 'MihomoLink'`); err != nil || mFmt.Valid {
+		t.Fatalf("mihomo link format after down: %+v %v", mFmt, err)
+	}
+	if bFmt, err := db.Get[sql.NullString](ctx, d0.R, `SELECT format FROM subs_links WHERE name = 'B64Link'`); err != nil || !bFmt.Valid || bFmt.String != "uri-base64" {
+		t.Fatalf("b64 link format after down: %+v %v", bFmt, err)
+	}
+	sitetest.Must(t, db.MigrateUp(ctx, d0, dbtest.Discard, src))
+	wantFmts([]subFmt{
+		{"Default", "uri-plain,uri-base64,mihomo", "uri-plain"},
+		{"DefaultB64", "uri-plain,uri-base64,mihomo", "uri-base64"},
+		{"PlainOnly", "uri-plain", "uri-plain"},
+		{"B64Only", "uri-base64", "uri-base64"},
+	})
 
 	d := dbtest.Open(t, src)
 	dbtest.MustExec(t, d, `INSERT INTO subs_subscriptions (id, name, title, created_at) VALUES (1, 'Family', 'Семья', ?)`, now)

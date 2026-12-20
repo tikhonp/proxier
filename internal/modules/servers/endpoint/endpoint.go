@@ -35,8 +35,30 @@ type Type struct {
 	Name        string
 	Check       func(e render.RenderedEndpoint) []string
 	URI         func(e Endpoint) string
+	Mihomo      func(e Endpoint) any
 	ProxyConfig func(e Endpoint, o ProxyOptions) ([]byte, error)
 	Mask        func(e Endpoint) Endpoint
+}
+
+type MihomoProxy struct {
+	Name              string           `yaml:"name"`
+	Type              string           `yaml:"type"`
+	Server            string           `yaml:"server"`
+	Port              int              `yaml:"port"`
+	UUID              string           `yaml:"uuid,omitempty"`
+	UDP               bool             `yaml:"udp,omitempty"`
+	TLS               bool             `yaml:"tls,omitempty"`
+	ServerName        string           `yaml:"servername,omitempty"`
+	ClientFingerprint string           `yaml:"client-fingerprint,omitempty"`
+	ALPN              []string         `yaml:"alpn,omitempty"`
+	Network           string           `yaml:"network,omitempty"`
+	XHTTPOpts         *MihomoXHTTPOpts `yaml:"xhttp-opts,omitempty"`
+}
+
+type MihomoXHTTPOpts struct {
+	Path string `yaml:"path,omitempty"`
+	Host string `yaml:"host,omitempty"`
+	Mode string `yaml:"mode,omitempty"`
 }
 
 const (
@@ -48,7 +70,7 @@ var (
 	xhttpModes   = []string{"auto", "packet-up", "stream-up", "stream-one"}
 	fingerprints = []string{"chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized", "randomizednoalpn"}
 	pathPattern  = regexp.MustCompile(`^/[A-Za-z0-9._~\-/]*$`)
-	registry     = map[string]Type{VlessXHTTPTLS: {Name: VlessXHTTPTLS, Check: checkVlessXHTTP, URI: uriVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP}}
+	registry     = map[string]Type{VlessXHTTPTLS: {Name: VlessXHTTPTLS, Check: checkVlessXHTTP, URI: uriVlessXHTTP, Mihomo: mihomoVlessXHTTP, ProxyConfig: configVlessXHTTP, Mask: maskVlessXHTTP}}
 	maskedUnesc  = strings.NewReplacer(url.QueryEscape(Masked), Masked, url.PathEscape(Masked), Masked)
 )
 
@@ -79,6 +101,31 @@ func MaskedURI(e Endpoint) (string, error) {
 		e = t.Mask(e)
 	}
 	return maskedUnesc.Replace(t.URI(e)), nil
+}
+
+func Mihomo(e Endpoint) (any, error) {
+	t, err := lookupOrErr(e)
+	if err != nil {
+		return nil, err
+	}
+	if t.Mihomo == nil {
+		return nil, fmt.Errorf("endpoint %s: %q has no mihomo format", e.Key, e.Type)
+	}
+	return t.Mihomo(e), nil
+}
+
+func MaskedMihomo(e Endpoint) (any, error) {
+	t, err := lookupOrErr(e)
+	if err != nil {
+		return nil, err
+	}
+	if t.Mihomo == nil {
+		return nil, fmt.Errorf("endpoint %s: %q has no mihomo format", e.Key, e.Type)
+	}
+	if t.Mask != nil {
+		e = t.Mask(e)
+	}
+	return t.Mihomo(e), nil
 }
 
 func Check(e render.RenderedEndpoint) []string {
@@ -141,6 +188,37 @@ func checkVlessXHTTP(e render.RenderedEndpoint) []string {
 
 func xhttpHost(e Endpoint) string { return cmp.Or(e.Params["host"], e.Host) }
 
+func alpnList(raw string) []string {
+	var out []string
+	for _, a := range strings.Split(raw, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func mihomoVlessXHTTP(e Endpoint) any {
+	return MihomoProxy{
+		Name:              cmp.Or(e.DisplayName, e.Host),
+		Type:              "vless",
+		Server:            e.Host,
+		Port:              e.Port,
+		UUID:              e.Credential,
+		UDP:               true,
+		TLS:               true,
+		ServerName:        e.Params["sni"],
+		ClientFingerprint: e.Params["fp"],
+		ALPN:              alpnList(e.Params["alpn"]),
+		Network:           "xhttp",
+		XHTTPOpts: &MihomoXHTTPOpts{
+			Path: e.Params["path"],
+			Host: xhttpHost(e),
+			Mode: e.Params["mode"],
+		},
+	}
+}
+
 func uriVlessXHTTP(e Endpoint) string {
 	q := url.QueryEscape
 	u := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=%s&host=%s&alpn=%s&type=xhttp&path=%s&mode=%s",
@@ -155,13 +233,7 @@ func configVlessXHTTP(e Endpoint, o ProxyOptions) ([]byte, error) {
 	if errs := checkVlessXHTTP(render.RenderedEndpoint{Key: e.Key, Type: e.Type, Host: e.Host, Credential: e.Credential, Port: e.Port, Params: e.Params}); len(errs) > 0 {
 		return nil, fmt.Errorf("endpoint %s: %s", e.Key, errs[0])
 	}
-	var alpn []string
-	for _, a := range strings.Split(e.Params["alpn"], ",") {
-		if a = strings.TrimSpace(a); a != "" {
-			alpn = append(alpn, a)
-		}
-	}
-	tls := map[string]any{"serverName": e.Params["sni"], "fingerprint": e.Params["fp"], "alpn": alpn}
+	tls := map[string]any{"serverName": e.Params["sni"], "fingerprint": e.Params["fp"], "alpn": alpnList(e.Params["alpn"])}
 	if o.PinCert != "" {
 		tls["pinnedPeerCertSha256"] = o.PinCert
 	}

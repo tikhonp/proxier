@@ -20,6 +20,7 @@ Proxier runs these tasks as one service. Members use the web UI, background jobs
 - **Link holders** (family, friends, members' own devices) never sign in. They see only what their app gets from their link (connection URIs, a title and an expiry date) and, opened in a browser, the link's page: which app to install and a button that adds the link to it.
 - **Routers** are MikroTiks that Proxier reaches over SSH, directly or through a jump host on the tailnet, to keep their domain lists in sync. A new router downloads its filled-in setup script from a fetch URL.
 - **Shadowrocket** on the phone subscribes to a hosted config URL.
+- **Mihomo** machines and Clash-compatible apps fetch YAML proxy providers from subscription links, domain rule-providers from routing lists, and per-host top-level configs rendered from shared templates.
 
 ## Modules
 
@@ -29,8 +30,8 @@ Proxier is one service made of separate modules. Each can be changed or left out
 |---|---|---|
 | **Platform** | Sign-in, settings, secrets, jobs and the scheduler, events and history, Telegram notifications, SSH, the tailnet, two languages, backups. | [sign-in](./processes/platform/sign-in.md), [members](./processes/platform/members.md), [jobs](./processes/platform/jobs.md), [notifications](./processes/platform/notifications.md) |
 | **Servers** | Builds proxy servers from versioned templates. Connects with a root password or an account that already accepts Proxier's key. Keeps its DNS, stack and secrets. Checks from home and from abroad whether it works or is blocked. Shows its resources. | [template authoring](./processes/servers/template-authoring.md), [provisioning](./processes/servers/server-provisioning.md), [redeploy](./processes/servers/server-redeploy.md), [rotation](./processes/servers/credential-rotation.md), [health](./processes/servers/server-health.md), [stats](./processes/servers/server-stats.md), [retirement](./processes/servers/server-retirement.md) |
-| **Subscriptions** | Groups servers into subscriptions and gives each person or device a link to one of them. Serves the connection URIs at that link, or a page that gets a browser connected, with expiry and shared-link alerts. | [subscription management](./processes/subscriptions/subscription-management.md), [link lifecycle](./processes/subscriptions/link-lifecycle.md), [fetch](./processes/subscriptions/subscription-fetch.md), [shared-link alerts](./processes/subscriptions/shared-link-alerts.md) |
-| **Routing** | What mtvpn did, always on: services from v2fly, iplist, URLs and custom lists; search; discovery of a site's domains; routing lists; router sync with drift repair; the hosted Shadowrocket config. | [catalog search](./processes/routing/catalog-search.md), [services](./processes/routing/service-management.md), [discovery](./processes/routing/domain-discovery.md), [upstream refresh](./processes/routing/upstream-refresh.md), [routing lists](./processes/routing/routing-lists.md), [router sync](./processes/routing/router-sync.md), [Shadowrocket](./processes/routing/shadowrocket-config.md), [mtvpn import](./processes/routing/mtvpn-import.md) |
+| **Subscriptions** | Groups servers into subscriptions and gives each person or device a link to one of them. Serves connection URIs or Mihomo YAML proxy lists at that link, or a page that gets a browser connected, with expiry and shared-link alerts. | [subscription management](./processes/subscriptions/subscription-management.md), [link lifecycle](./processes/subscriptions/link-lifecycle.md), [fetch](./processes/subscriptions/subscription-fetch.md), [shared-link alerts](./processes/subscriptions/shared-link-alerts.md) |
+| **Routing** | What mtvpn did, always on: services from v2fly, iplist, URLs and custom lists; search; discovery of a site's domains; routing lists with Mihomo rule-provider URLs; router sync with drift repair; hosted Shadowrocket and Mihomo configs. | [catalog search](./processes/routing/catalog-search.md), [services](./processes/routing/service-management.md), [discovery](./processes/routing/domain-discovery.md), [upstream refresh](./processes/routing/upstream-refresh.md), [routing lists](./processes/routing/routing-lists.md), [router sync](./processes/routing/router-sync.md), [Shadowrocket](./processes/routing/shadowrocket-config.md), [Mihomo](./processes/routing/mihomo-config.md), [mtvpn import](./processes/routing/mtvpn-import.md) |
 | **Router scripts** | Keeps `fresh-router.rsc` in versions and fills in its parameters for a new router. Can create the router's subscription link and register it for sync in the same step. Serves the result at a one-time fetch URL. | [versions](./processes/router-scripts/script-versions.md), [generation](./processes/router-scripts/script-generation.md) |
 
 How they connect:
@@ -39,7 +40,8 @@ How they connect:
 flowchart LR
     S[Servers] -- active servers, their endpoints and health --> SUB[Subscriptions]
     SUB -- create a link for a router --> RS[Router scripts]
-    RT[Routing] -- register router, list and forwarder names --> RS
+    SUB -- link URLs for Mihomo configs --> RT[Routing]
+    RT -- register router, list and forwarder names --> RS
     S -- dial through a server for discovery --> RT
     S -. hostnames that must never be routed .-> RT
     P[Platform] --- S & SUB & RT & RS
@@ -51,7 +53,7 @@ flowchart LR
 2. Templates are versioned, edited in the UI, validated when published, and checked by a smoke test after every provisioning.
 3. Every server is checked all the time: on the server, through a real proxy connection from home, and from check-host.net nodes inside and outside Russia. A change of verdict reaches Telegram.
 4. Every person or device has its own named link. Links belong to a subscription, can expire, and raise an alert when they look shared.
-5. Routers and the Shadowrocket config follow routing lists on their own, with safety checks on upstream changes. mtvpn and the copyparty uploads are retired.
+5. Routers, Shadowrocket configs, and Mihomo rule-providers and host configs follow routing lists on their own, with safety checks on upstream changes. mtvpn and the copyparty uploads are retired.
 6. Typing a site's address finds its domains.
 7. A new router is set up from a filled-in, versioned `fresh-router.rsc` that it fetches itself.
 8. The UI speaks English and Russian.
@@ -69,14 +71,14 @@ flowchart LR
 
 These features are not implemented. The list is roughly in order of value.
 
-- More formats: mihomo/Clash YAML (also for the router's mihomo container), sing-box JSON.
+- More subscription formats: sing-box JSON.
 - Moving a blocked server to another VPS while keeping its name and credentials, with DNS repointed. Another IP of the same VPS is an [IP change](./processes/servers/ip-change.md).
 - Adopting servers built without Proxier.
 - Probe agents on mobile networks and other ISPs.
 - A VLESS Reality endpoint type and template, as a fallback when a domain gets blocked.
 - Wildcard certificates issued centrally through Cloudflare DNS-01, optionally with proxy hostnames on cover domains, so server names stay out of certificate-transparency logs ([servers module](./modules/servers.md#dns)).
 - VPS billing and renewal reminders.
-- IP ranges in services (Telegram, voice calls). Routing targets: a plain list URL, a mihomo rule-provider, a sing-box rule-set.
+- IP ranges in services (Telegram, voice calls). Routing targets: a plain list URL, a sing-box rule-set.
 - Discovery by HAR import and subdomain search.
 - More Telegram bot commands (status, pause checks). The bot has `/link` ([telegram bot](./processes/platform/telegram-bot.md)).
 - More notification channels: ntfy, email, webhook.

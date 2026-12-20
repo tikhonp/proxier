@@ -504,11 +504,15 @@ func (h *handler) addServers(post bool) func(*echo.Context, subs.Subscription) e
 }
 func buildPreview(resp output.Response, format string, reveal bool) previewView {
 	var b strings.Builder
-	b.WriteString("200 OK\ncontent-type: text/plain; charset=utf-8\ncache-control: no-store\n")
+	b.WriteString("200 OK\ncontent-type: " + cmp.Or(resp.ContentType, "text/plain; charset=utf-8") + "\ncache-control: no-store\n")
 	for _, hd := range resp.Headers {
 		b.WriteString(hd.Name + ": " + hd.Value + "\n")
 	}
-	b.WriteString("\n" + pick(reveal, string(resp.Body), pick(len(resp.Lines) > 0, strings.Join(resp.Lines, "\n")+"\n", "")))
+	body := string(resp.Body)
+	if !reveal && format == "uri-base64" {
+		body = pick(len(resp.Lines) > 0, strings.Join(resp.Lines, "\n")+"\n", "")
+	}
+	b.WriteString("\n" + body)
 	return previewView{Format: format, Revealed: reveal, Base64: !reveal && format == "uri-base64", Text: b.String(), AllHidden: resp.AllHidden}
 }
 func (h *handler) previewView(ctx context.Context, s subs.Subscription, format string, reveal bool) (previewView, error) {

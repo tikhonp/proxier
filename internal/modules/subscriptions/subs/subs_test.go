@@ -39,9 +39,17 @@ func TestCreateValidateUpdateAndDelete(t *testing.T) {
 	resp, members, err := svc.Preview(en(h), id, access.All, "", false)
 	must(t, err)
 	ev := h.Events("subscription.created")
-	mchk(t, s.Title == "Family" && s.DefaultFormat == "uri-plain" && len(s.Formats) == 2 && s.UpdateHours == 12 && !s.Hide.On && strings.Join(s.Hide.States, ",") == "blocked,down" && s.Hide.Grace == 30*time.Minute && !s.AutoAdd &&
+	mchk(t, s.Title == "Family" && s.DefaultFormat == "uri-plain" && slices.Equal(s.Formats, []string{"uri-plain", "uri-base64", "mihomo"}) && s.UpdateHours == 12 && !s.Hide.On && strings.Join(s.Hide.States, ",") == "blocked,down" && s.Hide.Grace == 30*time.Minute && !s.AutoAdd &&
 		len(members) == 2 && len(resp.Lines) == 2 && strings.HasSuffix(resp.Lines[0], "Netherlands%201") && strings.HasSuffix(resp.Lines[1], "Germany%201") && strings.Contains(resp.Lines[0], substest.Credential(1)) && resp.Headers[0].Value == "base64:RmFtaWx5" &&
 		len(ev) == 1 && ev[0].Payload["name"] == "Family" && ev[0].Actor == "member:1" && ev[0].Subject.String() == "subscription:1", "defaults/preview")
+	mResp, _, err := svc.Preview(en(h), id, access.All, "mihomo", false)
+	must(t, err)
+	mMasked, _, err := svc.Preview(en(h), id, access.All, "mihomo", true)
+	must(t, err)
+	_, _, badFmtErr := svc.Preview(en(h), id, access.All, "sing-box", false)
+	chk(t, mResp.ContentType == "text/yaml; charset=utf-8" && strings.HasSuffix(mResp.Headers[3].Value, "Family.yaml") && strings.Contains(string(mResp.Body), "proxies:") && strings.Contains(string(mResp.Body), substest.Credential(1)) &&
+		mMasked.ContentType == "text/yaml; charset=utf-8" && strings.Contains(string(mMasked.Body), "uuid: "+output.Masked) && !strings.Contains(string(mMasked.Body), substest.Credential(1)) && !strings.Contains(string(mMasked.Body), substest.Path(1)) &&
+		errors.Is(badFmtErr, output.ErrBadFormat), "mihomo preview")
 	for name, key := range map[string]string{"   ": "subs.err.name_required", strings.Repeat("я", 61): "subs.err.name_long", "Family": "subs.err.name_taken", " Family ": "subs.err.name_taken"} {
 		_, err := svc.Create(bg, 1, name, "", "", "admin")
 		fErr(t, err, "name", key)
@@ -61,6 +69,8 @@ func TestCreateValidateUpdateAndDelete(t *testing.T) {
 	}{
 		{friends, func(s *subs.Settings) { s.Name = "Family" }, "name", "subs.err.name_taken"},
 		{id, func(s *subs.Settings) { s.Formats = []string{"uri-base64"} }, "default_format", "subs.err.default_not_allowed"},
+		{id, func(s *subs.Settings) { s.Formats, s.DefaultFormat = []string{"uri-plain"}, "mihomo" }, "default_format", "subs.err.default_not_allowed"},
+		{id, func(s *subs.Settings) { s.Formats = []string{"sing-box"} }, "formats", "subs.err.no_format"},
 		{id, func(s *subs.Settings) { s.Formats = nil }, "formats", "subs.err.no_format"},
 		{id, func(s *subs.Settings) { s.UpdateHours = 0 }, "update_hours", ""}, {id, func(s *subs.Settings) { s.UpdateHours = 169 }, "update_hours", ""},
 		{id, func(s *subs.Settings) { s.GraceMinutes = 10081 }, "grace", ""}, {id, func(s *subs.Settings) { s.GraceMinutes = -1 }, "grace", ""},
@@ -78,6 +88,10 @@ func TestCreateValidateUpdateAndDelete(t *testing.T) {
 	}), "changed")
 	s, ev = h.GetSub(id), h.Events("subscription.updated")
 	chk(t, strings.Join(s.Hide.States, ",") == "blocked,down,unknown" && strings.Join(s.Formats, ",") == "uri-base64" && len(ev) == 1 && ev[0].Payload["changes"] == "title, formats, default format, update interval, hide unhealthy, hidden states, grace" && !h.UpdateSub(id, func(*subs.Settings) {}) && len(h.Events("subscription.updated")) == 1, "updated")
+	mchk(t, h.UpdateSub(id, func(st *subs.Settings) {
+		st.Formats, st.DefaultFormat = []string{"mihomo", "uri-plain"}, "mihomo"
+	}), "mihomo default")
+	chk(t, strings.Join(h.GetSub(id).Formats, ",") == "uri-plain,mihomo" && h.GetSub(id).DefaultFormat == "mihomo", "mihomo settings")
 	h.Advance(time.Hour)
 	h.UpdateSub(id, func(st *subs.Settings) { st.AutoAdd = true })
 	turnedOn := h.Now

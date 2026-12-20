@@ -28,7 +28,7 @@ const (
 	ServiceCols  = `id, owner_id, tag, source, selector, name, description, origin, last_checked_at, last_error, failures, failing_notified, created_at`
 	SharedOr     = `(owner_id = 0 OR ? IN (0, owner_id))`
 	SnapshotCols = `id, service_id, status, selector, portal, kind, suffix, exact, skipped, suffix_count, exact_count, hash, added, removed, reason, lost_pct, forced_by, in_round, dismissed_at, fetched_at, accepted_at`
-	listCols     = `id, owner_id, name, description, is_default, created_at`
+	listCols     = `id, owner_id, name, description, is_default, created_at, (rules_token IS NOT NULL) AS has_rules_token`
 )
 
 var ErrNotFound = db.ErrNotFound
@@ -70,6 +70,7 @@ type List struct {
 	OwnerID           int64 `db:"owner_id"`
 	Name, Description string
 	IsDefault         bool    `db:"is_default"`
+	HasRulesToken     bool    `db:"has_rules_token"`
 	CreatedAt         db.Time `db:"created_at"`
 }
 

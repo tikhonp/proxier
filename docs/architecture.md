@@ -7,7 +7,7 @@ Proxier is **one Go binary** (`proxier`) in one container, with its data in one 
 ```mermaid
 flowchart LR
     subgraph Internet
-        APPS[Client apps<br/>Happ, v2RayTun, Shadowrocket…]
+        APPS[Client apps<br/>Happ, v2RayTun, Shadowrocket, Mihomo…]
         ADMINB[Members' browsers]
         TG[Telegram Bot API]
         CF[Cloudflare API]
@@ -69,10 +69,10 @@ Each module registers, at startup:
 | `ServerHostnames` | servers | routing | Every non-retired server with its name and management and proxy hostnames, which must never be routed (the guard names the server). |
 | `RoutingGuard` | routing | servers (provisioning) | Which of a new server's hostnames a routing list covers, naming the list and the service, so the form refuses them. |
 | `ProxyDialer` | servers | routing (discovery) | Open connections through a chosen server's endpoint: `Dial(ctx, serverID)` returns a `servers.DialFunc` (a func type of the servers root package, so routing imports nothing else of servers) and a closer. Discovery puts its own per-run SOCKS listener in front of it. |
-| `LinkIssuer` | subscriptions | router scripts | The subscriptions and links to choose from, one link as it is now (with its URL), each within the `access.Scope` passed, and `Issue`: create an active link of the generating member without expiry, in a subscription they may change, inside the caller's transaction and return its URL. |
+| `LinkIssuer` | subscriptions | router scripts, routing | Lists subscriptions and links within the passed `access.Scope`, reads one link with its current URL, and provides `Issue` to create an active link for the member without expiry inside the caller's transaction. |
 | `RouterRegistrar` | routing | router scripts | The routing lists, routers and known jump hosts to choose from, one router as it is now (state, last sync, names, the key commands), each within the `access.Scope` passed, and `Register`: save a router of the generating member in awaiting setup, on a list they may change, inside the caller's transaction and return it with its address-list and DoH-forwarder names. |
 
-A port's consumer handles its absence: no subscriptions module means router scripts don't offer "create a link".
+A port's consumer handles its absence. Without the subscriptions module, router scripts do not offer link creation and routing cannot link or issue subscription links for Mihomo configs.
 
 **Events** carry the asynchronous reactions (below). A module never reads another module's tables.
 
@@ -89,9 +89,9 @@ Each is an interface plus a registry, so a new kind is a new Go file, not a chan
 | Servers | Generated-value kind | `uuid`, `hex`, `base64`, `password` | `x25519` (Reality keys) |
 | Servers | DNS provider | Cloudflare | deSEC, Hetzner DNS |
 | Servers | External checker | check-host.net | Globalping, probe agents |
-| Subscriptions | Format | `uri-plain`, `uri-base64` | mihomo YAML, sing-box JSON, browser page |
+| Subscriptions | Format | `uri-plain`, `uri-base64`, `mihomo` | sing-box JSON |
 | Routing | Source | `v2fly`, `iplist`, `url`, `custom` | antifilter, community lists |
-| Routing | Target kind | `mikrotik`, `shadowrocket` | mihomo rule-provider, sing-box rule-set, plain list URL |
+| Routing | Target kind | `mikrotik`, `shadowrocket`, `mihomo` (rule-provider and host config) | sing-box rule-set, plain list URL |
 | Routing | Discovery method | catalog lookup, headless visit | HAR import, crt.sh subdomains, router DNS-cache learning |
 | Platform | Notification channel | Telegram | ntfy, email, webhook |
 
@@ -136,6 +136,7 @@ Servers and targets follow one pattern: Proxier holds the **desired state**, rem
 | Server stack | Template version + parameters + generated values, rendered | Rendered files of the last successful deployment | redeploy |
 | Router | Per tag: the domains the routing list gives it | Per tag: domain hash and counts installed | router sync |
 | Shadowrocket config | Base config + routing list rules | Rendered on request | (no remote side) |
+| Mihomo rule-provider and config | Routing list domains, or shared template + routing list + subscription link | Rendered on request | (no remote side) |
 | Subscription output | Subscription servers, their endpoints and health | Computed on every fetch | (no remote side) |
 
 Comparing desired with applied gives a **plan**. A member can preview the plan before it runs (redeploy diff, router sync preview), and the job only touches what differs.
@@ -159,12 +160,14 @@ One listener, two kinds of routes. The prefixes are fixed, so the gateway could 
 | `/` (everything else) | members | session cookie + CSRF + the grant of the route's area | The UI |
 | `/s/{token}` | client apps | token | Link output ([fetch](./processes/subscriptions/subscription-fetch.md)) |
 | `/r/{token}/{name}.conf` | Shadowrocket | token | Hosted Shadowrocket config |
+| `/r/{token}/rules.txt`, `/r/{token}/rules.yaml` | Mihomo | token | Routing list domain rule-provider with `ETag` and `304` |
+| `/r/{token}/{name}.yaml` | Mihomo | token | Hosted per-host Mihomo config rendered from a shared template |
 | `/f/{token}` | a router | single-use token | Router script fetch URL |
 | `/healthz` | monitoring | — | Liveness (DB reachable, workers alive). Reveals nothing. |
 
 Public routes never set cookies and always send `Cache-Control: no-store` and `X-Robots-Tag: noindex`. The `/s/`, `/r/` and `/f/` routes allow 60 requests per minute per client IP in a fixed window. Requests over the limit receive `429` with `Retry-After`. Agent routes apply per-session limits.
 
-Unknown tokens receive the same plain `404` as unknown public paths. Request and error logs mask tokens as `/s/•••` or `/r/•••/home.conf`. Proxier accepts `X-Real-IP` only from an address in `PROXIER_TRUSTED_PROXIES`. Otherwise it uses the socket peer's address.
+Unknown tokens receive the same plain `404` as unknown public paths. Request and error logs mask tokens as `/s/•••` or `/r/•••/home.conf` (and `/r/•••/rules.txt` or `/r/•••/mac-mini.yaml`). Proxier accepts `X-Real-IP` only from an address in `PROXIER_TRUSTED_PROXIES`. Otherwise it uses the socket peer's address.
 
 ## Outbound connections
 

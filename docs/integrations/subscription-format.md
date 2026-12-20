@@ -4,12 +4,15 @@ What a link's URL returns ([fetch](../processes/subscriptions/subscription-fetch
 
 ## Formats
 
-| Format | Body |
-|---|---|
-| `uri-plain` | Connection URIs, one per line, `\n`-separated, with a trailing newline. |
-| `uri-base64` | Standard base64 (with padding) of the `uri-plain` body. This is the v2rayN convention, which some apps prefer. |
+| Format | Content-Type | Extension | Body |
+|---|---|---|---|
+| `uri-plain` | `text/plain; charset=utf-8` | `.txt` | Connection URIs, one per line, `\n`-separated, with a trailing newline. |
+| `uri-base64` | `text/plain; charset=utf-8` | `.txt` | Standard base64 with padding of the `uri-plain` body. This is the v2rayN convention, which some apps prefer. |
+| `mihomo` | `text/yaml; charset=utf-8` | `.yaml` | YAML document with a top-level `proxies:` list for Mihomo and Clash-compatible apps. |
 
-Formats are pluggable renderers; mihomo/Clash YAML and sing-box JSON are in the [backlog](../overview.md#backlog). Each subscription chooses which formats are allowed and which is the default. A link may override the default, and `?format=` picks among the allowed ones. A browser gets the [browser page](#browser-page) instead, whatever the formats.
+For `mihomo`, each `vless-xhttp-tls` endpoint renders under `proxies:` with `name`, `type: vless`, `server`, `port`, `uuid`, `udp: true`, `tls: true`, `servername`, `client-fingerprint`, `alpn`, `network: xhttp`, and `xhttp-opts` (`path`, `host`, `mode`). See [Mihomo](./mihomo.md#proxy-provider-output) for a full YAML example.
+
+Formats are pluggable renderers. `sing-box` JSON is in the [backlog](../overview.md#backlog). Each subscription chooses which formats are allowed and which is the default. A link may override the default, and `?format=` picks among the allowed ones. A browser without `?format=` gets the [browser page](#browser-page) instead, whatever the formats.
 
 ## Headers
 
@@ -18,18 +21,20 @@ Formats are pluggable renderers; mihomo/Clash YAML and sing-box JSON are in the 
 | `profile-title` | `base64:0KHQtdC80YzRjw==` ("Семья") | The subscription's name in the app. Base64 keeps non-ASCII titles intact. |
 | `profile-update-interval` | `12` | Hours between automatic refreshes. |
 | `subscription-userinfo` | `upload=0; download=0; total=0; expire=1796158799` (end of 1 Dec 2026, Moscow time) | Apps show the expiry date. Traffic fields are 0 because traffic isn't counted. `expire=0` means no expiry. |
-| `content-disposition` | `inline; filename*=UTF-8''%D0%A1%D0%B5%D0%BC%D1%8C%D1%8F.txt` | Some apps name the profile after the file. |
+| `content-disposition` | `inline; filename*=UTF-8''%D0%A1%D0%B5%D0%BC%D1%8C%D1%8F.txt` (or `.yaml` for `mihomo`) | Some apps name the profile after the file. |
 | `Cache-Control` | `no-store` | No caching anywhere between the app and Proxier. |
 
 The apps tried on the real deployment honour the first four.
 
 ## Stub entry
 
-A single connection URI that can't connect, whose name carries the message:
+For `uri-plain` and `uri-base64`, a stub entry is a single connection URI that cannot connect, whose name carries the message:
 
 ```
 vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?encryption=none&type=tcp&security=none#%E2%9B%94%20Link%20disabled%20%C2%B7%20%40owner
 ```
+
+For `mihomo`, disabled, expired, deleted, and empty links return `200` with a single unreachable YAML proxy under `proxies:` (`type: vless`, `server: 127.0.0.1`, `port: 1`, `uuid: 00000000-0000-0000-0000-000000000000`, `network: tcp`) whose `name` holds the localized stub text. Mihomo replaces its cached proxy list with that stub entry instead of keeping old servers.
 
 - It is served with `200` and the normal headers. Apps take it as a successful refresh and **replace** their list with it. An error or empty body would make most apps keep the old list.
 - Seen on real devices: Shadowrocket, Hiddify, Happ (Android 4.9.0) and v2rayNG (2.3.11) replace their list with the stub. v2rayNG shows its whole name. Happ fits about 27 characters of a name on a 360 px phone, so the stub names the contact without a word before it ("⛔ Ссылка отключена · @owner"), and a long contact may still lose its end there. On a `404` (a regenerated token), Happ, v2rayNG and Hiddify (Android 4.1.1) keep their last list and show an error: Happ a toast with the status, v2rayNG a count of failed updates, Hiddify a dialog with the HTTP exception. v2rayNG refreshes only the group whose tab is open.
@@ -91,7 +96,7 @@ The same test also found a connected tunnel passing no traffic after a server ch
 | Linux | Hiddify, Happ |
 | TV | Shadowrocket (Apple TV), Happ (Apple TV, Android TV), v2rayNG (Android TV) |
 
-The app list excludes sing-box and NekoBox because they lack XHTTP, and Clash Verge Rev, Stash and Clash Mi because they need Clash YAML, which is in the backlog. FoXray is no longer available.
+The app list excludes sing-box and NekoBox because they lack XHTTP. Clash Verge Rev, Stash and Clash Mi are not on the browser page yet; headless Mihomo machines and Clash-compatible apps use `?format=mihomo` or a link format override ([Mihomo](./mihomo.md)). FoXray is no longer available.
 
 `internal/modules/subscriptions/linkpage/apps.yaml` defines the apps, tab order, notes, downloads, English and Russian import instructions, and deep links. Deep links are Go templates over the URL and title. Change that file to add, remove or reorder an app.
 
