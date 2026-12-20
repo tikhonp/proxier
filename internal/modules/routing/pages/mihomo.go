@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/aymanbagabas/go-udiff"
@@ -29,18 +30,26 @@ func mihomoCfgHref(id int64) string { return mihomoCfgPath + "/" + i64(id) }
 func mihomoFileStem(name string) string {
 	return cmp.Or(mihomo.CleanName(name), "mac-mini")
 }
-func mihomoCrumbs(ctx context.Context, kindHref, kindLabel string, id int64, name, last string) []ui.Crumb {
+func mihomoCrumbs(ctx context.Context, section, kindLabel, itemBase string, id int64, name, last string) []ui.Crumb {
 	out := []ui.Crumb{{Label: tr(ctx, "mihomo.title"), Href: mihomoPath}}
 	if kindLabel != "" {
-		out = append(out, ui.Crumb{Label: kindLabel, Href: cond(id != 0 || last != "", kindHref)})
+		out = append(out, ui.Crumb{Label: kindLabel, Href: cond(id != 0 || last != "", mihomoPath+"#"+section)})
 	}
 	if id != 0 {
-		out = append(out, ui.Crumb{Label: name, Href: cond(last != "", kindHref+"/"+i64(id))})
+		out = append(out, ui.Crumb{Label: name, Href: cond(last != "", itemBase+"/"+i64(id))})
 	}
 	if last != "" {
 		out = append(out, ui.Crumb{Label: last})
 	}
 	return out
+}
+func mihomoLinkState(ctx context.Context, state string) string {
+	switch state {
+	case "active", "disabled", "expired", "deleted":
+		return tr(ctx, "mihomo.link.state."+state)
+	default:
+		return state
+	}
 }
 func mihomoLastFetch(ctx context.Context, c mihomo.Config) string {
 	return pick(c.LastFetchAt.IsZero(), tr(ctx, "mihomo.never_fetched"), joinDot(i18n.From(ctx).Ago(c.LastFetchAt), c.LastFetchUA))
@@ -110,6 +119,13 @@ func (h *handler) registerMihomo(rt web.AreaRoutes) {
 	rt.Manage.GET(mihomoCfgPath+"/:id/qr", withID(loadC, h.mihomoCfgFrag(false)))
 	rt.View.GET(mihomoCfgPath+"/:id/output", withID(loadC, func(c *echo.Context, cfg mihomo.Config) error {
 		ctx := c.Request().Context()
+		canSecret, err := h.canReadConfigSecret(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		if !canSecret {
+			return access.Forbidden(access.Subscriptions)
+		}
 		out, err := h.Mihomo.OutputConfig(ctx, cfg.ID, scope(ctx), false)
 		if errors.Is(err, mihomo.ErrMissingUpstream) {
 			return echo.NewHTTPError(http.StatusConflict, "the linked subscription or rule-provider is unavailable")
@@ -131,7 +147,7 @@ func (h *handler) registerMihomo(rt web.AreaRoutes) {
 		ctx := c.Request().Context()
 		title := tr(ctx, "mihomo.config.delete.title", A{"name": cfg.Name})
 		return web.Render(c, http.StatusOK, ui.DeletePage(h.shell(c, title, mihomoPath), ui.DeletePageView{
-			Crumbs: mihomoCrumbs(ctx, mihomoCfgPath, tr(ctx, "mihomo.configs"), cfg.ID, cfg.Name, tr(ctx, "mihomo.delete")),
+			Crumbs: mihomoCrumbs(ctx, "configs", tr(ctx, "mihomo.configs"), mihomoCfgPath, cfg.ID, cfg.Name, tr(ctx, "mihomo.delete")),
 			Title:  title, Body: tr(ctx, "mihomo.config.delete.body", A{"name": cfg.Name}),
 			Action: mihomoCfgHref(cfg.ID) + "/delete", SubmitLabel: tr(ctx, "mihomo.delete"), SubmitAction: "mihomo.config.delete_confirm", CancelHref: mihomoCfgHref(cfg.ID),
 		}))
@@ -168,8 +184,10 @@ type (
 		C                                   mihomo.Config
 		Line, Band, Kind, Warn, Masked, URL string
 		Code                                []ui.CodeLine
-		LinkState                           string
-		LinkGone, ListRulesOff              bool
+		LinkName, LinkState                 string
+		LinkGone, LinkFormatOff             bool
+		ListRulesOff                        bool
+		CanSecret, CanOpenLink              bool
 		Activity                            []ui.EventLine
 	}
 )
@@ -262,22 +280,46 @@ func (h *handler) renderMihomoTplDelete(c *echo.Context, status int, t mihomo.Te
 	})()
 }
 
+func (h *handler) canReadConfigSecret(ctx context.Context, cfg mihomo.Config) (bool, error) {
+	w := web.Who(ctx)
+	if h.Links == nil || !w.Grant.Can(access.Subscriptions, access.LevelOwn) {
+		return false, nil
+	}
+	_, err := h.Links.Link(ctx, cfg.LinkID, w.Scope(access.Subscriptions))
+	if errors.Is(err, subscriptions.ErrLinkNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (h *handler) loadLinkPickers(ctx context.Context) (canSubs bool, lnks []subscriptions.IssuedLink, subs []subscriptions.IssuerSubscription, err error) {
 	w := web.Who(ctx)
 	if h.Links == nil || !w.Grant.Can(access.Subscriptions, access.LevelOwn) {
 		return false, nil, nil, nil
 	}
-	sc := w.Scope(access.Subscriptions)
-	lnks, err = h.Links.Links(ctx, sc)
+	sc := w.Scope(access.Subscriptions).Writable()
+	allLinks, err := h.Links.Links(ctx, sc)
 	if err == nil {
-		subs, err = h.Links.Subscriptions(ctx, sc.Writable())
+		for _, l := range allLinks {
+			if l.AllowsFormat("mihomo") {
+				lnks = append(lnks, l)
+			}
+		}
+		var allSubs []subscriptions.IssuerSubscription
+		if allSubs, err = h.Links.Subscriptions(ctx, sc); err == nil {
+			for _, s := range allSubs {
+				if s.AllowsFormat("mihomo") {
+					subs = append(subs, s)
+				}
+			}
+		}
 	}
 	return true, lnks, subs, err
 }
 
 func (h *handler) renderMihomoCfgNew(c *echo.Context, status int, v mihomoCfgFormView) error {
 	ctx, err := c.Request().Context(), error(nil)
-	v.Templates = ok1(&err, h.Mihomo.ListTemplates, ctx, scope(ctx))
+	v.Templates = ok1(&err, h.Mihomo.ListTemplates, ctx, scope(ctx).Writable())
 	v.Lists = okC(&err, h.writableLists, ctx)
 	if err == nil {
 		v.CanSubs, v.Links, v.Subs, err = h.loadLinkPickers(ctx)
@@ -325,9 +367,13 @@ func (h *handler) mihomoCfgCreate(c *echo.Context) error {
 
 func (h *handler) mihomoCfgPage(c *echo.Context, cfg mihomo.Config) error {
 	ctx, err := c.Request().Context(), error(nil)
-	u := ok2(&err, h.Mihomo.ConfigURL, ctx, cfg.ID, scope(ctx))
+	canSecret := ok0(&err, func() (bool, error) { return h.canReadConfigSecret(ctx, cfg) })
+	u := ""
+	if err == nil && canSecret {
+		u, err = h.Mihomo.ConfigURL(ctx, cfg.ID, scope(ctx))
+	}
 	out := ok0(&err, func() ([]byte, error) { return h.Mihomo.OutputConfig(ctx, cfg.ID, scope(ctx), true) })
-	l, _ := h.Lists.Get(ctx, cfg.ListID, access.All)
+	l := ok2(&err, h.Lists.Get, ctx, cfg.ListID, access.All)
 	lnk, hasLink, lerr := h.Mihomo.LinkInfo(ctx, cfg.LinkID)
 	if err == nil {
 		err = lerr
@@ -339,13 +385,19 @@ func (h *handler) mihomoCfgPage(c *echo.Context, cfg mihomo.Config) error {
 		return err
 	}
 	fetched := pick(!cfg.Enabled, tr(ctx, "mihomo.disabled"), pick(cfg.LastFetchAt.IsZero(), tr(ctx, "mihomo.never_fetched"), tr(ctx, "mihomo.fetched", A{"ago": i18n.From(ctx).Ago(cfg.LastFetchAt)})))
+	linkGone := !hasLink || lnk.State == "deleted"
+	linkName := cmp.Or(lnk.Name, cfg.LinkName)
 	v := mihomoCfgView{
 		C: cfg, Masked: h.Mihomo.MaskedConfigURL(cfg.Name), URL: u, Code: ui.Highlight("config.yaml", out),
-		Line:         tr(ctx, "mihomo.config.line", A{"template": cfg.Template, "version": cfg.TemplateVersion, "list": cfg.List, "fetched": fetched}) + web.OwnerNote(ctx, cfg.OwnerID),
-		LinkGone:     !hasLink || lnk.State == "deleted",
-		LinkState:    lnk.State,
-		ListRulesOff: !l.HasRulesToken,
-		Activity:     act,
+		Line:          tr(ctx, "mihomo.config.line", A{"template": cfg.Template, "version": cfg.TemplateVersion, "list": cfg.List, "fetched": fetched}) + web.OwnerNote(ctx, cfg.OwnerID),
+		LinkName:      linkName,
+		LinkGone:      linkGone,
+		LinkFormatOff: !linkGone && !lnk.AllowsFormat("mihomo"),
+		LinkState:     lnk.State,
+		ListRulesOff:  !l.HasRulesToken,
+		CanSecret:     canSecret,
+		CanOpenLink:   canSecret && !linkGone,
+		Activity:      act,
 	}
 	if b := queryBand(c, [2]string{"created", "mihomo.config.band.created"}, [2]string{"regenerated", "mihomo.config.band.regenerated"}); b != "" {
 		v.Band, v.Kind = b, "pine"
@@ -355,10 +407,12 @@ func (h *handler) mihomoCfgPage(c *echo.Context, cfg mihomo.Config) error {
 	switch {
 	case v.LinkGone:
 		v.Warn = tr(ctx, "mihomo.config.warn.link_gone")
+	case v.LinkFormatOff:
+		v.Warn = tr(ctx, "mihomo.config.warn.format_off", A{"link": v.LinkName})
 	case v.ListRulesOff:
 		v.Warn = tr(ctx, "mihomo.config.warn.rules_off", A{"list": cfg.List})
 	case lnk.State == "disabled" || lnk.State == "expired":
-		v.Warn = tr(ctx, "mihomo.config.warn.link_"+lnk.State, A{"link": cmp.Or(lnk.Name, cfg.LinkName)})
+		v.Warn = tr(ctx, "mihomo.config.warn.link_"+lnk.State, A{"link": v.LinkName})
 	}
 	return web.Render(c, http.StatusOK, mihomoCfgPage(h.shell(c, cfg.Name, mihomoPath), v))
 }
@@ -366,6 +420,13 @@ func (h *handler) mihomoCfgPage(c *echo.Context, cfg mihomo.Config) error {
 func (h *handler) mihomoCfgFrag(isURL bool) func(*echo.Context, mihomo.Config) error {
 	return func(c *echo.Context, cfg mihomo.Config) error {
 		ctx := c.Request().Context()
+		canSecret, err := h.canReadConfigSecret(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		if !canSecret {
+			return access.Forbidden(access.Subscriptions)
+		}
 		u, err := h.Mihomo.ConfigURL(ctx, cfg.ID, scope(ctx))
 		if err != nil {
 			return err
@@ -378,17 +439,36 @@ func (h *handler) mihomoCfgFrag(isURL bool) func(*echo.Context, mihomo.Config) e
 
 func (h *handler) renderMihomoCfgEdit(c *echo.Context, status int, cfg mihomo.Config, templateID, listID, linkID int64, errs map[string]string) error {
 	ctx, err := c.Request().Context(), error(nil)
-	tpls := ok1(&err, h.Mihomo.ListTemplates, ctx, scope(ctx))
+	tpls := ok1(&err, h.Mihomo.ListTemplates, ctx, scope(ctx).Writable())
 	allLists := okC(&err, h.writableLists, ctx)
 	var canSubs bool
 	var lnks []subscriptions.IssuedLink
 	if err == nil {
 		canSubs, lnks, _, err = h.loadLinkPickers(ctx)
 	}
+	lnk, _, lerr := h.Mihomo.LinkInfo(ctx, cfg.LinkID)
+	if err == nil {
+		err = lerr
+	}
 	if err != nil {
 		return err
 	}
-	return web.Render(c, status, mihomoCfgEditPage(h.sh(c, mihomoPath, "mihomo.config.edit.title", A{"name": cfg.Name}), cfg, templateID, listID, linkID, tpls, allLists, lnks, canSubs, errs))
+	tplOptions := tplOpts(tpls)
+	if !slices.ContainsFunc(tpls, func(t mihomo.Template) bool { return t.ID == cfg.TemplateID }) {
+		tplOptions = append([]ui.FilterOption{{Value: i64(cfg.TemplateID), Label: cfg.Template + " · v" + strconv.Itoa(cfg.TemplateVersion)}}, tplOptions...)
+	}
+	listOptions := listOpts(allLists)
+	if !slices.ContainsFunc(allLists, func(l lists.List) bool { return l.ID == cfg.ListID }) {
+		listOptions = append([]ui.FilterOption{{Value: i64(cfg.ListID), Label: cfg.List}}, listOptions...)
+	}
+	linkOptions, linkVal := linkOpts(ctx, lnks), i64(linkID)
+	if !slices.ContainsFunc(lnks, func(l subscriptions.IssuedLink) bool { return l.ID == cfg.LinkID }) {
+		linkOptions = append([]ui.FilterOption{{Value: "", Label: tr(ctx, "mihomo.field.link.keep", A{"name": cmp.Or(lnk.Name, cfg.LinkName)})}}, linkOptions...)
+		if linkID == cfg.LinkID {
+			linkVal = ""
+		}
+	}
+	return web.Render(c, status, mihomoCfgEditPage(h.sh(c, mihomoPath, "mihomo.config.edit.title", A{"name": cfg.Name}), cfg, templateID, listID, linkVal, tplOptions, listOptions, linkOptions, canSubs, errs))
 }
 
 func (h *handler) mihomoCfgEdit(c *echo.Context, cfg mihomo.Config) error {
@@ -414,9 +494,9 @@ func tplOpts(all []mihomo.Template) []ui.FilterOption {
 		return ui.FilterOption{Value: i64(t.ID), Label: t.Name + " · v" + strconv.Itoa(t.Version)}
 	})
 }
-func linkOpts(all []subscriptions.IssuedLink) []ui.FilterOption {
+func linkOpts(ctx context.Context, all []subscriptions.IssuedLink) []ui.FilterOption {
 	return mapSlice(all, func(l subscriptions.IssuedLink) ui.FilterOption {
-		return ui.FilterOption{Value: i64(l.ID), Label: joinDot(l.Name, l.Subscription, l.State)}
+		return ui.FilterOption{Value: i64(l.ID), Label: joinDot(l.Name, l.Subscription, mihomoLinkState(ctx, l.State))}
 	})
 }
 func issuerSubOpts(ctx context.Context, all []subscriptions.IssuerSubscription) []ui.FilterOption {

@@ -210,12 +210,16 @@ func TestGuard(t *testing.T) {
 func TestRulesTokenAndMihomoTarget(t *testing.T) {
 	h, bg := routingtest.New(t), context.Background()
 
-	// Initially disabled on Main.
+	// Initially disabled on Main; regenerating while off returns ErrRulesDisabled without enabling.
 	l := routingtest.Must(h.Mod.Lists.Get(bg, 1, access.All))(t)
 	tok, ok, err := h.Mod.Lists.RulesToken(bg, 1, access.All)
 	txtURL, yamlURL, urlOK, urlErr := h.Mod.Lists.RulesURLs(bg, 1, access.All)
 	_, errLookup := h.Mod.Lists.ByRulesToken(bg, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-	h.Check(!l.HasRulesToken && err == nil && !ok && tok == "" && urlErr == nil && !urlOK && txtURL == "" && yamlURL == "" && errors.Is(errLookup, lists.ErrNotFound), "initial state: %+v %q/%v/%v %q/%q/%v/%v %v", l, tok, ok, err, txtURL, yamlURL, urlOK, urlErr, errLookup)
+	errRegenOff := h.Mod.Lists.RegenerateRulesToken(bg, 1, access.All, "admin")
+	_, okAfterRegenOff, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	h.Check(!l.HasRulesToken && err == nil && !ok && tok == "" && urlErr == nil && !urlOK && txtURL == "" && yamlURL == "" && errors.Is(errLookup, lists.ErrNotFound) &&
+		errors.Is(errRegenOff, lists.ErrRulesDisabled) && !okAfterRegenOff && len(h.Events("routing.list_updated")) == 0,
+		"initial state: %+v %q/%v/%v %q/%q/%v/%v %v regenOff=%v", l, tok, ok, err, txtURL, yamlURL, urlOK, urlErr, errLookup, errRegenOff)
 
 	// Enable rules token; repeat enable is a no-op.
 	sitetest.Must(t, h.Mod.Lists.EnableRulesToken(bg, 1, access.All, "admin"))

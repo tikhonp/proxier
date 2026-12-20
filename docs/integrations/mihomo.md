@@ -91,7 +91,7 @@ An empty routing list serves `payload: []` for `rules.yaml` and only the header 
 
 ## Shared top-level config templates
 
-A Mihomo template is a versioned YAML document. On save, Proxier verifies that it is valid UTF-8, at most 256 KiB, and decodes with `yaml.Unmarshal` into a non-empty YAML mapping. Templates keep valid YAML syntax by placing fixed placeholders inside YAML strings:
+A Mihomo template is a versioned YAML document. On save, Proxier verifies that it is valid UTF-8, at most 256 KiB, and decodes into a single non-empty YAML mapping with no trailing documents. Templates keep valid YAML syntax by placing fixed placeholders inside YAML strings:
 
 | Placeholder | Replaced with |
 |---|---|
@@ -114,8 +114,8 @@ sudo brew services start mihomo
 
 Run `sudo brew services start mihomo` when `tun.enable` is `true`, because macOS requires root privileges to create `utun` interfaces and manage routes. Run `brew services start mihomo` without `sudo` when using `mixed-port` and macOS system proxy settings instead of TUN.
 
-Set `proxy: DIRECT` on both `proxy-providers` and `rule-providers`, put `DOMAIN,{{proxier_host}},DIRECT` above `RULE-SET`, and set `dns.proxy-server-nameserver`. That setup lets Mihomo reach Proxier and resolve proxy server hostnames even when all proxies are down or rotating.
+Set `proxy: DIRECT` on both `proxy-providers` and `rule-providers`, put `DOMAIN,{{proxier_host}},DIRECT` above `RULE-SET`, and set `dns.proxy-server-nameserver`. That setup lets Mihomo reach Proxier and resolve proxy server hostnames even when all proxies are down or rotating. The starter template omits `path` on both providers so Mihomo derives unique cache filenames from each URL and picks up link or routing-list changes on reload instead of reusing a stale cache file.
 
-To apply edits from a shared template on remote Macs, add a periodic `launchd` script. The script downloads `/r/<config-token>/<name>.yaml`, validates it with `mihomo -t -f <tmp>`, replaces `config.yaml`, and sends `PUT http://127.0.0.1:9090/configs?force=true`.
+The starter template omits `external-controller` so a root Mihomo daemon does not expose an unauthenticated local management API. To apply edits from a shared template on remote Macs, add a periodic `launchd` script that downloads `/r/<config-token>/<name>.yaml`, validates it with `mihomo -t -f <tmp>`, replaces `config.yaml`, and restarts the service with `sudo brew services restart mihomo`. If you enable `external-controller` for hot reload instead, configure a per-machine `secret` locally rather than storing a shared secret in template history.
 
 Real-device verification against Homebrew `mihomo` on macOS and a live Xray XHTTP server is tracked in [open questions](../open-questions.md#mihomo-on-macos).

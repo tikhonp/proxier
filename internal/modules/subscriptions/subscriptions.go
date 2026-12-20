@@ -82,10 +82,11 @@ type (
 		ID      int64
 		Name    string
 		Servers int
+		Formats string
 	}
 	IssuedLink struct {
-		ID                             int64
-		Name, Subscription, State, URL string
+		ID                                      int64
+		Name, Subscription, State, URL, Formats string
 	}
 	LinkIssuer interface {
 		Subscriptions(ctx context.Context, scope access.Scope) ([]IssuerSubscription, error)
@@ -226,18 +227,27 @@ func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i1
 	return notify.Message{Title: loc.T("notify."+e.Type, args), Body: loc.T("notify."+e.Type+".body", args)}, true, nil
 }
 
+func allowsCSV(csv, format string) bool {
+	if csv == "" {
+		return false
+	}
+	return slices.Contains(strings.Split(csv, ","), format)
+}
+func (s IssuerSubscription) AllowsFormat(format string) bool { return allowsCSV(s.Formats, format) }
+func (l IssuedLink) AllowsFormat(format string) bool         { return allowsCSV(l.Formats, format) }
+
 func (i issuer) Subscriptions(ctx context.Context, scope access.Scope) ([]IssuerSubscription, error) {
-	return db.Select[IssuerSubscription](ctx, i.m.deps.DB.R, `SELECT s.id, s.name, count(m.server_id) AS servers FROM subs_subscriptions s LEFT JOIN subs_subscription_servers m ON m.subscription_id = s.id WHERE ? IN (0, s.owner_id) GROUP BY s.id ORDER BY s.name, s.id`, scope)
+	return db.Select[IssuerSubscription](ctx, i.m.deps.DB.R, `SELECT s.id, s.name, count(m.server_id) AS servers, s.formats FROM subs_subscriptions s LEFT JOIN subs_subscription_servers m ON m.subscription_id = s.id WHERE ? IN (0, s.owner_id) GROUP BY s.id ORDER BY s.name, s.id`, scope)
 }
 func (i issuer) Links(ctx context.Context, scope access.Scope) ([]IssuedLink, error) {
 	rows, err := db.Select[struct {
-		ID                        int64
-		Name, Subscription, State string
-		ExpiresAt                 db.Time
-	}](ctx, i.m.deps.DB.R, `SELECT l.id, l.name, coalesce(s.name, '') AS subscription, l.state, l.expires_at AS expiresat FROM subs_links l LEFT JOIN subs_subscriptions s ON s.id = l.subscription_id WHERE l.state <> 'deleted' AND ? IN (0, l.owner_id) ORDER BY l.name, l.id`, scope)
+		ID                                 int64
+		Name, Subscription, State, Formats string
+		ExpiresAt                          db.Time
+	}](ctx, i.m.deps.DB.R, `SELECT l.id, l.name, coalesce(s.name, '') AS subscription, l.state, coalesce(s.formats, '') AS formats, l.expires_at AS expiresat FROM subs_links l LEFT JOIN subs_subscriptions s ON s.id = l.subscription_id WHERE l.state <> 'deleted' AND ? IN (0, l.owner_id) ORDER BY l.name, l.id`, scope)
 	now, out := i.m.Now(), make([]IssuedLink, len(rows))
 	for j, r := range rows {
-		out[j] = IssuedLink{r.ID, r.Name, r.Subscription, links.Link{State: r.State, Expires: r.ExpiresAt}.Status(now), ""}
+		out[j] = IssuedLink{r.ID, r.Name, r.Subscription, links.Link{State: r.State, Expires: r.ExpiresAt}.Status(now), "", r.Formats}
 	}
 	return out, err
 }
@@ -248,7 +258,16 @@ func (i issuer) Link(ctx context.Context, id int64, scope access.Scope) (IssuedL
 	}
 	out := IssuedLink{ID: l.ID, Name: l.Name, State: l.Status(i.m.Now())}
 	if err == nil && l.SubscriptionID != 0 {
-		out.Subscription, _, err = db.GetOpt[string](ctx, i.m.deps.DB.R, `SELECT name FROM subs_subscriptions WHERE id = ?`, l.SubscriptionID)
+		var sub struct {
+			Name    string `db:"name"`
+			Formats string `db:"formats"`
+		}
+		if sub, _, err = db.GetOpt[struct {
+			Name    string `db:"name"`
+			Formats string `db:"formats"`
+		}](ctx, i.m.deps.DB.R, `SELECT name, formats FROM subs_subscriptions WHERE id = ?`, l.SubscriptionID); err == nil {
+			out.Subscription, out.Formats = sub.Name, sub.Formats
+		}
 	}
 	if err == nil && l.State != "deleted" {
 		if token, e := i.m.Links.Token(ctx, id, scope); e != nil {
@@ -264,8 +283,11 @@ func (i issuer) Issue(ctx context.Context, tx *sqlx.Tx, w access.Who, name strin
 	if err != nil {
 		return IssuedLink{}, err
 	}
-	subName, err := db.Get[string](ctx, tx, `SELECT name FROM subs_subscriptions WHERE id = ?`, subscriptionID)
-	return IssuedLink{id, strings.TrimSpace(name), subName, "active", i.m.Links.URL(token)}, err
+	sub, err := db.Get[struct {
+		Name    string `db:"name"`
+		Formats string `db:"formats"`
+	}](ctx, tx, `SELECT name, formats FROM subs_subscriptions WHERE id = ?`, subscriptionID)
+	return IssuedLink{id, strings.TrimSpace(name), sub.Name, "active", i.m.Links.URL(token), sub.Formats}, err
 }
 
 func (m *Module) botLink(ctx context.Context, r bot.Request) (bot.Reply, error) {

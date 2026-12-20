@@ -229,7 +229,7 @@ One `vless://…` line in a link's output, for one endpoint.
 _Avoid_: share link, config, key, proxy link
 
 **Format**:
-How a link's output is written. There are two: a plain URI list and a base64 URI list.
+How a link's output is written. There are three: a plain URI list, a base64 URI list and a Mihomo YAML proxy list.
 _Avoid_: type, encoding
 
 **Stub entry**:

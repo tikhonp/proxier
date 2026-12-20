@@ -196,7 +196,8 @@ func TestModuleWiringSearchUsageAndPorts(t *testing.T) {
 	h2 := substest.New(t)
 	me, fm2, port := h2.Subscription("Me", 1, 2), h2.Subscription("Family", 1), h2.Mod.LinkIssuer()
 	subsList, err := port.Subscriptions(bg, access.All)
-	mchk(t, err == nil && slices.Equal(subsList, []subscriptions.IssuerSubscription{{ID: fm2, Name: "Family", Servers: 1}, {ID: me, Name: "Me", Servers: 2}}), "subs")
+	const allFmts = "uri-plain,uri-base64,mihomo"
+	mchk(t, err == nil && slices.Equal(subsList, []subscriptions.IssuerSubscription{{ID: fm2, Name: "Family", Servers: 1, Formats: allFmts}, {ID: me, Name: "Me", Servers: 2, Formats: allFmts}}) && subsList[0].AllowsFormat("mihomo") && !subsList[0].AllowsFormat("sing-box"), "subs: %+v", subsList)
 	issue := func(name string, sub int64, rb error) (got subscriptions.IssuedLink, err error) {
 		err = h2.App.DB.Write(bg, func(tx *sqlx.Tx) error {
 			got, err = port.Issue(bg, tx, substest.Owner, name, sub, "admin")
@@ -229,8 +230,8 @@ func TestModuleWiringSearchUsageAndPorts(t *testing.T) {
 	gl, errG := port.Link(bg, gone2, access.All)
 	_, errU := port.Link(bg, 999, access.All)
 	chk(t, err == nil && slices.Equal(list, []subscriptions.IssuedLink{
-		{ID: got.ID, Name: "Router — Dacha", Subscription: "Family", State: "disabled"}, {ID: parents, Name: "Router — Parents", Subscription: "Family", State: "active"}, {ID: soon2, Name: "Soon", Subscription: "Me", State: "expired"},
-	}) && errP == nil && pl.URL == h2.Mod.Links.URL(pTok) && pl.State == "active" && errG == nil && gl.URL == "" && gl.State == "deleted" && errors.Is(errU, subscriptions.ErrLinkNotFound), "issuer")
+		{ID: got.ID, Name: "Router — Dacha", Subscription: "Family", State: "disabled", Formats: allFmts}, {ID: parents, Name: "Router — Parents", Subscription: "Family", State: "active", Formats: allFmts}, {ID: soon2, Name: "Soon", Subscription: "Me", State: "expired", Formats: allFmts},
+	}) && errP == nil && pl.URL == h2.Mod.Links.URL(pTok) && pl.State == "active" && pl.AllowsFormat("mihomo") && errG == nil && gl.URL == "" && gl.State == "deleted" && errors.Is(errU, subscriptions.ErrLinkNotFound), "issuer")
 }
 
 func TestBotLinkCommand(t *testing.T) {

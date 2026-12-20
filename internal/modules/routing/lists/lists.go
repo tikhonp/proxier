@@ -32,13 +32,14 @@ import (
 )
 
 var (
-	ErrNotFound   = errors.New("lists: no such list")
-	ErrDefault    = errors.New("lists: the default list can't be deleted")
-	ErrStaleOrder = errors.New("lists: the services changed meanwhile")
-	ErrNotMember  = errors.New("lists: the service is not in the list")
-	ErrMoveTo     = errors.New("lists: the targets must move to another list")
-	ErrRulesInUse = errors.New("lists: Mihomo configs still use this list's rule-provider")
-	targetWord    = map[string]string{"router": "router", "shadowrocket": "Shadowrocket", "mihomo": "Mihomo"}
+	ErrNotFound      = errors.New("lists: no such list")
+	ErrDefault       = errors.New("lists: the default list can't be deleted")
+	ErrStaleOrder    = errors.New("lists: the services changed meanwhile")
+	ErrNotMember     = errors.New("lists: the service is not in the list")
+	ErrMoveTo        = errors.New("lists: the targets must move to another list")
+	ErrRulesInUse    = errors.New("lists: Mihomo configs still use this list's rule-provider")
+	ErrRulesDisabled = errors.New("lists: this list's rule-provider is off")
+	targetWord       = map[string]string{"router": "router", "shadowrocket": "Shadowrocket", "mihomo": "Mihomo"}
 )
 
 const (
@@ -435,7 +436,11 @@ func (s *Service) EnableRulesToken(ctx context.Context, id int64, scope access.S
 
 func (s *Service) RegenerateRulesToken(ctx context.Context, id int64, scope access.Scope, actor string) error {
 	tok := vault.NewToken()
-	return s.writeList(ctx, id, scope, func(w *store.Tx, _ store.List) {
+	return s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+		if !cur.HasRulesToken {
+			w.Fail(ErrRulesDisabled)
+			return
+		}
 		w.Exec(`UPDATE routing_lists SET rules_token = ?, rules_token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(tok, rulesTokenAAD(id)), s.d.Vault.Lookup(tok), id)
 		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "rules_token", "action": "regenerated"})
 	})

@@ -4,11 +4,13 @@
 package mihomo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jmoiron/sqlx"
@@ -51,7 +54,6 @@ const (
 allow-lan: false
 mode: rule
 log-level: info
-external-controller: 127.0.0.1:9090
 
 dns:
   enable: true
@@ -79,7 +81,6 @@ proxy-providers:
   proxier:
     type: http
     url: "{{proxy_url}}"
-    path: ./providers/proxier.yaml
     interval: 3600
     proxy: DIRECT
     health-check:
@@ -102,7 +103,6 @@ rule-providers:
     behavior: domain
     format: text
     url: "{{rules_url}}"
-    path: ./providers/rules.txt
     interval: 1800
     proxy: DIRECT
 
@@ -255,8 +255,8 @@ func checkNote(note string, fe store.FieldErrors) string {
 	}
 	return note
 }
-func checkContent(content string, fe store.FieldErrors) {
-	if k := store.ErrKey(ValidateTemplate([]byte(content)), "",
+func setContentErr(contentErr error, fe store.FieldErrors) {
+	if k := store.ErrKey(contentErr, "",
 		store.ErrMap{Err: ErrTooBig, Key: "mihomo.err.too_big"},
 		store.ErrMap{Err: ErrNotUTF8, Key: "mihomo.err.utf8"},
 		store.ErrMap{Err: ErrBadYAML, Key: "mihomo.err.yaml"}); k != "" {
@@ -283,10 +283,11 @@ func checkConfigName(ctx context.Context, q sqlx.QueryerContext, name string, ex
 
 func (s *Service) CreateTemplate(ctx context.Context, w access.Who, name, content, note, actor string) (id int64, err error) {
 	name = strings.TrimSpace(name)
+	contentErr := ValidateTemplate([]byte(content))
 	err = store.Write(ctx, s.d.DB, func(tx *store.Tx) {
 		fe := store.FieldErrors{}
 		err := store.CheckName(ctx, tx.Tx, "routing_mihomo_templates", "name", name, 0, MaxName, fe, "name", "mihomo.err.template_name", "mihomo.err.template_name_taken")
-		checkContent(content, fe)
+		setContentErr(contentErr, fe)
 		note = checkNote(note, fe)
 		if tx.Fail(store.FieldErr(fe, err)) {
 			return
@@ -322,10 +323,11 @@ func (s *Service) changeTemplate(ctx context.Context, id int64, scope access.Sco
 
 func (s *Service) SaveTemplate(ctx context.Context, id int64, scope access.Scope, name, content, note, actor string) (version int, changed bool, err error) {
 	name = strings.TrimSpace(name)
+	contentErr := ValidateTemplate([]byte(content))
 	err = s.changeTemplate(ctx, id, scope, func(w *store.Tx, t templateRow) {
 		fe := store.FieldErrors{}
 		err := store.CheckName(ctx, w.Tx, "routing_mihomo_templates", "name", name, id, MaxName, fe, "name", "mihomo.err.template_name", "mihomo.err.template_name_taken")
-		checkContent(content, fe)
+		setContentErr(contentErr, fe)
 		note = checkNote(note, fe)
 		cur := store.Load(&err, func() (versionRow, error) { return getVersionRow(ctx, w.Tx, id, 0) })
 		if w.Fail(store.FieldErr(fe, err)) {
@@ -358,12 +360,12 @@ func (s *Service) SaveTemplate(ctx context.Context, id int64, scope access.Scope
 }
 
 func (s *Service) RestoreTemplate(ctx context.Context, id int64, scope access.Scope, number int, actor string) (int, error) {
-	v, err := s.TemplateVersion(ctx, id, number)
-	if err != nil {
-		return 0, err
-	}
 	var version int
-	err = s.changeTemplate(ctx, id, scope, func(w *store.Tx, _ templateRow) {
+	err := s.changeTemplate(ctx, id, scope, func(w *store.Tx, _ templateRow) {
+		v, err := getVersionRow(ctx, w.Tx, id, number)
+		if v, err = store.NotFound(v, err, ErrNoVersion); w.Fail(err) {
+			return
+		}
 		cur, err := getVersionRow(ctx, w.Tx, id, 0)
 		if w.Fail(err) {
 			return
@@ -413,7 +415,7 @@ func (s *Service) CreateConfig(ctx context.Context, w access.Who, n NewConfig, a
 		scope := w.Scope(access.Routing)
 		fe, name := store.FieldErrors{}, CleanName(n.Name)
 		err := checkConfigName(ctx, tx.Tx, name, 0, fe)
-		tpl, terr := getTemplate(ctx, tx.Tx, n.TemplateID, scope)
+		tpl, terr := getTemplate(ctx, tx.Tx, n.TemplateID, scope.Writable())
 		if errors.Is(terr, ErrTemplateNotFound) {
 			fe["template"] = "mihomo.err.template"
 		} else if err == nil {
@@ -429,20 +431,42 @@ func (s *Service) CreateConfig(ctx context.Context, w access.Who, n NewConfig, a
 			case LinkCreate:
 				if !canSubs {
 					fe["subscription"] = "mihomo.err.no_subs_access"
-				} else if len(fe) == 0 {
-					link, err = s.d.Links.Issue(ctx, tx.Tx, w, cmp.Or(strings.TrimSpace(n.LinkName), name), n.SubscriptionID, actor)
-					var sfe subscriptions.FieldErrors
-					if errors.As(err, &sfe) {
-						if k, ok := sfe["name"]; ok {
-							fe["link_name"] = k
-						}
-						if k, ok := sfe["subscription"]; ok {
-							fe["subscription"] = k
-						}
-						err = nil
-					}
 				} else if n.SubscriptionID <= 0 {
 					fe["subscription"] = "mihomo.err.subscription"
+				} else {
+					subs, serr := s.d.Links.Subscriptions(ctx, w.Scope(access.Subscriptions).Writable())
+					if serr != nil {
+						err = serr
+					} else {
+						foundSub := false
+						for _, sub := range subs {
+							if sub.ID == n.SubscriptionID {
+								foundSub = true
+								if !sub.AllowsFormat("mihomo") {
+									fe["subscription"] = "mihomo.err.format_disabled"
+								}
+								break
+							}
+						}
+						if !foundSub {
+							fe["subscription"] = "mihomo.err.subscription"
+						}
+					}
+					if err == nil && len(fe) == 0 {
+						link, err = s.d.Links.Issue(ctx, tx.Tx, w, cmp.Or(strings.TrimSpace(n.LinkName), name), n.SubscriptionID, actor)
+						var sfe subscriptions.FieldErrors
+						if errors.As(err, &sfe) {
+							if k, ok := sfe["name"]; ok {
+								fe["link_name"] = k
+							}
+							if k, ok := sfe["subscription"]; ok {
+								fe["subscription"] = k
+							}
+							err = nil
+						} else if err == nil && !link.AllowsFormat("mihomo") {
+							fe["subscription"] = "mihomo.err.format_disabled"
+						}
+					}
 				}
 			default:
 				if !canSubs {
@@ -450,9 +474,11 @@ func (s *Service) CreateConfig(ctx context.Context, w access.Who, n NewConfig, a
 				} else if n.LinkID <= 0 {
 					fe["link"] = "mihomo.err.link"
 				} else {
-					link, err = s.d.Links.Link(ctx, n.LinkID, w.Scope(access.Subscriptions))
+					link, err = s.d.Links.Link(ctx, n.LinkID, w.Scope(access.Subscriptions).Writable())
 					if errors.Is(err, subscriptions.ErrLinkNotFound) || (err == nil && link.State == "deleted") {
 						fe["link"], err = "mihomo.err.link", nil
+					} else if err == nil && !link.AllowsFormat("mihomo") {
+						fe["link"] = "mihomo.err.format_disabled"
 					}
 				}
 			}
@@ -514,21 +540,31 @@ func (s *Service) EditConfig(ctx context.Context, id int64, w access.Who, templa
 	scope := w.Scope(access.Routing)
 	err = s.changeConfig(ctx, id, scope, func(tx *store.Tx, c configRow) {
 		fe := store.FieldErrors{}
-		tpl, err := getTemplate(ctx, tx.Tx, templateID, scope)
+		var tpl templateRow
+		if templateID == c.TemplateID {
+			tpl, err = getTemplate(ctx, tx.Tx, templateID, access.All)
+		} else {
+			tpl, err = getTemplate(ctx, tx.Tx, templateID, scope.Writable())
+		}
 		if errors.Is(err, ErrTemplateNotFound) {
 			fe["template"], err = "mihomo.err.template", nil
 		}
-		l := store.Load(&err, func() (store.List, error) {
-			return store.CheckList(ctx, tx.Tx, listID, scope, fe, "list", "mihomo.err.list")
-		})
+		var l store.List
+		if err == nil && listID == c.ListID {
+			l, err = store.GetList(ctx, tx.Tx, listID, access.All)
+		} else if err == nil {
+			l, err = store.CheckList(ctx, tx.Tx, listID, scope, fe, "list", "mihomo.err.list")
+		}
 		linkName := c.LinkName
 		if err == nil && linkID != c.LinkID {
 			if s.d.Links == nil || !w.Grant.Can(access.Subscriptions, access.LevelOwn) || linkID <= 0 {
 				fe["link"] = "mihomo.err.link"
-			} else if lnk, lerr := s.d.Links.Link(ctx, linkID, w.Scope(access.Subscriptions)); errors.Is(lerr, subscriptions.ErrLinkNotFound) || (lerr == nil && lnk.State == "deleted") {
+			} else if lnk, lerr := s.d.Links.Link(ctx, linkID, w.Scope(access.Subscriptions).Writable()); errors.Is(lerr, subscriptions.ErrLinkNotFound) || (lerr == nil && lnk.State == "deleted") {
 				fe["link"] = "mihomo.err.link"
 			} else if lerr != nil {
 				err = lerr
+			} else if !lnk.AllowsFormat("mihomo") {
+				fe["link"] = "mihomo.err.format_disabled"
 			} else {
 				linkName = lnk.Name
 			}
@@ -616,7 +652,7 @@ func (s *Service) renderConfigRow(ctx context.Context, r configRow, masked bool)
 			return nil, ErrMissingUpstream
 		}
 		lnk, err := s.d.Links.Link(ctx, r.LinkID, access.All)
-		if errors.Is(err, subscriptions.ErrLinkNotFound) || (err == nil && (lnk.State == "deleted" || lnk.URL == "")) {
+		if errors.Is(err, subscriptions.ErrLinkNotFound) || (err == nil && (lnk.State == "deleted" || lnk.URL == "" || !lnk.AllowsFormat("mihomo"))) {
 			return nil, ErrMissingUpstream
 		}
 		if err != nil {
@@ -721,22 +757,36 @@ func ValidateTemplate(content []byte) error {
 	case strings.TrimSpace(string(content)) == "":
 		return ErrBadYAML
 	}
+	dec := yaml.NewDecoder(bytes.NewReader(content))
 	var doc map[string]any
-	if err := yaml.Unmarshal(content, &doc); err != nil || len(doc) == 0 {
+	if err := dec.Decode(&doc); err != nil || len(doc) == 0 {
+		return ErrBadYAML
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return ErrBadYAML
 	}
 	return nil
 }
 
+func cleanComment(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s))
+}
+
 func RenderRulesText(listName string, pruned own.Result) []byte {
 	var b strings.Builder
 	b.Grow(64 + 32*pruned.Count())
-	b.WriteString(`# Services from routing list "` + listName + `", by Proxier` + "\n")
+	b.WriteString(`# Services from routing list "` + cleanComment(listName) + `", by Proxier` + "\n")
 	for _, o := range pruned.Services {
 		if o.Count() == 0 {
 			continue
 		}
-		b.WriteString("# " + o.Tag + "\n")
+		b.WriteString("# " + cleanComment(o.Tag) + "\n")
 		for _, n := range o.Suffix {
 			b.WriteString("+." + n + "\n")
 		}
@@ -750,7 +800,7 @@ func RenderRulesText(listName string, pruned own.Result) []byte {
 func RenderRulesYAML(listName string, pruned own.Result) []byte {
 	var b strings.Builder
 	b.Grow(64 + 36*pruned.Count())
-	b.WriteString(`# Services from routing list "` + listName + `", by Proxier` + "\n")
+	b.WriteString(`# Services from routing list "` + cleanComment(listName) + `", by Proxier` + "\n")
 	if pruned.Count() == 0 {
 		b.WriteString("payload: []\n")
 		return []byte(b.String())

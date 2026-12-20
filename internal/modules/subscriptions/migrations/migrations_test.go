@@ -59,6 +59,9 @@ func TestSubscriptionsMigrationsAndConstraints(t *testing.T) {
 		{"B64Only", "uri-base64", "uri-base64"},
 	})
 	dbtest.MustExec(t, d0, `UPDATE subs_subscriptions SET default_format = 'mihomo' WHERE id = 1`)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (5, 'MihomoOnly', 'MihomoOnly', 'mihomo', 'mihomo', ?)`, now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (6, 'PlainMihomo', 'PlainMihomo', 'uri-plain,mihomo', 'mihomo', ?)`, now)
+	dbtest.MustExec(t, d0, `INSERT INTO subs_subscriptions (id, name, title, formats, default_format, created_at) VALUES (7, 'B64Mihomo', 'B64Mihomo', 'uri-base64,mihomo', 'mihomo', ?)`, now)
 	dbtest.MustExec(t, d0, `INSERT INTO subs_links (subscription_id, name, token, token_lookup, state, language, format, created_at) VALUES (1, 'MihomoLink', ?, ?, 'active', 'en', 'mihomo', ?)`, []byte("m"), []byte("lm"), now)
 	dbtest.MustExec(t, d0, `INSERT INTO subs_links (subscription_id, name, token, token_lookup, state, language, format, created_at) VALUES (2, 'B64Link', ?, ?, 'active', 'en', 'uri-base64', ?)`, []byte("b"), []byte("lb"), now)
 	dbtest.DownTo(t, d0, src, 3)
@@ -67,6 +70,9 @@ func TestSubscriptionsMigrationsAndConstraints(t *testing.T) {
 		{"DefaultB64", "uri-plain,uri-base64", "uri-base64"},
 		{"PlainOnly", "uri-plain", "uri-plain"},
 		{"B64Only", "uri-base64", "uri-base64"},
+		{"MihomoOnly", "uri-plain", "uri-plain"},
+		{"PlainMihomo", "uri-plain", "uri-plain"},
+		{"B64Mihomo", "uri-base64", "uri-base64"},
 	})
 	if mFmt, err := db.Get[sql.NullString](ctx, d0.R, `SELECT format FROM subs_links WHERE name = 'MihomoLink'`); err != nil || mFmt.Valid {
 		t.Fatalf("mihomo link format after down: %+v %v", mFmt, err)
@@ -80,6 +86,9 @@ func TestSubscriptionsMigrationsAndConstraints(t *testing.T) {
 		{"DefaultB64", "uri-plain,uri-base64,mihomo", "uri-base64"},
 		{"PlainOnly", "uri-plain", "uri-plain"},
 		{"B64Only", "uri-base64", "uri-base64"},
+		{"MihomoOnly", "uri-plain", "uri-plain"},
+		{"PlainMihomo", "uri-plain", "uri-plain"},
+		{"B64Mihomo", "uri-base64", "uri-base64"},
 	})
 
 	d := dbtest.Open(t, src)

@@ -57,7 +57,14 @@ func (h *handler) registerLists(rt web.AreaRoutes, rtAll *echo.Group) {
 	rt.Manage.POST(listsPath+"/:id/delete", withID(loadW, h.deleteList))
 	rt.View.GET(listsPath+"/:id/rules-url", withID(loadL, h.listRulesURLFrag))
 	rt.Manage.POST(listsPath+"/:id/rules-token/enable", postScope(loadW, func(l lists.List) int64 { return l.ID }, h.Lists.EnableRulesToken, func(l lists.List) string { return listHref(l.ID) + "?rules_enabled=1" }))
-	rt.Manage.POST(listsPath+"/:id/rules-token/regenerate", postScope(loadW, func(l lists.List) int64 { return l.ID }, h.Lists.RegenerateRulesToken, func(l lists.List) string { return listHref(l.ID) + "?rules_regenerated=1" }))
+	rt.Manage.POST(listsPath+"/:id/rules-token/regenerate", withID(loadW, func(c *echo.Context, l lists.List) error {
+		ctx := c.Request().Context()
+		err := h.Lists.RegenerateRulesToken(ctx, l.ID, scope(ctx), web.ActorOf(c))
+		if errors.Is(err, lists.ErrRulesDisabled) {
+			return web.Redirect(c, listHref(l.ID))
+		}
+		return redirIf(c, err, listHref(l.ID)+"?rules_regenerated=1")
+	}))
 	rt.Manage.POST(listsPath+"/:id/rules-token/disable", withID(loadW, func(c *echo.Context, l lists.List) error {
 		ctx := c.Request().Context()
 		err := h.Lists.DisableRulesToken(ctx, l.ID, scope(ctx), web.ActorOf(c))

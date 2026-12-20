@@ -434,6 +434,7 @@ type fakeSub struct {
 	id, owner int64
 	name      string
 	servers   int
+	formats   string
 }
 type fakeLink struct {
 	owner int64
@@ -445,22 +446,38 @@ func (f *FakeLinks) nextURL(name string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", name, f.seq)))
 	return "http://proxier.test/s/" + hex.EncodeToString(sum[:16])
 }
+
+const defaultFakeFormats = "uri-plain,uri-base64,mihomo"
+
 func (f *FakeLinks) AddSub(owner int64, name string, servers int) int64 {
+	return f.AddSubWithFormats(owner, name, servers, defaultFakeFormats)
+}
+func (f *FakeLinks) AddSubWithFormats(owner int64, name string, servers int, formats string) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	id := int64(len(f.subs) + 1)
-	f.subs = append(f.subs, fakeSub{id: id, owner: owner, name: name, servers: servers})
+	f.subs = append(f.subs, fakeSub{id: id, owner: owner, name: name, servers: servers, formats: formats})
 	return id
 }
-func (f *FakeLinks) addLink(owner int64, name, sub, state string) subscriptions.IssuedLink {
-	l := subscriptions.IssuedLink{ID: int64(len(f.links) + 1), Name: name, Subscription: sub, State: state, URL: f.nextURL(name)}
+func (f *FakeLinks) addLink(owner int64, name, sub, state, formats string) subscriptions.IssuedLink {
+	l := subscriptions.IssuedLink{ID: int64(len(f.links) + 1), Name: name, Subscription: sub, State: state, URL: f.nextURL(name), Formats: formats}
 	f.links = append(f.links, fakeLink{owner: owner, link: l})
 	return l
 }
 func (f *FakeLinks) Add(owner int64, name, sub, state string) int64 {
+	return f.AddWithFormats(owner, name, sub, state, defaultFakeFormats)
+}
+func (f *FakeLinks) AddWithFormats(owner int64, name, sub, state, formats string) int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.addLink(owner, name, sub, cmp.Or(state, "active")).ID
+	return f.addLink(owner, name, sub, cmp.Or(state, "active"), formats).ID
+}
+func (f *FakeLinks) SetFormats(id int64, formats string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i := slices.IndexFunc(f.links, func(l fakeLink) bool { return l.link.ID == id }); i >= 0 {
+		f.links[i].link.Formats = formats
+	}
 }
 func (f *FakeLinks) SetState(id int64, state string) {
 	f.mu.Lock()
@@ -489,7 +506,7 @@ func (f *FakeLinks) Subscriptions(_ context.Context, scope access.Scope) (out []
 	defer f.mu.Unlock()
 	for _, s := range f.subs {
 		if scope.Reads(s.owner) {
-			out = append(out, subscriptions.IssuerSubscription{ID: s.id, Name: s.name, Servers: s.servers})
+			out = append(out, subscriptions.IssuerSubscription{ID: s.id, Name: s.name, Servers: s.servers, Formats: s.formats})
 		}
 	}
 	slices.SortFunc(out, func(a, b subscriptions.IssuerSubscription) int {
@@ -534,8 +551,9 @@ func (f *FakeLinks) Issue(_ context.Context, _ *sqlx.Tx, w access.Who, name stri
 		fe["name"] = "links.err.name_taken"
 	}
 	subScope := w.Scope(access.Subscriptions).Writable()
+	subFormats := defaultFakeFormats
 	if i := slices.IndexFunc(f.subs, func(s fakeSub) bool { return s.id == subID && subScope.Reads(s.owner) }); i >= 0 {
-		subName = f.subs[i].name
+		subName, subFormats = f.subs[i].name, f.subs[i].formats
 	} else {
 		fe["subscription"] = "links.err.subscription"
 	}
@@ -543,5 +561,5 @@ func (f *FakeLinks) Issue(_ context.Context, _ *sqlx.Tx, w access.Who, name stri
 		return subscriptions.IssuedLink{}, fe
 	}
 	f.issued++
-	return f.addLink(w.Member, name, subName, "active"), nil
+	return f.addLink(w.Member, name, subName, "active", subFormats), nil
 }

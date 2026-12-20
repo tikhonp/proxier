@@ -63,6 +63,9 @@ func TestValidateAndRender(t *testing.T) {
 	if err := mihomo.ValidateTemplate([]byte(mihomo.StarterTemplate)); err != nil {
 		t.Fatalf("StarterTemplate invalid: %v", err)
 	}
+	if strings.Contains(mihomo.StarterTemplate, "external-controller:") || strings.Contains(mihomo.StarterTemplate, "path:") {
+		t.Fatalf("StarterTemplate must not enable external-controller or static provider path:\n%s", mihomo.StarterTemplate)
+	}
 	exactMax := "mode: rule\n# " + strings.Repeat("a", mihomo.MaxTemplate-len("mode: rule\n# "))
 	if err := mihomo.ValidateTemplate([]byte(exactMax)); err != nil {
 		t.Fatalf("exact MaxTemplate failed: %v", err)
@@ -75,6 +78,8 @@ func TestValidateAndRender(t *testing.T) {
 		{"empty", nil, mihomo.ErrBadYAML},
 		{"spaces", []byte("   \n\t\n"), mihomo.ErrBadYAML},
 		{"invalid yaml", []byte("mode: [unclosed\n"), mihomo.ErrBadYAML},
+		{"multi doc", []byte("mode: rule\n---\nother: 1\n"), mihomo.ErrBadYAML},
+		{"trailing bad doc", []byte("mode: rule\n---\n: bad: [\n"), mihomo.ErrBadYAML},
 		{"yaml list", []byte("- a\n- b\n"), mihomo.ErrBadYAML},
 		{"yaml scalar", []byte("hello"), mihomo.ErrBadYAML},
 		{"empty mapping", []byte("{}\n"), mihomo.ErrBadYAML},
@@ -124,6 +129,18 @@ func TestValidateAndRender(t *testing.T) {
 	parsed.Payload = nil
 	if err := yaml.Unmarshal(emptyYAML, &parsed); err != nil || len(parsed.Payload) != 0 {
 		t.Errorf("empty YAML parse: err=%v payload=%v", err, parsed.Payload)
+	}
+
+	// Multiline and control-character list names are sanitized in header comments.
+	dirtyName := "Main\n+.evil.example\r\n\tbad"
+	dirtyTxt := string(mihomo.RenderRulesText(dirtyName, res))
+	dirtyYAML := mihomo.RenderRulesYAML(dirtyName, res)
+	if strings.Contains(dirtyTxt, "\n+.evil.example") || strings.Count(dirtyTxt, "\n") != strings.Count(wantTxt, "\n") {
+		t.Errorf("RenderRulesText did not sanitize multiline list name:\n%s", dirtyTxt)
+	}
+	parsed.Payload = nil
+	if err := yaml.Unmarshal(dirtyYAML, &parsed); err != nil || len(parsed.Payload) != 4 || strings.Count(string(dirtyYAML), "\n") != strings.Count(wantYAML, "\n") {
+		t.Errorf("RenderRulesYAML did not sanitize multiline list name: err=%v payload=%v\n%s", err, parsed.Payload, string(dirtyYAML))
 	}
 
 	// RenderConfig replaces every placeholder including repeated occurrences.
@@ -375,14 +392,18 @@ func TestConfigsCRUDAndServing(t *testing.T) {
 		h.Check(mh.HasLinks(), "expected HasLinks() == true")
 
 		subID := h.Links.AddSub(1, "Family", 2)
+		plainSub := h.Links.AddSubWithFormats(1, "PlainOnly", 1, "uri-plain")
+		b64Sub := h.Links.AddSubWithFormats(1, "B64Only", 1, "uri-base64")
 		link1 := h.Links.Add(1, "mac-link", "Family", "active")
 		link2 := h.Links.Add(1, "studio-link", "Family", "active")
+		plainLink := h.Links.AddWithFormats(1, "plain-link", "PlainOnly", "active", "uri-plain")
+		b64Link := h.Links.AddWithFormats(1, "b64-link", "B64Only", "active", "uri-base64")
 		deletedLink := h.Links.Add(1, "gone-link", "Family", "active")
 		h.Links.Delete(deletedLink)
 		tpl1 := routingtest.Must(mh.CreateTemplate(bg, routingtest.Owner, "macOS", customTemplate, "", "admin"))(t)
 		tpl2 := routingtest.Must(mh.CreateTemplate(bg, routingtest.Owner, "macOS Alt", "mode: global\nproxy: \"{{proxy_url}}\"\n", "", "admin"))(t)
 
-		// Validation errors (including reserved name "rules" and no LinkIssuer leak on failure).
+		// Validation errors (including reserved name "rules", incompatible subscriptions, and no LinkIssuer leak on failure).
 		noSubs := access.Who{Member: 1, Grant: access.Grant{}.With(access.Routing, access.LevelManageAll)}
 		for _, tc := range []struct {
 			who        access.Who
@@ -396,7 +417,11 @@ func TestConfigsCRUDAndServing(t *testing.T) {
 			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 99, LinkMode: mihomo.LinkCreate, SubscriptionID: subID}, "list", "mihomo.err.list"},
 			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: 0}, "link", "mihomo.err.link"},
 			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: deletedLink}, "link", "mihomo.err.link"},
-			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: 99}, "subscription", "links.err.subscription"},
+			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: plainLink}, "link", "mihomo.err.format_disabled"},
+			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: b64Link}, "link", "mihomo.err.format_disabled"},
+			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: 99}, "subscription", "mihomo.err.subscription"},
+			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: plainSub}, "subscription", "mihomo.err.format_disabled"},
+			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: b64Sub}, "subscription", "mihomo.err.format_disabled"},
 			{routingtest.Owner, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: subID, LinkName: "mac-link"}, "link_name", "links.err.name_taken"},
 			{noSubs, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: link1}, "link", "mihomo.err.no_subs_access"},
 			{noSubs, mihomo.NewConfig{Name: "mac", TemplateID: tpl1, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: subID}, "subscription", "mihomo.err.no_subs_access"},
@@ -514,6 +539,19 @@ func TestConfigsCRUDAndServing(t *testing.T) {
 		} {
 			h.Check(fetch(h, "GET", bad).Code == 404, "%s did not 404", bad)
 		}
+		// EditConfig refuses switching to a link whose subscription excludes mihomo.
+		_, errFmtEdit := mh.EditConfig(bg, cfgID, routingtest.Owner, tpl2, parents, plainLink, "admin")
+		feFmtEdit, okFmtEdit := errors.AsType[store.FieldErrors](errFmtEdit)
+		h.Check(okFmtEdit && feFmtEdit["link"] == "mihomo.err.format_disabled", "edit to plain-only link: %v", errFmtEdit)
+
+		// If the current link's subscription later removes mihomo, serving answers 404 and OutputConfig returns ErrMissingUpstream.
+		h.Links.SetFormats(link2, "uri-plain")
+		h.Check(fetch(h, "GET", newPath).Code == 404 && fetch(h, "HEAD", newPath).Code == 404, "restricted format link still served config")
+		_, errOutFmt := mh.OutputConfig(bg, cfgID, access.All, false)
+		h.Check(errors.Is(errOutFmt, mihomo.ErrMissingUpstream), "OutputConfig with restricted format: %v", errOutFmt)
+		h.Links.SetFormats(link2, "uri-plain,uri-base64,mihomo")
+		h.Check(fetch(h, "GET", newPath).Code == 200, "restored format link failed")
+
 		h.Links.Delete(link2)
 		h.Check(fetch(h, "GET", newPath).Code == 404 && fetch(h, "HEAD", newPath).Code == 404, "deleted link still served config")
 		_, errOut := mh.OutputConfig(bg, cfgID, access.All, false)
@@ -571,6 +609,8 @@ func TestAccessScoping(t *testing.T) {
 	h.Check(errors.Is(err, mihomo.ErrTemplateNotFound), "boris SaveTemplate: %v", err)
 	_, err = mh.RestoreTemplate(bg, tplID, borisScope, 1, "member:3")
 	h.Check(errors.Is(err, mihomo.ErrTemplateNotFound), "boris RestoreTemplate: %v", err)
+	_, err = mh.RestoreTemplate(bg, tplID, borisScope, 99, "member:3")
+	h.Check(errors.Is(err, mihomo.ErrTemplateNotFound), "boris RestoreTemplate nonexistent version leaked: %v", err)
 	h.Check(errors.Is(mh.DeleteTemplate(bg, tplID, borisScope, "member:3"), mihomo.ErrTemplateNotFound), "boris DeleteTemplate")
 
 	_, err = mh.GetConfig(bg, cfgID, borisScope)
@@ -617,6 +657,26 @@ func TestAccessScoping(t *testing.T) {
 	} {
 		h.Check(errors.As(err, new(*access.ForbiddenError)), "vera %s: %v, want ForbiddenError", name, err)
 	}
+
+	// Vera (view_all) cannot bind her own config to Anna's link or Anna's template (writable choices only).
+	veraList := h.ListOf(vera, "Vera list")
+	veraTpl := routingtest.Must(mh.CreateTemplate(bg, vera, "Vera macOS", mihomo.StarterTemplate, "", "member:4"))(t)
+	veraLink := h.Links.Add(4, "vera-link", "Vera sub", "active")
+	_, err = mh.CreateConfig(bg, vera, mihomo.NewConfig{Name: "vera-steal-link", TemplateID: veraTpl, ListID: veraList, LinkMode: mihomo.LinkExisting, LinkID: annaLink}, "member:4")
+	fe, ok = errors.AsType[store.FieldErrors](err)
+	h.Check(ok && fe["link"] == "mihomo.err.link", "vera bound anna link on create: %v", err)
+	_, err = mh.CreateConfig(bg, vera, mihomo.NewConfig{Name: "vera-steal-tpl", TemplateID: tplID, ListID: veraList, LinkMode: mihomo.LinkExisting, LinkID: veraLink}, "member:4")
+	fe, ok = errors.AsType[store.FieldErrors](err)
+	h.Check(ok && fe["template"] == "mihomo.err.template", "vera bound anna template on create: %v", err)
+	veraCfg := routingtest.Must(mh.CreateConfig(bg, vera, mihomo.NewConfig{Name: "vera-own", TemplateID: veraTpl, ListID: veraList, LinkMode: mihomo.LinkExisting, LinkID: veraLink}, "member:4"))(t)
+	_, err = mh.EditConfig(bg, veraCfg, vera, veraTpl, veraList, annaLink, "member:4")
+	fe, ok = errors.AsType[store.FieldErrors](err)
+	h.Check(ok && fe["link"] == "mihomo.err.link", "vera bound anna link on edit: %v", err)
+	_, err = mh.EditConfig(bg, veraCfg, vera, tplID, veraList, veraLink, "member:4")
+	fe, ok = errors.AsType[store.FieldErrors](err)
+	h.Check(ok && fe["template"] == "mihomo.err.template", "vera bound anna template on edit: %v", err)
+	sitetest.Must(t, mh.DeleteConfig(bg, veraCfg, veraScope, "member:4"))
+	sitetest.Must(t, mh.DeleteTemplate(bg, veraTpl, veraScope, "member:4"))
 
 	// Admin (manage_all) can edit and delete Anna's config and template.
 	sitetest.Must(t, mh.SetConfigEnabled(bg, cfgID, access.All, false, "admin"))
