@@ -68,6 +68,7 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
 	r.SetMaxOpenConns(ReadPoolSize)
+	r.SetMaxIdleConns(ReadPoolSize)
 	if err := r.Ping(); err != nil {
 		_ = w.Close()
 		_ = r.Close()

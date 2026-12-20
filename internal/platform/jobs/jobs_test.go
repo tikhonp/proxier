@@ -540,7 +540,7 @@ func TestConcurrencyCancelAndRetries(t *testing.T) {
 }
 
 func TestRestartReapHealthHooksAndSecrets(t *testing.T) {
-	t.Run("restart, shutdown, reap, and health", func(t *testing.T) {
+	t.Run("restart and no-resume", func(t *testing.T) {
 		r, g, g2 := newRig(t), newGate(), newGate()
 		var first, second atomic.Int32
 		mk := func() []jobs.Type {
@@ -571,21 +571,27 @@ func TestRestartReapHealthHooksAndSecrets(t *testing.T) {
 		g2.release()
 		time.Sleep(60 * time.Millisecond)
 		r.state(e.ID, jobs.Succeeded)
+	})
 
-		startStuck := func(name string) (*rig, int64, func()) {
-			rr, gg := newRig(t), newGate()
-			rr.reg(simple(name, gg.step))
-			stop := rr.Start(rr.Sys)
-			id := rr.enq(jobs.Request{Type: name}).ID
-			rr.WaitFor(name+" running", func() bool { return gg.n.Load() >= 1 })
-			return rr, id, stop
-		}
-		r2, elID, stop := startStuck("test.long")
+	startStuck := func(t *testing.T, name string) (*rig, int64, func()) {
+		t.Helper()
+		rr, gg := newRig(t), newGate()
+		rr.reg(simple(name, gg.step))
+		stop := rr.Start(rr.Sys)
+		id := rr.enq(jobs.Request{Type: name}).ID
+		rr.WaitFor(name+" running", func() bool { return gg.n.Load() >= 1 })
+		return rr, id, stop
+	}
+
+	t.Run("shutdown interrupts running job", func(t *testing.T) {
+		r2, elID, stop := startStuck(t, "test.long")
 		stop()
 		r2.state(elID, jobs.Interrupted)
 		r2.check(slices.Contains(r2.logs(elID), "Interrupted by restart"), "shutdown log")
+	})
 
-		r3, sID, _ := startStuck("test.stuck")
+	t.Run("reap and health", func(t *testing.T) {
+		r3, sID, _ := startStuck(t, "test.stuck")
 		r3.must(r3.Sys.Health())
 		r3.Clock.Advance(2 * time.Minute)
 		r3.check(r3.Sys.Health() != nil, "expired lease healthy")
