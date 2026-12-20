@@ -205,7 +205,7 @@ func (s *Service) Create(ctx context.Context, owner int64, name, title, descript
 	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
 		err := checkFields(ctx, tx, fe, name, 0)
 		id = grab(&err, func() (int64, error) {
-			return db.Insert(ctx, tx, `INSERT INTO subs_subscriptions (owner_id, name, title, description, created_at) VALUES (?, ?, ?, ?, ?)`, owner, name, title, description, db.At(s.d.Now()))
+			return db.Insert(ctx, tx, `INSERT INTO subs_subscriptions (owner_id, name, title, description, formats, created_at) VALUES (?, ?, ?, ?, ?, ?)`, owner, name, title, description, db.CSV(output.Names()), db.At(s.d.Now()))
 		})
 		s.rec(ctx, tx, &err, "subscription.created", id, actor, map[string]any{"name": name})
 		return err

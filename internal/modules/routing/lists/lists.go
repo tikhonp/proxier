@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,15 +28,18 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
 var (
-	ErrNotFound   = errors.New("lists: no such list")
-	ErrDefault    = errors.New("lists: the default list can't be deleted")
-	ErrStaleOrder = errors.New("lists: the services changed meanwhile")
-	ErrNotMember  = errors.New("lists: the service is not in the list")
-	ErrMoveTo     = errors.New("lists: the targets must move to another list")
-	targetWord    = map[string]string{"router": "router", "shadowrocket": "Shadowrocket"}
+	ErrNotFound      = errors.New("lists: no such list")
+	ErrDefault       = errors.New("lists: the default list can't be deleted")
+	ErrStaleOrder    = errors.New("lists: the services changed meanwhile")
+	ErrNotMember     = errors.New("lists: the service is not in the list")
+	ErrMoveTo        = errors.New("lists: the targets must move to another list")
+	ErrRulesInUse    = errors.New("lists: Mihomo configs still use this list's rule-provider")
+	ErrRulesDisabled = errors.New("lists: this list's rule-provider is off")
+	targetWord       = map[string]string{"router": "router", "shadowrocket": "Shadowrocket", "mihomo": "Mihomo"}
 )
 
 const (
@@ -63,6 +67,7 @@ type List struct {
 	ID, OwnerID       int64
 	Name, Description string
 	Default           bool
+	HasRulesToken     bool
 	CreatedAt         time.Time
 }
 type Target struct {
@@ -108,10 +113,12 @@ type targetRow struct {
 }
 type Deps struct {
 	DB        *db.DB
+	Vault     *vault.Vault
 	Events    *events.Catalog
 	Services  *services.Service
 	Hostnames servers.ServerHostnames
 	Marker    change.Marker
+	BaseURL   *url.URL
 	Now       func() time.Time
 	Log       *slog.Logger
 }
@@ -125,7 +132,16 @@ func (s *Service) rec(w *store.Tx, typ string, sub events.Subject, actor string,
 	w.Record(s.d.Events, s.d.Now, typ, sub, actor, p)
 }
 func toList(l store.List) List {
-	return List{ID: l.ID, OwnerID: l.OwnerID, Name: l.Name, Description: l.Description, Default: l.IsDefault, CreatedAt: l.CreatedAt.Time}
+	return List{ID: l.ID, OwnerID: l.OwnerID, Name: l.Name, Description: l.Description, Default: l.IsDefault, HasRulesToken: l.HasRulesToken, CreatedAt: l.CreatedAt.Time}
+}
+func rulesTokenAAD(id int64) string {
+	return "routing_list:" + strconv.FormatInt(id, 10) + ":rules_token"
+}
+func (s *Service) base() string {
+	if s.d.BaseURL == nil {
+		return ""
+	}
+	return strings.TrimSuffix(s.d.BaseURL.String(), "/")
 }
 func getList(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (store.List, error) {
 	l, err := store.GetList(ctx, q, id, scope)
@@ -145,7 +161,8 @@ func membershipsOf(ctx context.Context, q sqlx.QueryerContext, serviceID int64, 
 }
 func listTargets(ctx context.Context, q sqlx.QueryerContext, listID int64) ([]targetRow, error) {
 	return db.Select[targetRow](ctx, q, `SELECT 'router' AS kind, id, owner_id, name, state, NULL AS last_fetch FROM routing_routers WHERE list_id = ?
-		UNION ALL SELECT 'shadowrocket', id, owner_id, name, CASE enabled WHEN 1 THEN 'enabled' ELSE 'disabled' END, last_fetch_at FROM routing_shadowrocket WHERE list_id = ? ORDER BY 1, 4`, listID, listID)
+		UNION ALL SELECT 'shadowrocket', id, owner_id, name, CASE enabled WHEN 1 THEN 'enabled' ELSE 'disabled' END, last_fetch_at FROM routing_shadowrocket WHERE list_id = ?
+		UNION ALL SELECT 'mihomo', id, owner_id, name, CASE enabled WHEN 1 THEN 'enabled' ELSE 'disabled' END, last_fetch_at FROM routing_mihomo_configs WHERE list_id = ? ORDER BY 1, 4`, listID, listID, listID)
 }
 func setPositions(w *store.Tx, listID int64, serviceIDs []int64) {
 	for i, id := range serviceIDs {
@@ -324,14 +341,25 @@ func (s *Service) Delete(ctx context.Context, id, moveTo int64, scope access.Sco
 				return
 			}
 			var routers []int64
+			var movedMihomo bool
 			for _, t := range targets {
 				moved = append(moved, t.Name)
-				isR := t.Kind == "router"
-				if isR {
+				switch t.Kind {
+				case "router":
 					routers = append(routers, t.ID)
+					w.SetCol("routing_routers", "list_id", to.ID, t.ID)
+					s.rec(w, "routing.router_updated", events.IntSubject("router", t.ID), actor, map[string]any{"changes": "list", "from": l.Name, "to": to.Name})
+				case "mihomo":
+					movedMihomo = true
+					w.SetCol("routing_mihomo_configs", "list_id", to.ID, t.ID)
+					s.rec(w, "routing.mihomo_config_updated", events.IntSubject("mihomo_config", t.ID), actor, map[string]any{"changes": "list", "from": l.Name, "to": to.Name})
+				default:
+					w.SetCol("routing_shadowrocket", "list_id", to.ID, t.ID)
+					s.rec(w, "routing.shadowrocket_updated", events.IntSubject("shadowrocket", t.ID), actor, map[string]any{"changes": "list", "from": l.Name, "to": to.Name})
 				}
-				w.SetCol(store.Pick(isR, "routing_routers", "routing_shadowrocket"), "list_id", to.ID, t.ID)
-				s.rec(w, store.Pick(isR, "routing.router_updated", "routing.shadowrocket_updated"), events.IntSubject(t.Kind, t.ID), actor, map[string]any{"changes": "list", "from": l.Name, "to": to.Name})
+			}
+			if movedMihomo {
+				w.Do(func() error { _, _, err := s.EnsureRulesTokenTx(ctx, w.Tx, to.ID, actor); return err })
 			}
 			if len(routers) > 0 {
 				w.Mark(s.d.Marker, change.Change{Routers: routers, Actor: actor, Why: l.Name + " deleted: now " + to.Name})
@@ -352,8 +380,90 @@ func Change(p map[string]any) string {
 		return "reordered"
 	case p["changes"] == "default":
 		return "default"
+	case p["changes"] == "rules_token":
+		return "rules_token"
 	}
 	return "fields"
+}
+
+func (s *Service) RulesToken(ctx context.Context, id int64, scope access.Scope) (string, bool, error) {
+	if _, err := getList(ctx, s.d.DB.R, id, scope); err != nil {
+		return "", false, err
+	}
+	blob, err := db.Get[[]byte](ctx, s.d.DB.R, `SELECT rules_token FROM routing_lists WHERE id = ?`, id)
+	if err != nil || len(blob) == 0 {
+		return "", false, err
+	}
+	tok, err := s.d.Vault.OpenString(blob, rulesTokenAAD(id))
+	return tok, err == nil, err
+}
+
+func (s *Service) RulesURLs(ctx context.Context, id int64, scope access.Scope) (txtURL, yamlURL string, ok bool, err error) {
+	tok, ok, err := s.RulesToken(ctx, id, scope)
+	if err != nil || !ok {
+		return "", "", ok, err
+	}
+	b := s.base() + "/r/" + tok
+	return b + "/rules.txt", b + "/rules.yaml", true, nil
+}
+
+func (s *Service) MaskedRulesURLs() (txtURL, yamlURL string) {
+	b := s.base() + "/r/" + strings.Repeat("•", 16)
+	return b + "/rules.txt", b + "/rules.yaml"
+}
+
+func (s *Service) EnsureRulesTokenTx(ctx context.Context, tx *sqlx.Tx, id int64, actor string) (string, bool, error) {
+	blob, err := db.Get[[]byte](ctx, tx, `SELECT rules_token FROM routing_lists WHERE id = ?`, id)
+	if err != nil {
+		return "", false, store.Pick(errors.Is(err, store.ErrNotFound), ErrNotFound, err)
+	}
+	if len(blob) > 0 {
+		tok, err := s.d.Vault.OpenString(blob, rulesTokenAAD(id))
+		return tok, false, err
+	}
+	tok := vault.NewToken()
+	w := &store.Tx{Ctx: ctx, Tx: tx}
+	w.Exec(`UPDATE routing_lists SET rules_token = ?, rules_token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(tok, rulesTokenAAD(id)), s.d.Vault.Lookup(tok), id)
+	s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "rules_token", "action": "enabled"})
+	return tok, true, w.Err
+}
+
+func (s *Service) EnableRulesToken(ctx context.Context, id int64, scope access.Scope, actor string) error {
+	return s.writeList(ctx, id, scope, func(w *store.Tx, _ store.List) {
+		w.Do(func() error { _, _, err := s.EnsureRulesTokenTx(ctx, w.Tx, id, actor); return err })
+	})
+}
+
+func (s *Service) RegenerateRulesToken(ctx context.Context, id int64, scope access.Scope, actor string) error {
+	tok := vault.NewToken()
+	return s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+		if !cur.HasRulesToken {
+			w.Fail(ErrRulesDisabled)
+			return
+		}
+		w.Exec(`UPDATE routing_lists SET rules_token = ?, rules_token_lookup = ? WHERE id = ?`, s.d.Vault.SealString(tok, rulesTokenAAD(id)), s.d.Vault.Lookup(tok), id)
+		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "rules_token", "action": "regenerated"})
+	})
+}
+
+func (s *Service) DisableRulesToken(ctx context.Context, id int64, scope access.Scope, actor string) error {
+	return s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+		if !cur.HasRulesToken {
+			return
+		}
+		used, err := db.Exists(ctx, w.Tx, `SELECT count(*) FROM routing_mihomo_configs WHERE list_id = ?`, id)
+		if w.Fail(err) || (used && w.Fail(ErrRulesInUse)) {
+			return
+		}
+		w.Exec(`UPDATE routing_lists SET rules_token = NULL, rules_token_lookup = NULL WHERE id = ?`, id)
+		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "rules_token", "action": "disabled"})
+	})
+}
+
+func (s *Service) ByRulesToken(ctx context.Context, token string) (List, error) {
+	l, err := db.Get[store.List](ctx, s.d.DB.R, `SELECT id, owner_id, name, description, is_default, created_at, 1 AS has_rules_token FROM routing_lists WHERE rules_token_lookup = ?`, s.d.Vault.Lookup(token))
+	l, err = store.NotFound(l, err, ErrNotFound)
+	return toList(l), err
 }
 
 func (s *Service) View(ctx context.Context, id int64, exclude map[string]string) (View, error) {

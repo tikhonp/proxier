@@ -1,0 +1,333 @@
+package pages
+
+import (
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/modules/routing/mihomo"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ mihomoIndexPage(s ui.Shell, tpls []mihomo.Template, cfgs []mihomo.Config) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Title: s.Title, Note: tr(ctx, "mihomo.intro")}) {
+			<div class="actions">@ui.ActionButton(actG("mihomo.config.new", mihomoCfgPath+"/new", "n", ui.Primary, false))@ui.ActionButton(actG("mihomo.template.new", mihomoTplPath+"/new", "", ui.Ordinary, false))</div>
+		}
+		<div id="configs">
+			@ui.Area(tr(ctx, "mihomo.configs"), trN(ctx, "mihomo.configs.note", len(cfgs))) {
+				if len(cfgs) == 0 {
+					<p class="subtle area-body">{ tr(ctx, "mihomo.configs.empty") }</p>
+				} else {
+					<div class="tbl">
+						@ui.ColHead("srcfg", cols(ctx, "mihomo.config.col.", "config", "template", "list", "url", "last")...)
+						for _, r := range cfgs {
+							{{ masked := "…/r/••••••/" + r.File() }}
+							<a href={ templ.SafeURL(mihomoCfgHref(r.ID)) } class="row srcfg pc-row" data-row={ "c-" + i64(r.ID) } data-href={ mihomoCfgHref(r.ID) } data-hint={ tr(ctx, "mihomo.hints.config", A{"name": r.Name}) }>
+								<span class="caret" aria-hidden="true">›</span>
+								<span class="col"><span class="bold" title={ r.Name }>{ r.Name }</span><span class="sm subtle">{ tr(ctx, "mihomo.config.sub", A{"link": r.LinkName, "version": r.TemplateVersion}) }</span></span>
+								<span class="subtle">{ r.Template }</span>
+								<span class="subtle">{ r.List }</span>
+								<span class="sm muted" title={ masked }>{ masked }</span>
+								<span class="sm subtle">
+									if !r.Enabled {
+										@ui.Status("off", tr(ctx, "mihomo.disabled"))
+									}
+									{ mihomoLastFetch(ctx, r) }
+								</span>
+							</a>
+						}
+					</div>
+				}
+			}
+		</div>
+		<div id="templates">
+			@ui.Area(tr(ctx, "mihomo.templates"), trN(ctx, "mihomo.templates.note", len(tpls))) {
+				if len(tpls) == 0 {
+					<p class="subtle area-body">{ tr(ctx, "mihomo.templates.empty") }</p>
+				} else {
+					{{ loc := i18n.From(ctx) }}
+					<div class="tbl">
+						@ui.ColHead("rscript", cols(ctx, "mihomo.template.col.", "template", "version", "configs", "created", "owner")...)
+						for _, t := range tpls {
+							<a href={ templ.SafeURL(mihomoTplHref(t.ID)) } class="row rscript pc-row" data-row={ "t-" + i64(t.ID) } data-href={ mihomoTplHref(t.ID) } data-hint={ tr(ctx, "mihomo.hints.template", A{"name": t.Name}) }>
+								<span class="caret" aria-hidden="true">›</span>
+								<span class="bold" title={ t.Name }>{ t.Name }</span>
+								<span class="subtle">v{ strconv.Itoa(t.Version) }</span>
+								<span class="subtle">{ trN(ctx, "mihomo.configs_n", t.Configs) }</span>
+								<span class="sm subtle">{ loc.ShortDate(t.CreatedAt) }</span>
+								<span class="sm subtle">{ webOwnerName(ctx, t.OwnerID) }</span>
+							</a>
+						}
+					</div>
+				}
+			}
+		</div>
+	}
+}
+
+templ mihomoTplFormPage(s ui.Shell, v mihomoTplFormView) {
+	{{ crumb, action, submit, submitID, cancel := tr(ctx, "mihomo.template.new"), mihomoTplPath, tr(ctx, "mihomo.template.create"), "mihomo.template.create", mihomoPath }}
+	{{ if v.T.ID != 0 { crumb, action, submit, submitID, cancel = tr(ctx, "mihomo.template.edit"), mihomoTplHref(v.T.ID)+"/edit", tr(ctx, "mihomo.save"), "mihomo.template.save", mihomoTplHref(v.T.ID) } }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, v.T.ID, v.T.Name, crumb), Title: s.Title}) {
+			<div class="actions"><button type="submit" form="mh-tpl-form" class="pc-btn pc-pri" data-action={ submitID } data-code-save>{ submit }</button>@ui.CancelLink(cancel)</div>
+		}
+		<form id="mh-tpl-form" method="post" action={ templ.SafeURL(action) } enctype="multipart/form-data" class="sr-form code-fill">
+			@ui.CSRFInput()
+			<div class="sr-strip top">
+				@ui.TextField(ui.FieldView{ID: "mh-tpl-name", Name: "name", Label: tr(ctx, "mihomo.field.template_name"), Value: v.Name, Err: v.Errs["name"], Autocomplete: "off", Autofocus: v.T.ID == 0})
+				<div class="field wide"><span class="lbl">{ tr(ctx, "mihomo.placeholders.label") }</span><p class="sm subtle">{ tr(ctx, "mihomo.placeholders.help") }</p></div>
+			</div>
+			<section class="code-frame" aria-labelledby="mh-tpl-content-label"><div class="pc-title"><label id="mh-tpl-content-label" for="mh-tpl-content" class="pc-label">{ tr(ctx, "mihomo.field.content") }</label><span class="flex1"></span>@ui.CodeTools()</div>@optErr("code-err", v.Errs["content"])<textarea id="mh-tpl-content" class="pc-inp sr-base" name="content" rows="24" spellcheck="false" data-code="yaml" aria-invalid?={ v.Errs["content"] != "" }>{ v.Content }</textarea></section>
+			<div class="sr-strip bottom"><div class="field"><label class="lbl" for="mh-tpl-file">{ tr(ctx, "mihomo.field.file") }</label><input id="mh-tpl-file" type="file" name="content_file" accept=".yaml,.yml,text/plain"/></div>@ui.TextField(ui.FieldView{ID: "mh-tpl-note", Name: "note", Label: tr(ctx, "mihomo.field.note"), Value: v.Note, Err: v.Errs["note"], Autocomplete: "off"})</div>
+		</form>
+	}
+}
+
+templ mihomoTplPage(s ui.Shell, v mihomoTplView) {
+	{{ canChange, base, loc := scope(ctx).Writes(v.T.OwnerID), mihomoTplHref(v.T.ID), i18n.From(ctx) }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, v.T.ID, v.T.Name, ""), Title: v.T.Name, Note: v.Line}) {
+			<div class="actions">
+				@optAct(canChange, actG("mihomo.template.edit", base+"/edit", "e", ui.Primary, false))
+				@optAct(canChange, actG("mihomo.config.new", mihomoCfgPath+"/new?template="+i64(v.T.ID), "n", ui.Ordinary, false))
+			</div>
+		}
+		@optBand("pine", v.Band)
+		<div class="subcols sr-cols">
+			<div class="col-l">
+				@ui.Area(tr(ctx, "mihomo.template.area.yaml"), "v"+strconv.Itoa(v.T.Version)) {
+					@ui.Code("tpl", v.Code)
+				}
+			</div>
+			<div class="col-r">
+				@ui.Area(tr(ctx, "mihomo.template.area.configs", A{"n": v.T.Configs}), "") {
+					@optP("subtle area-body", cond(v.T.Configs == 0, tr(ctx, "mihomo.template.configs.none")))
+					for _, cfg := range v.Configs {
+						<a href={ templ.SafeURL(mihomoCfgHref(cfg.ID)) } class="row target pc-row">
+							@ui.Status(pick(cfg.Enabled, "ok", "off"), cfg.Name)
+							<span class="sm subtle">{ joinDot(cfg.List, mihomoLastFetch(ctx, cfg)) }</span>
+						</a>
+					}
+					@optP("subtle area-body", cond(v.T.Configs > len(v.Configs), trN(ctx, "mihomo.template.configs.other", v.T.Configs-len(v.Configs))))
+				}
+				@ui.Area(tr(ctx, "mihomo.template.area.versions"), "") {
+					for _, ver := range v.Versions {
+						{{ num, cur := strconv.Itoa(ver.Number), ver.Number == v.T.Version }}
+						<div class="row srver">
+							<span class="bold">
+								v{ num }
+								if cur {
+									<span class="pine normal">· { tr(ctx, "mihomo.version.current") }</span>
+								}
+							</span>
+							<span class="col"><span class="sm subtle">{ loc.Time(ver.CreatedAt) }</span>@optSpan("sm subtle wrap clamp", ver.Note)</span>
+							<span class="sr-acts">
+								<a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/versions/" + num) }>{ tr(ctx, "mihomo.version.view") }</a>
+								if ver.Number > 1 {
+									<a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/versions/" + num + "/diff") }>{ tr(ctx, "mihomo.version.diff") }</a>
+								}
+								if !cur && canChange {
+									@ui.ActionButton(confirmAct("mihomo.restore."+num, "mihomo.version.restore", base+"/versions/"+num+"/restore", ui.Ordinary, true, "", 1, tr(ctx, "mihomo.version.restore.title", A{"version": num}), tr(ctx, "mihomo.version.restore.body", A{"version": num})))
+								}
+							</span>
+						</div>
+					}
+				}
+				if canChange {
+					@ui.Area(tr(ctx, "mihomo.area.actions"), "") {
+						<div class="act-rows">
+							@ui.ActionRow(actG("mihomo.delete", base+"/delete", "x", ui.Danger, true), tr(ctx, "mihomo.template.delete.note"))
+						</div>
+					}
+				}
+				@ui.ActivityArea(tr(ctx, "mihomo.area.activity"), tr(ctx, "services.activity.none"), "/activity?subject=mihomo_template:"+i64(v.T.ID), tr(ctx, "services.activity.all"), v.Activity)
+			</div>
+		</div>
+	}
+}
+
+templ mihomoTplVersionPage(s ui.Shell, t mihomo.Template, ver mihomo.Version, code []ui.CodeLine) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, t.ID, t.Name, "v"+strconv.Itoa(ver.Number)), Title: s.Title, Note: joinDot(i18n.From(ctx).Time(ver.CreatedAt), ver.Note)}) {
+			<div class="actions">
+				if ver.Number > 1 {
+					<a class="pc-btn" href={ templ.SafeURL(mihomoTplHref(t.ID) + "/versions/" + strconv.Itoa(ver.Number) + "/diff") }>{ tr(ctx, "mihomo.version.diff") }</a>
+				}
+				if ver.Number != t.Version && scope(ctx).Writes(t.OwnerID) {
+					@ui.ActionButton(confirmAct("mihomo.version.restore", "mihomo.version.restore", mihomoTplHref(t.ID)+"/versions/"+strconv.Itoa(ver.Number)+"/restore", ui.Primary, false, "", 1, tr(ctx, "mihomo.version.restore.title", A{"version": ver.Number}), tr(ctx, "mihomo.version.restore.body", A{"version": ver.Number})))
+				}
+			</div>
+		}
+		@ui.Code("tpl", code)
+	}
+}
+
+templ mihomoTplDiffPage(s ui.Shell, t mihomo.Template, diff ui.DiffView) {
+	@ui.Layout(s) {
+		@pageHead(mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, t.ID, t.Name, tr(ctx, "mihomo.version.diff")), s.Title, "")
+		@ui.Diff(diff)
+	}
+}
+
+templ mihomoTplDeletePage(s ui.Shell, t mihomo.Template, cfgs []mihomo.Config, errMsg string) {
+	{{ held := max(len(cfgs), t.Configs) }}
+	@ui.Layout(s) {
+		@pageHead(mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, t.ID, t.Name, tr(ctx, "mihomo.delete")), s.Title, "")
+		@ui.OptAlert("love", "alert", errMsg)
+		@ui.PostForm(mihomoTplHref(t.ID)+"/delete", "form") {
+			if held > 0 {
+				@optBand("gold", trN(ctx, "mihomo.template.delete.held", held, A{"name": t.Name}))
+				for _, cfg := range cfgs {
+					<div class="row"><a href={ templ.SafeURL(mihomoCfgHref(cfg.ID)) }>{ cfg.Name }</a><span class="sm subtle">{ cfg.List }</span></div>
+				}
+				<div class="form-actions"><button type="submit" class="pc-btn pc-dng" disabled>{ tr(ctx, "mihomo.delete") }</button>@ui.CancelLink(mihomoTplHref(t.ID))</div>
+			} else {
+				<p>{ tr(ctx, "mihomo.template.delete.body", A{"name": t.Name}) }</p>
+				@ui.FormActions(tr(ctx, "mihomo.delete"), "mihomo.template.delete_confirm", mihomoTplHref(t.ID), ui.Danger)
+			}
+		}
+	}
+}
+
+templ mihomoCfgNewPage(s ui.Shell, v mihomoCfgFormView) {
+	@ui.Layout(s) {
+		@pageHead(mihomoCrumbs(ctx, "configs", tr(ctx, "mihomo.configs"), mihomoCfgPath, 0, "", tr(ctx, "mihomo.config.new")), s.Title, tr(ctx, "mihomo.config.new.note"))
+		if len(v.Templates) == 0 {
+			@ui.EmptyState(tr(ctx, "mihomo.config.no_templates"), tr(ctx, "mihomo.config.no_templates.next"))
+			<div class="area-body">@ui.ActionButton(actG("mihomo.template.new", mihomoTplPath+"/new", "", ui.Primary, false))</div>
+		} else {
+			@ui.PostForm(mihomoCfgPath, "form") {
+				<div class="field">
+					<label class="lbl" for="mh-name">{ tr(ctx, "mihomo.field.config_name") }</label>
+					<input id="mh-name" class="pc-inp" name="name" value={ v.Name } maxlength="63" autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/>
+					<p class="sm subtle">{ tr(ctx, "mihomo.field.config_name.help") } <span class="text" data-slug-of="mh-name" data-slug-keep={ mihomo.NameShape } data-slug-empty="mac-mini">{ mihomoFileStem(v.Name) }</span>.yaml</p>
+					@ui.FieldErr(v.Errs["name"])
+				</div>
+				@ui.SelectField(ui.FieldView{ID: "mh-tpl", Name: "template", Label: tr(ctx, "mihomo.field.template"), Value: i64(v.TemplateID), Err: v.Errs["template"]}, tplOpts(v.Templates))
+				@ui.SelectField(ui.FieldView{ID: "mh-list", Name: "list", Label: tr(ctx, "mihomo.field.list"), Value: i64(v.ListID), Help: tr(ctx, "mihomo.field.list.help"), Err: v.Errs["list"]}, listOpts(v.Lists))
+				if !v.CanSubs {
+					@optBand("gold", tr(ctx, "mihomo.err.no_subs_access"))
+				} else {
+					<fieldset class="fs">
+						<legend>{ tr(ctx, "mihomo.field.link_section") }</legend>
+						<label class="radio"><input type="radio" name="link_mode" value={ mihomo.LinkExisting } checked?={ v.LinkMode != mihomo.LinkCreate }/>{ tr(ctx, "mihomo.link.existing") }</label>
+						@ui.SelectField(ui.FieldView{ID: "mh-link", Name: "link", Label: tr(ctx, "mihomo.field.link"), Value: i64(v.LinkID), Err: v.Errs["link"]}, append([]ui.FilterOption{{Label: tr(ctx, "mihomo.field.link.pick")}}, linkOpts(ctx, v.Links)...))
+						<label class="radio"><input type="radio" name="link_mode" value={ mihomo.LinkCreate } checked?={ v.LinkMode == mihomo.LinkCreate }/>{ tr(ctx, "mihomo.link.create") }</label>
+						@ui.SelectField(ui.FieldView{ID: "mh-sub", Name: "subscription", Label: tr(ctx, "mihomo.field.subscription"), Value: i64(v.SubscriptionID), Err: v.Errs["subscription"]}, append([]ui.FilterOption{{Label: tr(ctx, "mihomo.field.subscription.pick")}}, issuerSubOpts(ctx, v.Subs)...))
+						@ui.TextField(ui.FieldView{ID: "mh-link-name", Name: "link_name", Label: tr(ctx, "mihomo.field.link_name"), Value: v.LinkName, Placeholder: tr(ctx, "mihomo.field.link_name.placeholder"), Err: v.Errs["link_name"], Autocomplete: "off"})
+					</fieldset>
+				}
+				@ui.FormActions(tr(ctx, "mihomo.config.create"), "mihomo.config.create", mihomoPath, ui.Primary)
+			}
+		}
+	}
+}
+
+templ mihomoCfgPage(s ui.Shell, v mihomoCfgView) {
+	{{ canChange, base := scope(ctx).Writes(v.C.OwnerID), mihomoCfgHref(v.C.ID) }}
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(mihomoCrumbs(ctx, "configs", tr(ctx, "mihomo.configs"), mihomoCfgPath, v.C.ID, v.C.Name, "")...)
+				<div class="jobtitle">
+					<h1>{ v.C.Name }</h1>
+					if !v.C.Enabled {
+						@ui.Status("off", tr(ctx, "mihomo.disabled"))
+					}
+				</div>
+				<p class="subtle">{ v.Line }</p>
+			</div>
+			<div class="actions">
+				@optAct(canChange, actG("mihomo.config.edit", base+"/edit", "e", ui.Primary, false))
+				if v.CanSecret {
+					<button type="button" class="pc-btn" data-copy={ v.URL } data-action="mihomo.copy" data-key="y">{ tr(ctx, "mihomo.url.copy") }</button>
+				}
+			</div>
+		</div>
+		@optBand(v.Kind, v.Band)
+		@optBand("gold", v.Warn)
+		@ui.Area(tr(ctx, "mihomo.area.url"), "") {
+			<div class="area-body stacked">
+				if v.CanSecret {
+					@ui.SecretURL(mihomoURLView(ctx, v.C.ID, v.URL, v.Masked, false))
+					@ui.QRSlot(mihomoQRView(ctx, v.C, "", false))
+					<p class="sm subtle">{ tr(ctx, "mihomo.url.note", A{"file": v.C.File()}) }</p>
+				} else {
+					<p class="sm subtle">{ tr(ctx, "mihomo.url.no_subs_access") }</p>
+				}
+			</div>
+		}
+		<div class="subcols sr-cols">
+			<div class="col-l">
+				<section class="area" aria-label={ tr(ctx, "mihomo.area.preview") }>
+					<div class="pc-title">
+						<h2>{ tr(ctx, "mihomo.area.preview") }</h2>
+						<span class="note">{ tr(ctx, "mihomo.area.preview.note") }</span>
+						<span class="flex1"></span>
+						if v.CanSecret {
+							<a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/output") } download data-action="mihomo.download">{ tr(ctx, "mihomo.download", A{"file": v.C.File()}) }</a>
+						}
+					</div>
+					@ui.Code("cfg", v.Code)
+				</section>
+			</div>
+			<div class="col-r">
+				@ui.Area(tr(ctx, "mihomo.area.details"), "") {
+					<dl class="kv area-body">
+						<dt>{ tr(ctx, "mihomo.field.template") }</dt>
+						<dd><a href={ templ.SafeURL(mihomoTplHref(v.C.TemplateID)) }>{ v.C.Template }</a> · v{ strconv.Itoa(v.C.TemplateVersion) }</dd>
+						<dt>{ tr(ctx, "mihomo.field.list") }</dt>
+						<dd><a href={ templ.SafeURL(listHref(v.C.ListID)) }>{ v.C.List }</a></dd>
+						<dt>{ tr(ctx, "mihomo.field.link") }</dt>
+						<dd>
+							if v.LinkGone {
+								{ v.LinkName } <span class="sm love">· { tr(ctx, "mihomo.link.gone") }</span>
+							} else if v.CanOpenLink {
+								<a href={ templ.SafeURL("/links/" + i64(v.C.LinkID)) }>{ v.LinkName }</a>
+								if v.LinkState != "" && v.LinkState != "active" {
+									<span class="sm gold">· { mihomoLinkState(ctx, v.LinkState) }</span>
+								}
+							} else {
+								{ v.LinkName }
+								if v.LinkState != "" && v.LinkState != "active" {
+									<span class="sm gold">· { mihomoLinkState(ctx, v.LinkState) }</span>
+								}
+							}
+						</dd>
+						<dt>{ tr(ctx, "mihomo.config.col.last") }</dt>
+						<dd>{ mihomoLastFetch(ctx, v.C) }</dd>
+					</dl>
+				}
+				if canChange {
+					@ui.Area(tr(ctx, "mihomo.area.actions"), "") {
+						<div class="act-rows">
+							@ui.ActionRow(confirmAct("mihomo.regenerate", "mihomo.regenerate", base+"/token", ui.Ordinary, true, "", 2, tr(ctx, "mihomo.regen.title", A{"name": v.C.Name}), tr(ctx, "mihomo.regen.body")), tr(ctx, "mihomo.regen.note"))
+							if v.C.Enabled {
+								@ui.ActionRow(confirmAct("mihomo.disable", "mihomo.disable", base+"/disable", ui.Ordinary, true, "", 1, tr(ctx, "mihomo.disable.title", A{"name": v.C.Name}), tr(ctx, "mihomo.disable.body")), tr(ctx, "mihomo.disable.note"))
+							} else {
+								@ui.ActionRow(actP("mihomo.enable", base+"/enable", "", ui.Ordinary, true), tr(ctx, "mihomo.enable.note"))
+							}
+							@ui.ActionRow(actG("mihomo.delete", base+"/delete", "x", ui.Danger, true), tr(ctx, "mihomo.config.delete.note"))
+						</div>
+					}
+				}
+				@ui.ActivityArea(tr(ctx, "mihomo.area.activity"), tr(ctx, "services.activity.none"), "/activity?subject=mihomo_config:"+i64(v.C.ID), tr(ctx, "services.activity.all"), v.Activity)
+			</div>
+		</div>
+	}
+}
+
+templ mihomoCfgEditPage(s ui.Shell, cfg mihomo.Config, templateID, listID int64, linkVal string, tplOptions, listOptions, linkOptions []ui.FilterOption, canSubs bool, errs map[string]string) {
+	@ui.Layout(s) {
+		@pageHead(mihomoCrumbs(ctx, "configs", tr(ctx, "mihomo.configs"), mihomoCfgPath, cfg.ID, cfg.Name, tr(ctx, "mihomo.config.edit")), s.Title, tr(ctx, "mihomo.config.edit.note"))
+		@ui.PostForm(mihomoCfgHref(cfg.ID)+"/edit", "form") {
+			@ui.SelectField(ui.FieldView{ID: "mh-tpl", Name: "template", Label: tr(ctx, "mihomo.field.template"), Value: i64(templateID), Err: errs["template"]}, tplOptions)
+			@ui.SelectField(ui.FieldView{ID: "mh-list", Name: "list", Label: tr(ctx, "mihomo.field.list"), Value: i64(listID), Err: errs["list"]}, listOptions)
+			if canSubs {
+				@ui.SelectField(ui.FieldView{ID: "mh-link", Name: "link", Label: tr(ctx, "mihomo.field.link"), Value: linkVal, Err: errs["link"]}, linkOptions)
+			}
+			@ui.FormActions(tr(ctx, "mihomo.save"), "mihomo.config.save", mihomoCfgHref(cfg.ID), ui.Primary)
+		}
+	}
+}

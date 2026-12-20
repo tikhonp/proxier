@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/mihomo"
 	"github.com/tikhonp/proxier/internal/modules/routing/routingtest"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
@@ -204,4 +205,97 @@ func TestGuard(t *testing.T) {
 		got = routingtest.Must(h.Mod.Lists.Covering(bg, []string{"nl-5.hosts.proxier.test", "x.nl-5.hosts.proxier.test"}))(t)
 		h.Check(len(got) == 1 && got[0].Service == "exact" && got[0].List == "Parents", "exact covering: %+v", got)
 	})
+}
+
+func TestRulesTokenAndMihomoTarget(t *testing.T) {
+	h, bg := routingtest.New(t), context.Background()
+
+	// Initially disabled on Main; regenerating while off returns ErrRulesDisabled without enabling.
+	l := routingtest.Must(h.Mod.Lists.Get(bg, 1, access.All))(t)
+	tok, ok, err := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	txtURL, yamlURL, urlOK, urlErr := h.Mod.Lists.RulesURLs(bg, 1, access.All)
+	_, errLookup := h.Mod.Lists.ByRulesToken(bg, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	errRegenOff := h.Mod.Lists.RegenerateRulesToken(bg, 1, access.All, "admin")
+	_, okAfterRegenOff, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	h.Check(!l.HasRulesToken && err == nil && !ok && tok == "" && urlErr == nil && !urlOK && txtURL == "" && yamlURL == "" && errors.Is(errLookup, lists.ErrNotFound) &&
+		errors.Is(errRegenOff, lists.ErrRulesDisabled) && !okAfterRegenOff && len(h.Events("routing.list_updated")) == 0,
+		"initial state: %+v %q/%v/%v %q/%q/%v/%v %v regenOff=%v", l, tok, ok, err, txtURL, yamlURL, urlOK, urlErr, errLookup, errRegenOff)
+
+	// Enable rules token; repeat enable is a no-op.
+	sitetest.Must(t, h.Mod.Lists.EnableRulesToken(bg, 1, access.All, "admin"))
+	tok1, ok1, err1 := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	txt1, yaml1, okU, errU := h.Mod.Lists.RulesURLs(bg, 1, access.All)
+	maskedTxt, maskedYAML := h.Mod.Lists.MaskedRulesURLs()
+	found, errBy := h.Mod.Lists.ByRulesToken(bg, tok1)
+	sitetest.Must(t, h.Mod.Lists.EnableRulesToken(bg, 1, access.All, "admin"))
+	tok1b, _, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	evs := h.Events("routing.list_updated")
+	h.Check(err1 == nil && ok1 && len(tok1) >= 40 && tok1 == tok1b && errU == nil && okU &&
+		txt1 == "http://proxier.test/r/"+tok1+"/rules.txt" && yaml1 == "http://proxier.test/r/"+tok1+"/rules.yaml" &&
+		strings.Contains(maskedTxt, "••••") && strings.HasSuffix(maskedTxt, "/rules.txt") && strings.HasSuffix(maskedYAML, "/rules.yaml") &&
+		errBy == nil && found.ID == 1 && found.HasRulesToken &&
+		len(evs) == 1 && lists.Change(evs[0].Payload) == "rules_token" && evs[0].Payload["action"] == "enabled",
+		"enable: tok=%q txt=%q yaml=%q found=%+v evs=%+v", tok1, txt1, yaml1, found, evs)
+
+	// Regenerate invalidates old token and records event.
+	sitetest.Must(t, h.Mod.Lists.RegenerateRulesToken(bg, 1, access.All, "admin"))
+	tok2, ok2, err2 := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	_, errOld := h.Mod.Lists.ByRulesToken(bg, tok1)
+	found2, errNew := h.Mod.Lists.ByRulesToken(bg, tok2)
+	evs = h.Events("routing.list_updated")
+	h.Check(err2 == nil && ok2 && tok2 != tok1 && errors.Is(errOld, lists.ErrNotFound) && errNew == nil && found2.ID == 1 &&
+		len(evs) == 2 && evs[1].Payload["action"] == "regenerated", "regen: %q vs %q old=%v new=%v evs=%+v", tok1, tok2, errOld, errNew, evs)
+
+	// Disable when unused clears token; repeat disable is a no-op.
+	sitetest.Must(t, h.Mod.Lists.DisableRulesToken(bg, 1, access.All, "admin"))
+	sitetest.Must(t, h.Mod.Lists.DisableRulesToken(bg, 1, access.All, "admin"))
+	_, okAfter, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	_, errDis := h.Mod.Lists.ByRulesToken(bg, tok2)
+	evs = h.Events("routing.list_updated")
+	h.Check(!okAfter && errors.Is(errDis, lists.ErrNotFound) && len(evs) == 3 && evs[2].Payload["action"] == "disabled", "disable: ok=%v err=%v evs=%+v", okAfter, errDis, evs)
+
+	// Mihomo config on a non-default list prevents turning off rules_token, appears in Targets,
+	// and deleting the list moves the config and auto-enables rules_token on the destination list.
+	parents := h.List("Parents")
+	tplID := routingtest.Must(h.Mod.Mihomo.CreateTemplate(bg, routingtest.Owner, "macOS", mihomo.StarterTemplate, "", "admin"))(t)
+	linkID := h.Links.Add(1, "mac-link", "Family", "active")
+	cfgID := routingtest.Must(h.Mod.Mihomo.CreateConfig(bg, routingtest.Owner, mihomo.NewConfig{
+		Name: "mac-mini", TemplateID: tplID, ListID: parents, LinkMode: mihomo.LinkExisting, LinkID: linkID,
+	}, "admin"))(t)
+	h.Check(errors.Is(h.Mod.Lists.DisableRulesToken(bg, parents, access.All, "admin"), lists.ErrRulesInUse), "disable while used should fail")
+	_, stillOn, _ := h.Mod.Lists.RulesToken(bg, parents, access.All)
+	ts := routingtest.Must(h.Mod.Lists.Targets(bg, parents))(t)
+	h.Check(stillOn && len(ts) == 1 && ts[0].Kind == "mihomo" && ts[0].ID == cfgID && ts[0].Name == "mac-mini" && ts[0].State == "enabled", "targets: on=%v ts=%+v", stillOn, ts)
+
+	he, okHE := errors.AsType[*lists.HasTargetsError](h.Mod.Lists.Delete(bg, parents, 0, access.All, "admin"))
+	h.Check(okHE && slices.Equal(he.Targets, []string{"mac-mini (Mihomo)"}), "delete without moveTo: %v", he)
+
+	// Main currently has NO rules_token; moving mac-mini there during delete of Parents must enable it.
+	_, mainBefore, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	h.Check(!mainBefore, "Main unexpectedly had rules_token")
+	sitetest.Must(t, h.Mod.Lists.Delete(bg, parents, 1, access.All, "admin"))
+	movedCfg := routingtest.Must(h.Mod.Mihomo.GetConfig(bg, cfgID, access.All))(t)
+	mainTok, mainAfter, _ := h.Mod.Lists.RulesToken(bg, 1, access.All)
+	mcEvs := h.Events("routing.mihomo_config_updated")
+	h.Check(movedCfg.ListID == 1 && movedCfg.List == "Main" && mainAfter && mainTok != "" &&
+		len(mcEvs) == 1 && mcEvs[0].Payload["changes"] == "list" && mcEvs[0].Payload["from"] == "Parents" && mcEvs[0].Payload["to"] == "Main",
+		"delete move: cfg=%+v tok=%q/%v evs=%+v", movedCfg, mainTok, mainAfter, mcEvs)
+
+	// Access scoping on list rule-provider methods.
+	anna := access.Who{Member: 2, Grant: access.Grant{}.With(access.Routing, access.LevelOwn)}
+	boris := access.Who{Member: 3, Grant: access.Grant{}.With(access.Routing, access.LevelOwn)}
+	vera := access.Who{Member: 4, Grant: access.PresetViewer.Grant()}
+	annaList := h.ListOf(anna, "Anna's")
+	sitetest.Must(t, h.Mod.Lists.EnableRulesToken(bg, annaList, anna.Scope(access.Routing), "member:2"))
+	_, _, errBorisRead := h.Mod.Lists.RulesToken(bg, annaList, boris.Scope(access.Routing))
+	errBorisRegen := h.Mod.Lists.RegenerateRulesToken(bg, annaList, boris.Scope(access.Routing), "member:3")
+	errBorisDis := h.Mod.Lists.DisableRulesToken(bg, annaList, boris.Scope(access.Routing), "member:3")
+	_, okVera, errVeraRead := h.Mod.Lists.RulesToken(bg, annaList, vera.Scope(access.Routing))
+	errVeraEnable := h.Mod.Lists.EnableRulesToken(bg, annaList, vera.Scope(access.Routing), "member:4")
+	errVeraRegen := h.Mod.Lists.RegenerateRulesToken(bg, annaList, vera.Scope(access.Routing), "member:4")
+	errVeraDis := h.Mod.Lists.DisableRulesToken(bg, annaList, vera.Scope(access.Routing), "member:4")
+	h.Check(errors.Is(errBorisRead, lists.ErrNotFound) && errors.Is(errBorisRegen, lists.ErrNotFound) && errors.Is(errBorisDis, lists.ErrNotFound) &&
+		errVeraRead == nil && okVera && errors.As(errVeraEnable, new(*access.ForbiddenError)) &&
+		errors.As(errVeraRegen, new(*access.ForbiddenError)) && errors.As(errVeraDis, new(*access.ForbiddenError)),
+		"scoping: boris=%v/%v/%v vera=%v/%v/%v/%v/%v", errBorisRead, errBorisRegen, errBorisDis, errVeraRead, okVera, errVeraEnable, errVeraRegen, errVeraDis)
 }

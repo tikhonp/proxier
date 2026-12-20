@@ -46,6 +46,7 @@ Read a flow's document before changing it. When the behaviour changes, the docum
 - [Routing lists](./routing/routing-lists.md): lists, ownership, the server-hostname guard.
 - [Router sync](./routing/router-sync.md): adding routers, syncing, drift, unmanaged tags.
 - [Shadowrocket config](./routing/shadowrocket-config.md): the hosted config.
+- [Mihomo hosting](./routing/mihomo-config.md): routing list rule-providers, shared templates and per-host configs.
 - [mtvpn import](./routing/mtvpn-import.md): moving an mtvpn setup in.
 
 ## Router scripts

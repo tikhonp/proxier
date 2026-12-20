@@ -13,6 +13,7 @@ import (
 
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -31,8 +32,9 @@ var (
 	ScoreModes   = []string{"", "ip", "claude", "chatgpt"}
 	scoreLabels  = map[string]string{"ip": "IP", "claude": "Claude", "chatgpt": "ChatGPT"}
 	formats      = []Format{
-		{"uri-plain", plain},
-		{"uri-base64", func(lines []string) []byte { return []byte(base64.StdEncoding.EncodeToString(plain(lines))) }},
+		{Name: "uri-plain", ContentType: "text/plain; charset=utf-8", Ext: ".txt", Render: func(p Payload) ([]byte, error) { return plain(p.Lines), nil }},
+		{Name: "uri-base64", ContentType: "text/plain; charset=utf-8", Ext: ".txt", Render: func(p Payload) ([]byte, error) { return []byte(base64.StdEncoding.EncodeToString(plain(p.Lines))), nil }},
+		{Name: "mihomo", ContentType: "text/yaml; charset=utf-8", Ext: ".yaml", Render: renderMihomo},
 	}
 	Messages = i18n.Messages{
 		"links.stub.disabled":         {EN: "⛔ Link disabled", RU: "⛔ Ссылка отключена"},
@@ -45,9 +47,15 @@ var (
 )
 
 type (
+	Payload struct {
+		Lines    []string
+		Servers  []Server
+		StubText string
+		Masked   bool
+	}
 	Format struct {
-		Name   string
-		Render func([]string) []byte
+		Name, ContentType, Ext string
+		Render                 func(Payload) ([]byte, error)
 	}
 	Header struct{ Name, Value string }
 	Server struct {
@@ -80,13 +88,14 @@ type (
 		Masked                             bool
 	}
 	Response struct {
-		Outcome   string
-		Headers   []Header
-		Lines     []string
-		Body      []byte
-		Served    []Server
-		Hidden    []Hidden
-		AllHidden bool
+		Outcome     string
+		ContentType string
+		Headers     []Header
+		Lines       []string
+		Body        []byte
+		Served      []Server
+		Hidden      []Hidden
+		AllHidden   bool
 	}
 )
 
@@ -96,13 +105,44 @@ func plain(lines []string) []byte {
 	}
 	return []byte(strings.Join(lines, "\n") + "\n")
 }
+func renderMihomo(p Payload) ([]byte, error) {
+	var proxies []any
+	if p.StubText != "" {
+		proxies = []any{endpoint.MihomoProxy{
+			Name:    p.StubText,
+			Type:    "vless",
+			Server:  "127.0.0.1",
+			Port:    1,
+			UUID:    "00000000-0000-0000-0000-000000000000",
+			Network: "tcp",
+		}}
+	} else {
+		fn := endpoint.Mihomo
+		if p.Masked {
+			fn = endpoint.MaskedMihomo
+		}
+		for _, s := range p.Servers {
+			for _, e := range s.Endpoints {
+				node, err := fn(e)
+				if err != nil {
+					return nil, err
+				}
+				proxies = append(proxies, node)
+			}
+		}
+	}
+	return yaml.Marshal(struct {
+		Proxies []any `yaml:"proxies"`
+	}{Proxies: proxies})
+}
+
 func Lookup(name string) (Format, bool) {
 	if i := slices.IndexFunc(formats, func(f Format) bool { return f.Name == name }); i >= 0 {
 		return formats[i], true
 	}
 	return Format{}, false
 }
-func Names() []string { return []string{"uri-plain", "uri-base64"} }
+func Names() []string { return []string{"uri-plain", "uri-base64", "mihomo"} }
 
 func PickFormat(query string, allowed []string, def, override string) (string, error) {
 	if query != "" {
@@ -149,6 +189,10 @@ func StubText(loc *i18n.Localizer, outcome string, expires time.Time, contact st
 }
 
 func Headers(title string, updateHours int, expires time.Time) []Header {
+	return HeadersFor(title, updateHours, expires, ".txt")
+}
+
+func HeadersFor(title string, updateHours int, expires time.Time, ext string) []Header {
 	var exp int64
 	if !expires.IsZero() {
 		exp = expires.Unix() - 1
@@ -157,7 +201,7 @@ func Headers(title string, updateHours int, expires time.Time) []Header {
 		{"profile-title", "base64:" + base64.StdEncoding.EncodeToString([]byte(title))},
 		{"profile-update-interval", strconv.Itoa(updateHours)},
 		{"subscription-userinfo", "upload=0; download=0; total=0; expire=" + strconv.FormatInt(exp, 10)},
-		{"content-disposition", "inline; filename*=UTF-8''" + Escape(title) + ".txt"},
+		{"content-disposition", "inline; filename*=UTF-8''" + Escape(title) + ext},
 	}
 }
 
@@ -215,7 +259,8 @@ func Build(loc *i18n.Localizer, r Request) (Response, error) {
 	if !ok {
 		return Response{}, ErrBadFormat
 	}
-	resp := Response{Headers: Headers(r.Title, r.UpdateHours, r.Link.Expires)}
+	resp := Response{ContentType: f.ContentType, Headers: HeadersFor(r.Title, r.UpdateHours, r.Link.Expires, f.Ext)}
+	var scored []Server
 	switch {
 	case r.Link.State == "deleted":
 		resp.Outcome = StubDeleted
@@ -225,19 +270,26 @@ func Build(loc *i18n.Localizer, r Request) (Response, error) {
 		resp.Outcome = StubExpired
 	default:
 		resp.Served, resp.Hidden, resp.AllHidden = Select(r.Servers, r.Hide, r.Now)
-		lines, err := URIs(WithScores(resp.Served, r.ScoreNames), r.Masked)
+		scored = WithScores(resp.Served, r.ScoreNames)
+		lines, err := URIs(scored, r.Masked)
 		if err != nil {
 			return Response{}, err
 		}
 		if len(lines) == 0 {
-			resp.Outcome, resp.Served, resp.Hidden, resp.AllHidden = StubEmpty, nil, nil, false
+			resp.Outcome, resp.Served, resp.Hidden, resp.AllHidden, scored = StubEmpty, nil, nil, false, nil
 		} else {
 			resp.Outcome, resp.Lines = OK, lines
 		}
 	}
+	var stubText string
 	if resp.Outcome != OK {
-		resp.Lines = []string{StubURI(StubText(loc, resp.Outcome, r.Link.Expires, r.Contact))}
+		stubText = StubText(loc, resp.Outcome, r.Link.Expires, r.Contact)
+		resp.Lines = []string{StubURI(stubText)}
 	}
-	resp.Body = f.Render(resp.Lines)
+	body, err := f.Render(Payload{Lines: resp.Lines, Servers: scored, StubText: stubText, Masked: r.Masked})
+	if err != nil {
+		return Response{}, err
+	}
+	resp.Body = body
 	return resp, nil
 }

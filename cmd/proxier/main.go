@@ -41,7 +41,7 @@ func modules() []module.Module {
 	srv := servers.New()
 	subs := subscriptions.New(subscriptions.Ports{Catalog: srv.EndpointCatalog(), Rotator: srv.Rotator()})
 	srv.SetUsage(subs.Usage())
-	rt := routing.New(routing.Ports{Hostnames: srv.ServerHostnames(), Catalog: srv.EndpointCatalog(), Dialer: srv.ProxyDialer()})
+	rt := routing.New(routing.Ports{Hostnames: srv.ServerHostnames(), Catalog: srv.EndpointCatalog(), Dialer: srv.ProxyDialer(), Links: subs.LinkIssuer()})
 	srv.SetRouting(rt.Guard())
 	return []module.Module{srv, subs, rt, routerscripts.New(routerscripts.Ports{Links: subs.LinkIssuer(), Routers: rt.RouterRegistrar()})}
 }

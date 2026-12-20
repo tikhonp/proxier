@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tikhonp/proxier/internal/modules/servers"
+	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/links"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/output"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/subs"
@@ -29,6 +30,7 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -190,9 +192,14 @@ func TestLinkLifecycleExpiryEditAndMove(t *testing.T) {
 	for _, c := range []struct {
 		e          links.Edit
 		field, key string
-	}{{links.Edit{Name: "Dad", Lang: "en"}, "name", "links.err.name_taken"}, {links.Edit{Name: "Mom", Lang: "en", Format: "mihomo"}, "format", "links.err.format"}, {links.Edit{Name: strings.Repeat("x", 81), Lang: "en"}, "name", "links.err.name_long"}} {
+	}{{links.Edit{Name: "Dad", Lang: "en"}, "name", "links.err.name_taken"}, {links.Edit{Name: "Mom", Lang: "en", Format: "sing-box"}, "format", "links.err.format"}, {links.Edit{Name: strings.Repeat("x", 81), Lang: "en"}, "name", "links.err.name_long"}} {
 		fErr(t, svc.Edit(bg, lid, access.All, c.e, "admin"), c.field, c.key)
 	}
+	must(t, svc.Edit(bg, lid, access.All, links.Edit{Name: "Mom — iPhone", Lang: "ru", Note: "new phone", Format: "mihomo"}, "admin"))
+	chk(t, h.GetLink(lid).Format == "mihomo", "mihomo format override")
+	h.UpdateSub(friends, func(s *subs.Settings) { s.Formats = []string{"uri-plain", "uri-base64"} })
+	fErr(t, svc.Edit(bg, lid, access.All, links.Edit{Name: "Mom — iPhone", Lang: "ru", Format: "mihomo"}, "admin"), "format", "links.err.format")
+	h.UpdateSub(friends, func(s *subs.Settings) { s.Formats = output.Names() })
 	h.Disable(lid)
 	h.Disable(lid)
 	chk(t, len(h.Events("link.disabled")) == 1, "double disable")
@@ -598,7 +605,7 @@ func TestDetectFetchLifecycleAndBrowserPage(t *testing.T) {
 	h.UpdateSub(sub, func(s *subs.Settings) { s.Title, s.Formats = "Семья", []string{"uri-plain"} })
 	rawHdr := func(rec *httptest.ResponseRecorder, key string) []string { return rec.Header()[key] }
 	got, before := rawHdr(get("/s/"+token), "profile-title"), fetches(h)
-	for _, q := range []string{"mihomo", "uri-base64"} {
+	for _, q := range []string{"sing-box", "mihomo", "uri-base64"} {
 		code(t, get("/s/"+token+"?format="+q), 400)
 	}
 	chk(t, len(got) == 1 && got[0] == "base64:0KHQtdC80YzRjw==" && fetches(h) == before, "title/bad format")
@@ -757,4 +764,120 @@ func TestDetectFetchLifecycleAndBrowserPage(t *testing.T) {
 	has(t, isPage(t, b3("GET", "/s/"+emptyTok, iPhone, htmlAccept)), "No servers here yet", `href="shadowrocket://add/sub://`, `data-lp-copy="`)
 	f, _, o = lastFetch(t, h2)
 	chk(t, f == "page" && o == output.StubEmpty, "empty page")
+}
+
+func TestMihomoServingAndFormatOverride(t *testing.T) {
+	h := substest.New(t)
+	sub := h.Subscription("Family", 1, 2)
+	id, token := h.Link(sub, "Router")
+	parseProxies := func(t *testing.T, body []byte) []endpoint.MihomoProxy {
+		t.Helper()
+		var doc struct {
+			Proxies []endpoint.MihomoProxy `yaml:"proxies"`
+		}
+		must(t, yaml.Unmarshal(body, &doc))
+		return doc.Proxies
+	}
+	checkYAMLHeaders := func(t *testing.T, rec *httptest.ResponseRecorder, title string) {
+		t.Helper()
+		hd := rec.Header()
+		for k, w := range map[string]string{
+			"Content-Type":            "text/yaml; charset=utf-8",
+			"Cache-Control":           "no-store",
+			"X-Robots-Tag":            "noindex, nofollow",
+			"profile-title":           "base64:" + base64.StdEncoding.EncodeToString([]byte(title)),
+			"profile-update-interval": "12",
+			"content-disposition":     "inline; filename*=UTF-8''" + output.Escape(title) + ".yaml",
+		} {
+			chk(t, (k[0] < 'a' && hd.Get(k) == w) || (k[0] >= 'a' && len(hd[k]) == 1 && hd[k][0] == w), "%s: got %v want %q", k, hd[k], w)
+		}
+	}
+
+	// GET /s/{token}?format=mihomo serves valid YAML with headers and records fetch.
+	rec := h.Fetch("GET", "/s/"+token+"?format=mihomo", "", "mihomo/1.18.5")
+	code(t, rec, 200)
+	checkYAMLHeaders(t, rec, "Family")
+	px := parseProxies(t, rec.Body.Bytes())
+	mchk(t, len(px) == 2, "proxies=%d", len(px))
+	chk(t, px[0].Name == "🇳🇱 Netherlands 1" && px[0].Type == "vless" && px[0].Server == "nl-1.hosts.proxier.test" && px[0].Port == 443 &&
+		px[0].UUID == substest.Credential(1) && px[0].TLS && px[0].UDP && px[0].Network == "xhttp" &&
+		px[0].XHTTPOpts != nil && px[0].XHTTPOpts.Path == substest.Path(1) && px[0].XHTTPOpts.Host == "nl-1.hosts.proxier.test" && px[0].XHTTPOpts.Mode == "stream-up" &&
+		px[1].Name == "🇩🇪 Germany 1" && px[1].UUID == substest.Credential(2), "proxies: %+v", px)
+	f, app, o := lastFetch(t, h)
+	chk(t, f == "mihomo" && app == "Clash / mihomo" && o == output.OK, "fetch %s %s %s", f, app, o)
+
+	// Explicit ?format=mihomo serves YAML even for browser Accept: text/html.
+	browserRec := browse(h, "GET", "/s/"+token+"?format=mihomo", windows, htmlAccept)
+	code(t, browserRec, 200)
+	checkYAMLHeaders(t, browserRec, "Family")
+	chk(t, len(parseProxies(t, browserRec.Body.Bytes())) == 2, "browser explicit mihomo")
+
+	// HEAD /s/{token}?format=mihomo returns 200, YAML headers, empty body, no fetch recorded.
+	before := fetches(h)
+	head := h.Fetch("HEAD", "/s/"+token+"?format=mihomo", "", "mihomo/1.18.5")
+	mchk(t, head.Code == 200 && head.Body.Len() == 0 && fetches(h) == before, "HEAD mihomo")
+	checkYAMLHeaders(t, head, "Family")
+
+	// Unknown format ?format=sing-box returns 400 and does not record a fetch.
+	code(t, h.Fetch("GET", "/s/"+token+"?format=sing-box", "", "mihomo/1.18.5"), 400)
+	chk(t, fetches(h) == before, "400 recorded")
+
+	// Link with format override set to "mihomo" serves YAML at /s/{token} without query param.
+	h.EditLink(id, func(e *links.Edit) { e.Format = "mihomo" })
+	overRec := h.Fetch("GET", "/s/"+token, "", "mihomo/1.18.5")
+	code(t, overRec, 200)
+	checkYAMLHeaders(t, overRec, "Family")
+	chk(t, overRec.Header().Get("Vary") == "Accept, User-Agent" && len(parseProxies(t, overRec.Body.Bytes())) == 2, "override GET")
+	f, _, o = lastFetch(t, h)
+	chk(t, f == "mihomo" && o == output.OK, "override fetch")
+
+	before = fetches(h)
+	overHead := h.Fetch("HEAD", "/s/"+token, "", "mihomo/1.18.5")
+	mchk(t, overHead.Code == 200 && overHead.Body.Len() == 0 && fetches(h) == before, "override HEAD")
+	checkYAMLHeaders(t, overHead, "Family")
+
+	// Query parameter still overrides link's default format; browser Accept: text/html still gets HTML setup page.
+	plainRec := h.Fetch("GET", "/s/"+token+"?format=uri-plain", "", "curl/8.4.0")
+	chk(t, plainRec.Code == 200 && plainRec.Header().Get("Content-Type") == "text/plain; charset=utf-8" && strings.HasPrefix(plainRec.Body.String(), "vless://"), "query override plain")
+	no(t, isPage(t, browse(h, "GET", "/s/"+token, windows, htmlAccept)), "proxies:")
+
+	// Stub YAML across disabled, expired, deleted, and empty states (both via override and ?format=mihomo).
+	rawHeader := func(hd http.Header, key string) string {
+		if v := hd[key]; len(v) > 0 {
+			return v[0]
+		}
+		return ""
+	}
+	checkStubYAML := func(t *testing.T, path, wantName, wantOutcome string) {
+		t.Helper()
+		r := h.Fetch("GET", path, "", "mihomo/1.18.5")
+		code(t, r, 200)
+		chk(t, r.Header().Get("Content-Type") == "text/yaml; charset=utf-8" &&
+			strings.HasSuffix(rawHeader(r.Header(), "content-disposition"), ".yaml"), "stub headers %s", wantOutcome)
+		sp := parseProxies(t, r.Body.Bytes())
+		mchk(t, len(sp) == 1, "stub proxies=%d", len(sp))
+		chk(t, sp[0].Name == wantName && sp[0].Type == "vless" && sp[0].Server == "127.0.0.1" && sp[0].Port == 1 &&
+			sp[0].UUID == "00000000-0000-0000-0000-000000000000" && sp[0].Network == "tcp" &&
+			!strings.Contains(r.Body.String(), substest.Credential(1)) && !strings.Contains(r.Body.String(), "nl-1.hosts.proxier.test"), "stub %s: %+v", wantOutcome, sp[0])
+		fm, _, out := lastFetch(t, h)
+		chk(t, fm == "mihomo" && out == wantOutcome, "stub fetch %s %s", fm, out)
+	}
+
+	h.Disable(id)
+	checkStubYAML(t, "/s/"+token, "⛔ Link disabled · @example_admin", output.StubDisabled)
+	checkStubYAML(t, "/s/"+token+"?format=mihomo", "⛔ Link disabled · @example_admin", output.StubDisabled)
+	h.Enable(id)
+
+	expire(t, h, id, "2026-12-01")
+	msk, _ := time.LoadLocation("Europe/Moscow")
+	h.Now = time.Date(2026, 12, 2, 0, 0, 0, 0, msk)
+	checkStubYAML(t, "/s/"+token+"?format=mihomo", "⏳ Expired on 1 Dec 2026 · @example_admin", output.StubExpired)
+
+	h.DeleteLink(id)
+	must(t, h.Mod.Subs.Delete(bg, sub, access.All, "admin"))
+	checkStubYAML(t, "/s/"+token, "⛔ Link removed", output.StubDeleted)
+	checkStubYAML(t, "/s/"+token+"?format=mihomo", "⛔ Link removed", output.StubDeleted)
+
+	_, emptyTok := h.Link(h.Subscription("Empty"), "EmptyMihomo")
+	checkStubYAML(t, "/s/"+emptyTok+"?format=mihomo", "⚠️ No servers yet", output.StubEmpty)
 }

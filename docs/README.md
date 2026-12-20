@@ -1,6 +1,6 @@
 # Proxier documentation
 
-Proxier is a self-hosted control panel for one person's proxy setup, shared with the members they add. It builds VPS proxy servers from templates and checks whether they work from Russia. It gives people and devices subscription links, keeps domain-based routing on MikroTik routers and the Shadowrocket config in sync, and hosts the router setup script.
+Proxier is a self-hosted control panel for one person's proxy setup, shared with the members they add. It builds VPS proxy servers from templates and checks whether they work from Russia. It gives people and devices subscription links, keeps domain-based routing on MikroTik routers in sync, hosts Shadowrocket and Mihomo configs and rule-providers, and hosts the router setup script.
 
 See [open questions](./open-questions.md) for checks that need real hardware, accounts or phones.
 
@@ -18,7 +18,7 @@ See [open questions](./open-questions.md) for checks that need real hardware, ac
 | [open-questions.md](./open-questions.md) | Integration checks that require real devices or networks. |
 | [modules/](./modules/) | One document per module: platform, servers, subscriptions, routing, router scripts. |
 | [processes/](./processes/README.md) | Every flow step by step, with its rules and its edge cases (each one a test). |
-| [integrations/](./integrations/) | Contracts with outside systems: VLESS/XHTTP, Cloudflare, check-host.net, Telegram, RouterOS, domain sources, Shadowrocket, the subscription format. |
+| [integrations/](./integrations/) | Contracts with outside systems: VLESS/XHTTP, Cloudflare, check-host.net, Telegram, RouterOS, domain sources, Shadowrocket, [Mihomo](./integrations/mihomo.md), Net.Coffee, the subscription format. |
 | [ui/README.md](./ui/README.md) | Every screen, the navigation and the shared components: what each screen does. |
 | [ui/design/](./ui/design/README.md) | How the UI looks: the rules, `tokens.css` and the source of every designed screen. |
 | [adr/](./adr/) | Decisions that are hard to reverse, each with its reason. |

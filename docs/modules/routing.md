@@ -1,6 +1,6 @@
 # Routing
 
-The routing module decides which domains go through the VPN and keeps every place that needs that list in sync: MikroTik routers (over SSH) and the Shadowrocket config on the phone (hosted by Proxier). It took over from `mtvpn.py`, the copyparty uploads and the hosted service-list files.
+The routing module decides which domains go through the VPN and keeps every target in sync: MikroTik routers over SSH, hosted Shadowrocket configs, routing list Mihomo rule-providers, and hosted per-host Mihomo configs. It took over from `mtvpn.py`, the copyparty uploads and the hosted service-list files.
 
 ## What became of mtvpn
 
@@ -64,12 +64,13 @@ Type a website. Proxier first looks it up in the catalog, suggesting existing se
 
   A list's services show **owned / total**: the names the service installs there, and the names in its snapshot. The service page says, per list, why the others aren't installed ("owned by anthropic (first in Main)", "mine has it as a suffix", "left out: covers nl-1.hosts.example.com (nl-1)"). Removing, editing or reordering services moves ownership, and every affected tag is re-synced ([ADR 0013](../adr/0013-one-owner-service-per-domain.md)).
 - **Server hostname guard**: a list can't contain a domain that equals or covers a server's management or proxy hostname (e.g. a custom service with `example.com` would cover `nl-1.hosts.example.com`). Routing those names would send Proxier's own checks, and the router's mihomo connection, into the tunnel. Adding a service to a list and saving a custom service that is in a list are refused, naming the server and domain; a refresh that brings such a name is accepted, and the name is left out of what targets get, with a warning on the list. Provisioning asks routing (`RoutingGuard`) and refuses a hostname any listed name covers.
+- **Mihomo rule-provider**: a routing list can carry an optional secret `rules_token` (sealed, with HMAC `rules_token_lookup`) that exposes its accepted domains at `/r/{token}/rules.txt` (`text/plain; charset=utf-8`) and `/r/{token}/rules.yaml` (`text/yaml; charset=utf-8`). Proxier runs ownership computation, applies the server-hostname guard, and drops covered domains with `own.Prune` before rendering. Responses omit timestamps, send a strong SHA-256 `ETag`, support `If-None-Match` (`304 Not Modified`), and perform no database writes. Turning off `rules_token` is refused (`ErrRulesInUse`) while any Mihomo config follows the list.
 
 Flows: [routing lists](../processes/routing/routing-lists.md).
 
 ## Targets
 
-Target kinds are pluggable. There are two:
+Target kinds are pluggable. There are three target types, plus direct routing list rule-provider URLs:
 
 **Router** (MikroTik, RouterOS 7):
 
@@ -84,6 +85,8 @@ Target kinds are pluggable. There are two:
 | State | `awaiting setup` (registered through `routers.Register`, never connected, no failure alerts, probed every 10 min for 7 days), `active`, `paused` (no syncs, previews or drift checks), or `removing` (a removal sync cleans what Proxier installed, then the router is deleted). | active, or awaiting setup when created by router scripts |
 
 **Shadowrocket config**: a name, a routing list, a base config (versioned), a rule policy (default `PROXY`), and a secret URL `https://proxier.example.com/r/{token}/{name}.conf`.
+
+**Mihomo config**: a name (file stem served as `{name}.yaml`, with `rules` reserved), a shared versioned top-level template, a routing list, a subscription link (through `subscriptions.LinkIssuer`), and a secret URL `https://proxier.example.com/r/{token}/{name}.yaml`.
 
 ## Router sync
 
@@ -107,26 +110,38 @@ Proxier renders the config when it's requested: the base config verbatim, with t
 
 A base config can be handed to a coding agent (Claude Code, Codex) through a one-time prompt and a short-lived token that reaches that base only, as a template or router script draft can. Each save the agent makes is a new base version that the phone gets; the agent never sees a `[Proxy]` line, the MITM certificate or the config's URL. Details: [Shadowrocket config](../processes/routing/shadowrocket-config.md), [Shadowrocket integration](../integrations/shadowrocket.md).
 
+## Mihomo
+
+Package `internal/modules/routing/mihomo` hosts routing list rule-providers, shared versioned top-level `config.yaml` templates, and per-host Mihomo configs.
+
+- **Rule-providers** serve a routing list's pruned domains at `/r/{token}/rules.txt` and `/r/{token}/rules.yaml` for Mihomo `behavior: domain` with `ETag`, `304 Not Modified`, `HEAD`, and zero database writes.
+- **Shared templates** (`routing_mihomo_templates`, `routing_mihomo_template_versions`) store versioned YAML documents validated as UTF-8, at most 256 KiB, and a single non-empty YAML mapping with no trailing documents. New templates start from a working macOS starter template (without an unauthenticated controller or static provider cache paths) and keep valid YAML syntax by placing `{{proxy_url}}`, `{{rules_url}}`, `{{rules_yaml_url}}`, and `{{proxier_host}}` inside YAML strings.
+- **Per-host configs** (`routing_mihomo_configs`) wire one template, one routing list, and one subscription link whose subscription allows `mihomo` to `/r/{token}/{name}.yaml`. Creating or switching a config to a list without a `rules_token` enables it in the same transaction. On every fetch, Proxier renders the template's latest version with the link's live `?format=mihomo` URL and the list's live rule-provider URLs. `GET` updates `last_fetch_at` and `last_fetch_ua` (trimmed to 256 characters); `HEAD` writes nothing.
+- **Public `/r/:token/:file` dispatcher** (`routing.go`): routes `.conf` to Shadowrocket, `rules.txt` and `rules.yaml` to routing list rule-providers, and every other `.yaml` to Mihomo configs. Other paths answer `404`. Because the secret token is always the first segment under `/r/`, `httpx.MaskPath` masks every URL in logs.
+
+Details: [Mihomo hosting](../processes/routing/mihomo-config.md), [Mihomo integration](../integrations/mihomo.md).
+
 ## Owners
 
 Several members share one Proxier ([members](../processes/platform/members.md)); in routing, things have owners.
 
-- **Owned**: routing lists, routers, Shadowrocket configs, custom services, mtvpn imports and discovery runs belong to the member who made them (`owner_id`). What an import's job or a discovery save creates belongs to the import's or run's owner; a custom service adopted from a router, to the router's owner. When a member is removed, everything they owned goes to their heir (`routing.handed_over`); routers keep syncing and configs keep serving.
+- **Owned**: routing lists, routers, Shadowrocket configs, Mihomo templates, Mihomo configs, custom services, mtvpn imports and discovery runs belong to the member who made them (`owner_id`). What an import's job or a discovery save creates belongs to the import's or run's owner; a custom service adopted from a router, to the router's owner. When a member is removed, everything they owned goes to their heir (`routing.handed_over`); routers keep syncing and configs keep serving.
 - **Shared**: v2fly, iplist and URL services and the catalog are every routing member's (owner 0). Adding one, switching its source, refreshing it, deciding on its held-back snapshots and removing it need `routing: manage_all`, and so does the mtvpn import, which adds them.
 - **Levels**: `own` sees and changes only its own things; `view_all` also reads everyone's lists, routers, configs, imports and runs, and changes only its own; `manage_all` reads and changes everything. Another member's thing opened by URL at `own` is not found (404), so IDs don't tell what exists; one a member reads but may not change answers 403 to a change and its page shows no controls. A thing of another member names its owner on its page.
 - **Custom services are private**: only their owner and `manage_all` see them (their page, the services list, search, pickers) and can put them in lists, `view_all` included. A list of another member that holds one shows it by tag, without a link. Tags stay unique across every member, because a tag is a service's identity on routers: a taken tag is refused with "Another service has this tag.", which names neither the service nor its owner.
-- **Lists a thing may follow**: a router or a Shadowrocket config follows a list its owner may change, and a list holds only services its changer may use (shared ones, or custom ones they may change). Pickers offer only those; a forged ID is a field error, or not found.
+- **Lists a thing may follow**: a router, a Shadowrocket config, or a Mihomo config follows a list its owner may change, and a list holds only services its changer may use (shared ones, or custom ones they may change). Pickers offer only what the member may change (templates, lists, subscriptions, and links); a forged ID is a field error, or not found. Creating a Mihomo config or changing its subscription link also requires `subscriptions: own` or more, and reading a config's live URL, QR code, or unmasked download requires read access to its linked subscription link in Subscriptions.
 - **The default list** is every member's start (new routers and configs), so only `manage_all` makes another list the default. A member whose grant can't use the default gets their first own list preselected.
 - A list's targets of another member are named on the list page but not linked.
 
 ## Pages
 
-- **Routing lists**: each list with its service count, domain count and targets. The list page holds the ordered services (drag to reorder, add from search or services), the domain total, its targets with their sync state, and warnings (guard refusals, rejected snapshots).
+- **Routing lists**: each list with its service count, domain count and targets. The list page holds the ordered services (drag to reorder, add from search or services), the domain total, its targets with their sync state, the **Mihomo rule-provider** area (enable, masked `rules.txt` URL with Reveal and Copy, Copy `rules.yaml`, Regenerate URL, Turn off), and warnings (guard refusals, rejected snapshots).
 - **Services**: every service, with source, tag, domain counts, last refresh, state (ok / rejected snapshot waiting / failing), and the lists it's in. **Add service** opens search or a selector field. **New custom service** opens the domain editor.
 - **Search**: the catalog search ([catalog search](../processes/routing/catalog-search.md)).
 - **Discover**: the discovery form and its runs.
 - **Routers**: each router with state, routing list, last sync (result, when), drift and unmanaged tags. The router page holds the connection (with **Test connection**), installed tags against desired ones, **Preview sync**, **Sync now**, the sync history with plans and logs, and activity.
 - **Shadowrocket configs**: each config with list, URL and last fetch. The config page has the base config editor with version history, a **preview** of the rendered output, the URL (copy, QR, regenerate), the fetch log and **Hand off to an agent…** (with the band of an open session).
+- **Mihomo** (`/routing/mihomo`, sidebar entry with Go key `g m`): lists **Configs** and **Templates** on one page. Template pages show the current YAML, configs using it, versions (View, Diff, Restore), and Delete; creating or editing a template opens the YAML code editor with file upload and a version note. Config pages show the secret URL (Reveal, Copy, QR), warning bands for unavailable upstream links or rule-providers, a masked rendered `config.yaml` preview with **Download**, wiring details, actions (Edit wiring, Regenerate URL, Disable/Enable, Delete), and activity. Templates and configs also appear in global search (`/`).
 
 ## Ports for other modules
 
@@ -135,7 +150,7 @@ Several members share one Proxier ([members](../processes/platform/members.md));
 | `RouterRegistrar` (`Module.RouterRegistrar()`, `routing.go`) | router scripts | Every call takes the scope of the routing area it reaches (`access.Scope`; a member's pickers pass `Writable()`), `Register` the member (`access.Who`). `Lists` (within scope, the default first), `Routers` (within scope, every router not being removed), `Router` (one within scope as it is now: state, list, awaiting until, connected, last sync, host and jump host, address-list and forwarder names, and `KeyCommands`, the add page's three commands from `routeros.KeyCommands`; `ErrRouterNotFound` once removed or outside scope), `JumpHosts` (the distinct jump hosts of the routers within scope, with whether Proxier pinned each key), and `Register(ctx, tx, w, r, actor)`: `routers.Service.RegisterTx` inside the caller's transaction, the router `w`'s, in `awaiting setup`, following a list `w` may change (`ListID` 0: the default, only when `w` may change it), with `created_by = routerscripts` and `routing.router_added{by: routerscripts}` recorded with the member as actor; a member below `routing: own` is refused; its field errors (`routing.FieldErrors`, keyed as Add router's) come before anything is written. New routers get `routing.DefaultAddressList` / `DefaultForwarder`. |
 | `RoutingGuard` | servers (provisioning) | `Covering(ctx, hostnames)`: for each hostname a listed name covers (any listed name, installed or not), the name, its service and its list. `Module.Guard()`, set with `srv.SetRouting(rt.Guard())`. |
 
-It consumes `ServerHostnames` (the guard) and `ProxyDialer` (discovery through a server) from servers.
+It consumes `ServerHostnames` (the guard), `EndpointCatalog` and `ProxyDialer` (discovery through a server) from servers, and `LinkIssuer` (picking or creating subscription links for Mihomo configs) from subscriptions.
 
 ## Events
 

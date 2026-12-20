@@ -122,14 +122,20 @@ Lists in payloads are one comma-joined string.
 | `routing.catalog_refreshed` | `routing:catalog` | v2fly, iplist_main, iplist_beta, iplist_russia (entries; −1 for a source that failed) | off | Only when a source wrote a new generation or failed; an unchanged catalog records nothing. |
 | `routing.catalog_refresh_failed` | `routing:catalog` | source, error, since | **on** after 3 failures in a row (3 days) 🔴 | Once per run of failures. "Catalog: v2fly failing since 6 Oct" / "HTTP 502. Search shows its catalog of 5 Oct." |
 | `routing.list_created` | routing list | name | off | |
-| `routing.list_updated` | routing list | changes (`services`, `order`, `default`, or the fields: `name`, `description`); added or removed (tags, comma-joined), reordered (true), from, to (old and new name) | off | Nothing when nothing changed. Activity words it by what changed (the type's `Variant`, `lists.Change`): "Added youtube to routing list Main". |
-| `routing.list_deleted` | routing list | name, moved (the targets moved to another list, comma-joined) | off | Each moved router records `router_updated{changes: list, from, to}`, each config `shadowrocket_updated{changes: list, from, to}`. |
+| `routing.list_updated` | routing list | changes (`services`, `order`, `default`, `rules_token`, or the fields: `name`, `description`); added or removed (tags, comma-joined), reordered (true), action (`enabled`, `regenerated`, `disabled` for `rules_token`), from, to (old and new name) | off | Nothing when nothing changed. Activity words it by what changed (the type's `Variant`, `lists.Change`): "Added youtube to routing list Main" or "Updated the Mihomo rule-provider URL". |
+| `routing.list_deleted` | routing list | name, moved (the targets moved to another list, comma-joined) | off | Each moved router records `router_updated{changes: list, from, to}`, each Shadowrocket config `shadowrocket_updated{changes: list, from, to}`, and each Mihomo config `mihomo_config_updated{changes: list, from, to}`. |
 | `routing.list_refused_server_hostname` | routing list | domain, server, hostname, service | off | Shown in the UI at once; one per list the refused change would have broken, recorded after its transaction rolled back. A refresh that brings such a name records nothing (the list shows a warning while it lasts). |
 | `routing.shadowrocket_created` | Shadowrocket config | name, list, policy | off | Also by the mtvpn import |
 | `routing.shadowrocket_updated` | Shadowrocket config | changes: `base` (+ version), `list` (+ from, to), `policy` (+ policy_from, policy), `list, policy`, `token`, `disabled`, `enabled` | off | Never the token. An edit that changes nothing records nothing. A base saved by an agent has actor `agent:<session id>`. |
 | `routing.shadowrocket_deleted` | Shadowrocket config | name, list | off | Its agent sessions go with it, without `shadowrocket_agent_session_closed`. |
 | `routing.shadowrocket_agent_session_opened` | Shadowrocket config | expires_at, agent, session | **on** 🤖 | "An agent can change the base config of iphone". Anyone holding the copied prompt can do so, and the phone gets each save. |
 | `routing.shadowrocket_agent_session_closed` | Shadowrocket config | reason (expired / revoked / replaced), saves, session | off | |
+| `routing.mihomo_template_created` | Mihomo template | name | off | A Mihomo template was created. |
+| `routing.mihomo_template_updated` | Mihomo template | changes (of `name`, `content`), `from`, `to` (on rename), `version` (on content save or restore) | off | A Mihomo template changed. An edit or restore that changes nothing records nothing. |
+| `routing.mihomo_template_deleted` | Mihomo template | name | off | A Mihomo template was deleted. Only allowed while no Mihomo config uses it. |
+| `routing.mihomo_config_created` | Mihomo config | name, template, list, link | off | A Mihomo config was created. Also enables `rules_token` on the list in the same transaction when unset. |
+| `routing.mihomo_config_updated` | Mihomo config | changes (of `template`, `list`, `link`, `token`, `disabled`, `enabled`), `template_from`, `template`, `from`, `to` (list names), `link` | off | A Mihomo config changed. Never includes the token. An edit that changes nothing records nothing. |
+| `routing.mihomo_config_deleted` | Mihomo config | name, list | off | A Mihomo config was deleted. |
 | `routing.router_added` | router | list, host, by (`routerscripts` when a router script registered it, else the actor) | off | |
 | `routing.router_updated` | router | changes (of name, connection, names, list), from, to (the old and new name on a rename, list names on a list switch) | off | |
 | `routing.router_connected` | router | version, board | off | First successful connection: a passing Test connection (saved with it, or of a saved router that never connected) or a sync's connect step; ends "awaiting setup". An awaiting router's probe records it too and queues the initial sync. |
@@ -142,7 +148,7 @@ Lists in payloads are one comma-joined string.
 | `routing.unmanaged_tags_found` | router | tags (the new ones) | **on** once per new set 🟡 | "{subject} has tags Proxier didn't install" / "{tags}. They stay; adopt, remove or ignore them on the router page." (plural forms). Ignored tags never count. |
 | `routing.unmanaged_tag_ignored` | router | tag, ignored | off | |
 | `routing.discovery_completed` / `.failed` | discovery run | website, hosts, suggestions / website, error | off | The member who started it is watching the run. |
-| `routing.handed_over` | the removed member | from, to (usernames), lists, routers, shadowrocket, services (custom), imports, discovery (how many of each moved) | off | The reaction to `member.removed` (actor `system`): everything the removed member owned goes to the heir. Nothing moved, nothing recorded. |
+| `routing.handed_over` | the removed member | from, to (usernames), lists, routers, shadowrocket, mihomo_templates, mihomo_configs, services (custom), imports, discovery (how many of each moved) | off | The reaction to `member.removed` (actor `system`): everything the removed member owned goes to the heir. Nothing moved, nothing recorded. |
 
 ## Router scripts
 

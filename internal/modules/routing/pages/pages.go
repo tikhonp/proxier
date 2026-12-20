@@ -21,6 +21,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/discovery"
 	"github.com/tikhonp/proxier/internal/modules/routing/domain"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/mihomo"
 	"github.com/tikhonp/proxier/internal/modules/routing/mtvpn"
 	"github.com/tikhonp/proxier/internal/modules/routing/own"
 	"github.com/tikhonp/proxier/internal/modules/routing/refresh"
@@ -32,6 +33,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
 	"github.com/tikhonp/proxier/internal/modules/routing/sources"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
+	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/agentapi"
 	"github.com/tikhonp/proxier/internal/platform/db"
@@ -52,6 +54,8 @@ type Deps struct {
 	Catalog           *catalog.Service
 	Shadowrocket      *shadowrocket.Service
 	ShadowrocketAgent *sragent.Service
+	Mihomo            *mihomo.Service
+	Links             subscriptions.LinkIssuer
 	Import            *mtvpn.Service
 	Routers           *routers.Service
 	SSH               *sshx.SSH
@@ -103,6 +107,7 @@ func Register(r web.Routes, d Deps) {
 	h.registerServicesAndSearch(rt, rtAll)
 	h.registerLists(rt, rtAll)
 	h.registerTargets(rt)
+	h.registerMihomo(rt)
 	web.RegisterSettingsSection(r.Area(access.Settings).Manage, web.SettingsSectionConfig{
 		Store: d.Settings, Routes: r, Section: conf.Section.Name, Slug: "routing", TitleKey: "settings.routing", NoteKey: "routing.settings.note",
 		Groups: func(ctx context.Context) []ui.SettingsGroup {

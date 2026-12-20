@@ -15,11 +15,12 @@ This flow covers list edits, domain ownership and the guard that prevents routin
    - **Add services** from existing services (ticked in a picker with a filter; they are appended in tag order), from a new selector (**Add service** with the list ticked), from search or from discovery;
    - **Remove** per row; reorder by drag, or `J`/`K` and the row's ↑/↓. After a reorder a band says what moved, which names change owner and which targets re-sync, with **Undo** (`u`);
    - its targets with their sync state;
+   - the **Mihomo rule-provider** area: when off, **Enable rule-provider** generates a sealed `rules_token` (`routing.list_updated{changes: rules_token, action: enabled}`); when on, it shows the masked `/r/{token}/rules.txt` URL with **Reveal** and **Copy rules.txt**, plus **Copy rules.yaml**, **Regenerate URL…** (`action: regenerated`, invalidating the old URL at once), and **Turn off…** (`action: disabled`, clearing `rules_token` to `NULL`, refused with `ErrRulesInUse` while any Mihomo config still follows the list);
    - warnings: guard refusals of the last 7 days, and names left out now because they cover a server's hostname.
 
    Every change records → `routing.list_updated{added, removed, reordered}` and marks the list's targets for sync. **Rename…** changes the name and description (nothing to sync).
 4. **Make default** moves the default mark to this list.
-5. **Delete** is allowed only for a non-default list. When targets follow it, the dialog lists them and moves them to another list in the same step (each router records `router_updated{changes: list}` and is marked for sync). Its services stay. → `routing.list_deleted{name, moved}`
+5. **Delete** is allowed only for a non-default list. When targets follow it (routers, Shadowrocket configs, or Mihomo configs), the dialog lists them and moves them to another list in the same transaction. Each moved router records `routing.router_updated{changes: list, from, to}` and is marked for sync, each moved Shadowrocket config records `routing.shadowrocket_updated{changes: list, from, to}`, and each moved Mihomo config records `routing.mihomo_config_updated{changes: list, from, to}`. When any Mihomo config moves, Proxier enables a `rules_token` on the destination list in the same transaction if it does not already have one. Its services stay. → `routing.list_deleted{name, moved}`
 6. A target's page has **Routing list**. Switching it makes the next sync converge to the new list: tags not in the new list are removed, and new ones are installed.
 
 ## Rules
@@ -31,7 +32,8 @@ This flow covers list edits, domain ownership and the guard that prevents routin
 
   A name **under** another service's suffix is installed all the same, whatever the order: `console.anthropic.com` in `mine` reaches the router while `anthropic` has `anthropic.com`. The router resolves only the names it is given and puts their addresses into the address list, so a subdomain added on purpose must be on it. Names under a service's **own** suffixes stay too (`mail.google.com` under `google.com`), in upstream and custom services alike, as mtvpn installed them.
 
-  The Shadowrocket config still drops a rule that another rule of the config covers ([Shadowrocket config](./shadowrocket-config.md#rules)): on the phone `DOMAIN-SUFFIX` matches the names under it. Removing, editing or reordering a service recomputes ownership, and every tag whose domains changed is re-synced. So a name shared by two services is never lost when one of them leaves.
+  Shadowrocket configs and Mihomo rule-providers still drop a rule that another suffix rule of the list covers (`own.Prune`), because both engines match subdomains under a suffix rule ([Shadowrocket config](./shadowrocket-config.md#rules), [Mihomo hosting](./mihomo-config.md)). Removing, editing or reordering a service recomputes ownership, and every tag whose domains changed is re-synced. So a name shared by two services is never lost when one of them leaves.
+- **Mihomo rule-provider**: turning off a list's `rules_token` is refused with `ErrRulesInUse` while any Mihomo config still follows the list. Creating or moving a Mihomo config onto a list without a `rules_token` enables it in the same transaction.
 - **Server hostname guard**: a list must not contain a domain equal to, or a suffix of, any non-retired server's management or proxy hostname (an exact name only when equal). Adding a service to a list, and saving a custom service that is in a list, is refused, naming the server and the domain; nothing is written. → `routing.list_refused_server_hostname{domain, server, hostname, service}`, one per list it would have broken. A refresh or a switched source that brings such a name is never refused for it: the snapshot is accepted, the name is left out of what targets get, and the list shows a warning while it lasts. A new server whose hostname any listed name would cover is refused at provisioning, for the same reason.
 - A service can be in any number of lists. Ownership is computed per list.
 - Exactly one list is the default. The default can't be deleted.
@@ -56,3 +58,6 @@ This flow covers list edits, domain ownership and the guard that prevents routin
 - A member adds another member's custom service to their own list → 404, nothing added; a shared service → added.
 - A Viewer opens another member's list → its services shown, a private one by tag without a link, the owner named, no controls; editing it → 403, nothing recorded.
 - A member at `routing: own` makes their list the default → refused; `manage_all` → done.
+- Enable the rule-provider on a list, regenerate its token so the old URL answers `404`, and turn it off when no Mihomo config follows the list.
+- Turn off the rule-provider on a list followed by a Mihomo config; Proxier refuses with `ErrRulesInUse` and keeps the token active.
+- Delete a non-default list followed by a Mihomo config; Proxier moves the config to the chosen replacement list, records `routing.mihomo_config_updated{changes: list, from, to}`, and enables `rules_token` on the replacement list in the same transaction when unset.

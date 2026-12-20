@@ -17,8 +17,8 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v5"
-	"github.com/tikhonp/proxier/internal/modules/routing/domain"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/own"
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
 	"github.com/tikhonp/proxier/internal/modules/routing/sources"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
@@ -439,11 +439,11 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 // ---- Public fetch endpoint --------------------------------------------------
 
 func (s *Service) Register(g *echo.Group) {
-	g.GET("/r/:token/:file", s.serve)
-	g.HEAD("/r/:token/:file", s.serve)
+	g.GET("/r/:token/:file", s.Serve)
+	g.HEAD("/r/:token/:file", s.Serve)
 }
 
-func (s *Service) serve(c *echo.Context) error {
+func (s *Service) Serve(c *echo.Context) error {
 	ctx, token := c.Request().Context(), c.Param("token")
 	if !tokenShape.MatchString(token) {
 		return echo.ErrNotFound
@@ -557,30 +557,15 @@ func Render(base []byte, list string, blocks []Block, policy string, at time.Tim
 }
 
 func Rules(v lists.View) (out []Block) {
-	suffixes := map[string]bool{}
-	for _, o := range v.Result.Services {
+	for _, o := range own.Prune(v.Result).Services {
+		b := Block{Tag: o.Tag, Rules: make([]Rule, 0, o.Count())}
 		for _, n := range o.Suffix {
-			suffixes[n] = true
-		}
-	}
-	under := func(n string) bool {
-		return slices.ContainsFunc(domain.Parents(n), func(p string) bool { return suffixes[p] })
-	}
-	for _, o := range v.Result.Services {
-		b := Block{Tag: o.Tag}
-		for _, n := range o.Suffix {
-			if !under(n) {
-				b.Rules = append(b.Rules, Rule{Name: n})
-			}
+			b.Rules = append(b.Rules, Rule{Name: n})
 		}
 		for _, n := range o.Exact {
-			if !suffixes[n] && !under(n) {
-				b.Rules = append(b.Rules, Rule{Name: n, Exact: true})
-			}
+			b.Rules = append(b.Rules, Rule{Name: n, Exact: true})
 		}
-		if len(b.Rules) > 0 {
-			out = append(out, b)
-		}
+		out = append(out, b)
 	}
 	return out
 }

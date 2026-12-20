@@ -17,6 +17,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/discovery"
 	"github.com/tikhonp/proxier/internal/modules/routing/discovery/discoverytest"
 	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/mihomo"
 	"github.com/tikhonp/proxier/internal/modules/routing/routeros"
 	"github.com/tikhonp/proxier/internal/modules/routing/routerostest"
 	"github.com/tikhonp/proxier/internal/modules/routing/routers"
@@ -25,6 +26,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/shadowrocket"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/modules/servers/provision"
+	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
@@ -35,11 +37,12 @@ import (
 
 var (
 	anna       = access.Who{Member: 2, Grant: access.Grant{}.With(access.Routing, access.LevelOwn)}
-	keyLiteral = regexp.MustCompile(`"((?:routing|services|lists|catalog|refresh|routers|shadowrocket|mtvpn|discovery)\.[a-z0-9_.]*[a-z0-9_])"`)
+	keyLiteral = regexp.MustCompile(`"((?:routing|services|lists|catalog|refresh|routers|shadowrocket|mihomo|mtvpn|discovery)\.[a-z0-9_.]*[a-z0-9_])"`)
 )
 
 func TestImportsOnlyServersPorts(t *testing.T) {
 	sitetest.AssertImportsOnly(t, ".", "github.com/tikhonp/proxier/internal/modules/servers/", nil, []string{"routingtest"}, 30)
+	sitetest.AssertImportsOnly(t, ".", "github.com/tikhonp/proxier/internal/modules/subscriptions/", nil, []string{"routingtest"}, 30)
 }
 
 func TestModuleWiringKeysAndNotifications(t *testing.T) {
@@ -64,7 +67,7 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 			h.Check(app.I18n.Has("notify."+e.Name) && app.I18n.Has("notify."+e.Name+".body") && e.Emoji != "", "%s missing notify texts/emoji", e.Name)
 		}
 	}
-	h.Check(n == len(routing.Events) && n == 34, "events count=%d, want 34", n)
+	h.Check(n == len(routing.Events) && n == 40, "events count=%d, want 40", n)
 	for _, name := range []string{"routing.snapshot_rejected", "routing.refresh_failing", "routing.refresh_digest", "routing.catalog_refresh_failed",
 		"routing.router_sync_failed", "routing.router_recovered", "routing.drift_detected", "routing.unmanaged_tags_found", "routing.shadowrocket_agent_session_opened"} {
 		h.Check(notifying[name], "%s must notify", name)
@@ -99,8 +102,8 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 		h.Check(ok, "%s=%s accepted", key, bad)
 	}
 	sitetest.Must(t, app.Settings.Set(ctx, "admin", "routing", map[string]string{"routing.github_token": "ghp_x", "routing.refresh_at": "23:59"}))
-	h.Check(len(h.Mod.Nav()) == 6 && h.Count(`SELECT count(*) FROM routing_lists WHERE name = 'Main' AND is_default = 1`) == 1, "nav or Main default missing")
-	sitetest.MustContain(t, h.Login.MustGet("/"), `href="/routing/services"`, `href="/routing/lists"`, `href="/routing/search"`)
+	h.Check(len(h.Mod.Nav()) == 7 && h.Count(`SELECT count(*) FROM routing_lists WHERE name = 'Main' AND is_default = 1`) == 1, "nav or Main default missing")
+	sitetest.MustContain(t, h.Login.MustGet("/"), `href="/routing/services"`, `href="/routing/lists"`, `href="/routing/search"`, `href="/routing/mihomo"`)
 
 	// Notification texts (EN + RU).
 	h.Up.V2fly("netflix", "netflix.com\n")
@@ -167,6 +170,9 @@ func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
 	h.List("Main", 1, 3)
 
 	runID := routingtest.Must(h.Mod.Discovery.Start(ctx, discovery.Start{Owner: 1, Website: "https://www.example.com/x", Via: discovery.ViaDirect}, "admin"))(t)
+	tplID := routingtest.Must(h.Mod.Mihomo.CreateTemplate(ctx, routingtest.Owner, "macOS", mihomo.StarterTemplate, "", "admin"))(t)
+	lnkID := h.Links.Add(1, "mac-link", "Family", "active")
+	cfgID := routingtest.Must(h.Mod.Mihomo.CreateConfig(ctx, routingtest.Owner, mihomo.NewConfig{Name: "Mac mini", TemplateID: tplID, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: lnkID}, "admin"))(t)
 	for _, tc := range []struct {
 		typ, key, label string
 		ids             []string
@@ -177,6 +183,8 @@ func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
 		{"routing_list", "1", "Main", []string{"1", "2"}, 1},
 		{"routing", "refresh", "Upstream refresh", []string{"refresh", "catalog", "x"}, 2},
 		{"discovery", strconv.FormatInt(runID, 10), "run #1 · www.example.com", []string{strconv.FormatInt(runID, 10), "99"}, 1},
+		{"mihomo_template", strconv.FormatInt(tplID, 10), "macOS", []string{strconv.FormatInt(tplID, 10), "99"}, 1},
+		{"mihomo_config", strconv.FormatInt(cfgID, 10), "mac-mini", []string{strconv.FormatInt(cfgID, 10), "99"}, 1},
 	} {
 		got, _ := h.Mod.NameSubjects(ctx, tc.typ, tc.ids)
 		h.Check(len(got) == tc.wantLen && got[tc.key].Label == tc.label, "%s: %+v", tc.typ, got)
@@ -186,6 +194,8 @@ func TestSubjectsSearchIntegrationsAndDashboard(t *testing.T) {
 		{"iplist:you", "youtube.com", "service · iplist · 1 domain", "/routing/services/2"},
 		{"MINE", "mine", "service · custom · 1 domain", "/routing/services/3"},
 		{"mai", "Main", "routing list · 2 services", "/routing/lists/1"},
+		{"macos", "macOS", "Mihomo template · v1 · 1 config", "/routing/mihomo/templates/" + strconv.FormatInt(tplID, 10)},
+		{"mac-mi", "mac-mini", "Mihomo config · macOS · Main", "/routing/mihomo/configs/" + strconv.FormatInt(cfgID, 10)},
 	} {
 		hits, err := h.Mod.Search(ctx, routingtest.Owner, tc.q, 10)
 		h.Check(err == nil && len(hits) == 1 && hits[0].Label == tc.label && hits[0].Meta == tc.meta && hits[0].Href == tc.href, "search %q: %+v %v", tc.q, hits, err)
@@ -248,8 +258,15 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	shared, svc := h.Upstream("v2fly:anthropic"), h.CustomOf(anna, "annasite", "anna.example")
 	list := h.ListOf(anna, "Anna list", svc, shared)
 	_, rtID := h.Router("anna-router", list, routingtest.OwnedBy(anna))
+	annaSubs := access.Who{Member: 2, Grant: anna.Grant.With(access.Subscriptions, access.LevelOwn)}
+	annaLink := h.Links.Add(2, "anna-link", "Family", "active")
+	mtplID := routingtest.Must(h.Mod.Mihomo.CreateTemplate(ctx, annaSubs, "Anna macOS", mihomo.StarterTemplate, "", "member:2"))(t)
+	mcfgID := routingtest.Must(h.Mod.Mihomo.CreateConfig(ctx, annaSubs, mihomo.NewConfig{Name: "anna-mac", TemplateID: mtplID, ListID: list, LinkMode: mihomo.LinkExisting, LinkID: annaLink}, "member:2"))(t)
 	owned, err := h.Mod.OwnedSubjects(ctx, 2)
-	wantOwned := map[events.Subject]bool{events.IntSubject("routing_list", list): true, events.IntSubject("router", rtID): true, events.IntSubject("service", svc): true}
+	wantOwned := map[events.Subject]bool{
+		events.IntSubject("routing_list", list): true, events.IntSubject("router", rtID): true, events.IntSubject("service", svc): true,
+		events.IntSubject("mihomo_template", mtplID): true, events.IntSubject("mihomo_config", mcfgID): true,
+	}
 	for _, s := range owned {
 		h.Check(wantOwned[s], "unexpected owned subject %s", s)
 		delete(wantOwned, s)
@@ -261,6 +278,7 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 		ok    bool
 	}{
 		{events.IntSubject("routing_list", list), 2, true}, {events.IntSubject("router", rtID), 2, true}, {events.IntSubject("service", svc), 2, true},
+		{events.IntSubject("mihomo_template", mtplID), 2, true}, {events.IntSubject("mihomo_config", mcfgID), 2, true},
 		{events.IntSubject("service", shared), 0, false}, {events.IntSubject("routing_list", 9999), 0, false}, {events.IntSubject("server", list), 0, false},
 	} {
 		owner, ok, err := h.Mod.Owner(ctx, c.s)
@@ -269,11 +287,15 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	handOver()
 	handOver()
 	r, err := h.Mod.Routers.Get(ctx, rtID, access.Owner(1))
+	mt, errMT := h.Mod.Mihomo.GetTemplate(ctx, mtplID, access.Owner(1))
+	mc, errMC := h.Mod.Mihomo.GetConfig(ctx, mcfgID, access.Owner(1))
 	ev := h.Events("routing.handed_over")
-	h.Check(h.Count(`SELECT (SELECT count(*) FROM routing_lists WHERE owner_id=2)+(SELECT count(*) FROM routing_routers WHERE owner_id=2)+(SELECT count(*) FROM routing_services WHERE owner_id=2)`) == 0 &&
-		err == nil && r.ListID == list && len(ev) == 1 && ev[0].Subject.String() == "member:2" && ev[0].Actor == events.ActorSystem &&
+	h.Check(h.Count(`SELECT (SELECT count(*) FROM routing_lists WHERE owner_id=2)+(SELECT count(*) FROM routing_routers WHERE owner_id=2)+(SELECT count(*) FROM routing_services WHERE owner_id=2)+(SELECT count(*) FROM routing_mihomo_templates WHERE owner_id=2)+(SELECT count(*) FROM routing_mihomo_configs WHERE owner_id=2)`) == 0 &&
+		err == nil && r.ListID == list && errMT == nil && mt.OwnerID == 1 && errMC == nil && mc.OwnerID == 1 &&
+		len(ev) == 1 && ev[0].Subject.String() == "member:2" && ev[0].Actor == events.ActorSystem &&
 		ev[0].Payload["from"] == "anna" && ev[0].Payload["to"] == "admin" && ev[0].Payload["lists"] == float64(1) &&
-		ev[0].Payload["routers"] == float64(1) && ev[0].Payload["services"] == float64(1), "handover: %+v %v %+v", r, err, ev)
+		ev[0].Payload["routers"] == float64(1) && ev[0].Payload["services"] == float64(1) &&
+		ev[0].Payload["mihomo_templates"] == float64(1) && ev[0].Payload["mihomo_configs"] == float64(1), "handover: %+v %v %+v %v %+v %v %+v", r, err, mt, errMT, mc, errMC, ev)
 
 	h2 := routingtest.New(t)
 	port, errRB, reg := h2.Mod.RouterRegistrar(), errors.New("rollback"), routing.RouterRegistration{Name: "Parents", Host: "10.20.3.1"}
@@ -425,4 +447,41 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	routingtest.Check(t, errors.As(err, new(*lists.GuardError)), "save guard: %v", err)
 	rec = hs.Login.Post("/routing/services/"+strconv.FormatInt(mine, 10)+"/edit", url.Values{"name": {"mine"}, "tag": {"mine"}, "rows": {"1"}, "domain.1": {"hosts.proxier.test"}, "match.1": {"suffix"}, "note.1": {""}})
 	routingtest.Check(t, rec.Code == 422 && strings.Contains(rec.Body.String(), "the hostname of nl-1"), "editor guard: %d", rec.Code)
+
+	// Full subscriptions + routing LinkIssuer transaction integration.
+	routingtest.Check(t, rt.Mihomo.HasLinks(), "WithServers did not wire Links port")
+	subsModI, ok := hs.App.Module("subscriptions")
+	routingtest.Check(t, ok, "subscriptions module missing")
+	subsMod := subsModI.(*subscriptions.Module)
+	subID := routingtest.Must(subsMod.Subs.Create(ctx, 1, "Family", "", "", "admin"))(t)
+	sitetest.Must(t, subsMod.Subs.AddServers(ctx, subID, access.All, []int64{id}, "admin"))
+	tplID := routingtest.Must(rt.Mihomo.CreateTemplate(ctx, routingtest.Owner, "macOS", mihomo.StarterTemplate, "", "admin"))(t)
+
+	// Validation failure creates neither subscription link nor Mihomo config.
+	_, err = rt.Mihomo.CreateConfig(ctx, routingtest.Owner, mihomo.NewConfig{
+		Name: "rules", TemplateID: tplID, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: subID, LinkName: "leaked-link",
+	}, "admin")
+	routingtest.Check(t, errors.As(err, new(routing.FieldErrors)) && hs.Count(`SELECT count(*) FROM subs_links`) == 0 && hs.Count(`SELECT count(*) FROM routing_mihomo_configs`) == 0, "validation leaked: %v", err)
+
+	// Transaction failure AFTER LinkIssuer.Issue rolls back both the link and config atomically.
+	hs.Exec(`CREATE TRIGGER abort_mihomo_insert BEFORE INSERT ON routing_mihomo_configs BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`)
+	_, err = rt.Mihomo.CreateConfig(ctx, routingtest.Owner, mihomo.NewConfig{
+		Name: "mac-rollback", TemplateID: tplID, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: subID, LinkName: "rollback-link",
+	}, "admin")
+	hs.Exec(`DROP TRIGGER abort_mihomo_insert`)
+	routingtest.Check(t, err != nil && hs.Count(`SELECT count(*) FROM subs_links`) == 0 && hs.Count(`SELECT count(*) FROM routing_mihomo_configs`) == 0, "tx rollback leaked link: err=%v links=%d", err, hs.Count(`SELECT count(*) FROM subs_links`))
+
+	// Successful LinkCreate commits link + config + list rules_token in one transaction, and serves live Mihomo YAML.
+	cfgID := routingtest.Must(rt.Mihomo.CreateConfig(ctx, routingtest.Owner, mihomo.NewConfig{
+		Name: "Mac mini", TemplateID: tplID, ListID: 1, LinkMode: mihomo.LinkCreate, SubscriptionID: subID,
+	}, "admin"))(t)
+	routingtest.Check(t, hs.Count(`SELECT count(*) FROM subs_links WHERE name = 'mac-mini'`) == 1 && hs.Count(`SELECT count(*) FROM routing_mihomo_configs WHERE id = ?`, cfgID) == 1, "atomic commit failed")
+	cfgURL := routingtest.Must(rt.Mihomo.ConfigURL(ctx, cfgID, access.All))(t)
+	cfgRec := hs.Do(sitetest.Req{Method: "GET", Path: strings.TrimPrefix(cfgURL, "http://proxier.test")})
+	routingtest.Check(t, cfgRec.Code == 200 && strings.Contains(cfgRec.Body.String(), "?format=mihomo") && strings.Contains(cfgRec.Body.String(), "/rules.txt"), "served config: %d\n%s", cfgRec.Code, cfgRec.Body.String())
+	// Also verify the linked subscription URL serves valid Mihomo proxy-provider YAML.
+	linkInfo, okLink, errLink := rt.Mihomo.LinkInfo(ctx, routingtest.Must(rt.Mihomo.GetConfig(ctx, cfgID, access.All))(t).LinkID)
+	routingtest.Check(t, errLink == nil && okLink && linkInfo.URL != "", "link info: %+v %v %v", linkInfo, okLink, errLink)
+	subRec := hs.Do(sitetest.Req{Method: "GET", Path: strings.TrimPrefix(linkInfo.URL, "http://proxier.test") + "?format=mihomo"})
+	routingtest.Check(t, subRec.Code == 200 && strings.Contains(subRec.Body.String(), "proxies:") && strings.Contains(subRec.Body.String(), "type: vless"), "proxy provider: %d\n%s", subRec.Code, subRec.Body.String())
 }

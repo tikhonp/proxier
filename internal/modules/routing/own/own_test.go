@@ -127,3 +127,66 @@ func TestCoveringCoveredByHolderMoved(t *testing.T) {
 	chk(len(Moved(Compute([]Member{a, b}, nil, nil), Compute([]Member{b, a}, nil, nil))) == 0, "disjoint moved")
 	chk(reflect.DeepEqual(Moved(Compute([]Member{a}, nil, nil), Compute([]Member{b}, nil, nil)), []Move{{Name: "a.com", From: "a"}, {Name: "b.com", To: "b"}}), "arrive/leave")
 }
+
+func TestPrune(t *testing.T) {
+	// Empty input and all-empty services.
+	for _, in := range []Result{{}, {Services: []Owned{{ServiceID: 1, Tag: "empty"}}}} {
+		got := Prune(in)
+		if len(got.Services) != 0 || got.Count() != 0 {
+			t.Errorf("Prune(%+v) = %+v, want empty", in, got)
+		}
+	}
+
+	// Suffix covers child suffixes and exact domains both within and across services;
+	// exact parent does NOT cover subdomains; sibling domains stay; fully pruned service drops.
+	computed := Compute([]Member{
+		m(1, "google", "google.com", "mail.google.com", "full:google.com", "full:docs.google.com", "full:youtubei.googleapis.com", "notgoogle.com"),
+		m(2, "covered-only", "sub.mail.google.com", "full:api.google.com"),
+		m(3, "siblings", "full:example.org", "a.example.org", "b.example.org", "full:c.example.org", "z.net", "a.net"),
+	}, nil, nil)
+	before := Compute([]Member{
+		m(1, "google", "google.com", "mail.google.com", "full:google.com", "full:docs.google.com", "full:youtubei.googleapis.com", "notgoogle.com"),
+		m(2, "covered-only", "sub.mail.google.com", "full:api.google.com"),
+		m(3, "siblings", "full:example.org", "a.example.org", "b.example.org", "full:c.example.org", "z.net", "a.net"),
+	}, nil, nil)
+
+	got := Prune(computed)
+	if !reflect.DeepEqual(computed, before) {
+		t.Fatalf("Prune mutated input: %+v", computed)
+	}
+	if len(got.Services) != 2 || got.Count() != 9 {
+		t.Fatalf("Prune services=%d count=%d: %+v", len(got.Services), got.Count(), got.Services)
+	}
+	check(t, got.Services[0], "google.com notgoogle.com full:youtubei.googleapis.com")
+	if got.Services[0].ServiceID != 1 || got.Services[0].Tag != "google" || got.Services[0].Total != 5 {
+		t.Errorf("service 0 metadata = %+v", got.Services[0])
+	}
+	check(t, got.Services[1], "a.example.org a.net b.example.org z.net full:c.example.org full:example.org")
+	if got.Services[1].ServiceID != 3 || got.Services[1].Tag != "siblings" || got.Services[1].Total != 6 {
+		t.Errorf("service 1 metadata = %+v", got.Services[1])
+	}
+
+	// Direct un-deduplicated Result: exact domain matching same-name suffix is also pruned.
+	direct := Prune(Result{Services: []Owned{
+		{ServiceID: 1, Tag: "a", Suffix: []string{"example.com"}, Exact: []string{"example.com", "sub.example.com", "keep.org"}, Total: 4},
+	}})
+	if len(direct.Services) != 1 {
+		t.Fatalf("direct len=%d: %+v", len(direct.Services), direct.Services)
+	}
+	check(t, direct.Services[0], "example.com full:keep.org")
+
+	// Deterministic across repeated calls, and cross-service cover when parent comes later in list order.
+	cross := Compute([]Member{
+		m(1, "narrow", "api.anthropic.com", "full:console.anthropic.com", "other.io"),
+		m(2, "broad", "anthropic.com"),
+	}, nil, nil)
+	p1, p2 := Prune(cross), Prune(cross)
+	if !reflect.DeepEqual(p1, p2) {
+		t.Fatalf("Prune not deterministic: %+v vs %+v", p1, p2)
+	}
+	if len(p1.Services) != 2 {
+		t.Fatalf("cross len=%d: %+v", len(p1.Services), p1.Services)
+	}
+	check(t, p1.Services[0], "other.io")
+	check(t, p1.Services[1], "anthropic.com")
+}

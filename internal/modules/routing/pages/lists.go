@@ -55,6 +55,24 @@ func (h *handler) registerLists(rt web.AreaRoutes, rtAll *echo.Group) {
 	rt.Manage.POST(listsPath+"/:id/services/:service/move", withID(loadW, h.moveInList))
 	rt.Manage.GET(listsPath+"/:id/delete", withID(loadW, func(c *echo.Context, l lists.List) error { return h.renderDeleteList(c, http.StatusOK, l, "") }))
 	rt.Manage.POST(listsPath+"/:id/delete", withID(loadW, h.deleteList))
+	rt.View.GET(listsPath+"/:id/rules-url", withID(loadL, h.listRulesURLFrag))
+	rt.Manage.POST(listsPath+"/:id/rules-token/enable", postScope(loadW, func(l lists.List) int64 { return l.ID }, h.Lists.EnableRulesToken, func(l lists.List) string { return listHref(l.ID) + "?rules_enabled=1" }))
+	rt.Manage.POST(listsPath+"/:id/rules-token/regenerate", withID(loadW, func(c *echo.Context, l lists.List) error {
+		ctx := c.Request().Context()
+		err := h.Lists.RegenerateRulesToken(ctx, l.ID, scope(ctx), web.ActorOf(c))
+		if errors.Is(err, lists.ErrRulesDisabled) {
+			return web.Redirect(c, listHref(l.ID))
+		}
+		return redirIf(c, err, listHref(l.ID)+"?rules_regenerated=1")
+	}))
+	rt.Manage.POST(listsPath+"/:id/rules-token/disable", withID(loadW, func(c *echo.Context, l lists.List) error {
+		ctx := c.Request().Context()
+		err := h.Lists.DisableRulesToken(ctx, l.ID, scope(ctx), web.ActorOf(c))
+		if errors.Is(err, lists.ErrRulesInUse) {
+			return web.Redirect(c, listHref(l.ID)+"?rules_in_use=1")
+		}
+		return redirIf(c, err, listHref(l.ID)+"?rules_disabled=1")
+	}))
 	rt.Manage.GET(listPath+"/:id/lists", withID(h.loadSvc, func(c *echo.Context, it services.Item) error { return h.renderServiceLists(c, http.StatusOK, it, "") }))
 	rt.Manage.POST(listPath+"/:id/lists", withID(h.loadSvc, h.serviceLists))
 	rtAll.GET(importPath, func(c *echo.Context) error {
@@ -88,11 +106,13 @@ type (
 		Undo             *undoView
 	}
 	listPageView struct {
-		Line, Band string
-		Members    membersView
-		Targets    []targetView
-		Warnings   []lists.Warning
-		Activity   []ui.EventLine
+		Line, Band, BandKind      string
+		RulesTxtURL, RulesYAMLURL string
+		RulesMaskedTxt            string
+		Members                   membersView
+		Targets                   []targetView
+		Warnings                  []lists.Warning
+		Activity                  []ui.EventLine
 	}
 	importView struct {
 		Im                                                      mtvpn.Import
@@ -122,6 +142,13 @@ func (h *handler) targetsOf(ctx context.Context, ts []lists.Target) ([]targetVie
 					tv.Word = pfx + tr(ctx, "shadowrocket.disabled")
 				} else {
 					tv.Note, tv.Word = tr(ctx, "shadowrocket.target.note"), pfx+pick(t.LastFetch.IsZero(), tr(ctx, "shadowrocket.never_fetched"), tr(ctx, "shadowrocket.fetched", A{"ago": i18n.From(ctx).Ago(t.LastFetch)}))
+				}
+			} else if t.Kind == "mihomo" {
+				tv.Href = mihomoCfgHref(t.ID)
+				if t.State == "disabled" {
+					tv.Word = pfx + tr(ctx, "mihomo.disabled")
+				} else {
+					tv.Word = pfx + pick(t.LastFetch.IsZero(), tr(ctx, "mihomo.never_fetched"), tr(ctx, "mihomo.fetched", A{"ago": i18n.From(ctx).Ago(t.LastFetch)}))
 				}
 			}
 		}
@@ -169,19 +196,45 @@ func (h *handler) loadMembers(ctx context.Context, listID, moved int64) (members
 	v, states := ok2(&err, h.Lists.View, ctx, listID, nil), okC(&err, h.Refresh.States, ctx)
 	return membersView{CanChange: scope(ctx).Writes(v.List.OwnerID), View: v, States: states, Moved: moved, OrderCSV: strings.Join(mapSlice(v.Members, func(m lists.Member) string { return i64(m.Service.ID) }), ",")}, err
 }
+func listRulesURLView(ctx context.Context, id int64, full, masked string, revealed bool) ui.SecretURLView {
+	return ui.SecretURLView{ID: "list-rules-url", Full: full, Masked: masked, Revealed: revealed, RevealHref: listHref(id) + "/rules-url", HideHref: listHref(id) + "/rules-url?hide=1", RevealAction: "lists.rules.reveal", RevealLabel: tr(ctx, "lists.rules.reveal"), HideLabel: tr(ctx, "lists.rules.hide"), CopyLabel: tr(ctx, "lists.rules.copy_txt")}
+}
+func (h *handler) listRulesURLFrag(c *echo.Context, l lists.List) error {
+	ctx := c.Request().Context()
+	txt, _, ok, err := h.Lists.RulesURLs(ctx, l.ID, scope(ctx))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return echo.ErrNotFound
+	}
+	web.NoStore(c)
+	maskedTxt, _ := h.Lists.MaskedRulesURLs()
+	return web.Render(c, http.StatusOK, ui.SecretURL(listRulesURLView(ctx, l.ID, txt, maskedTxt, c.QueryParam("hide") != "1")))
+}
 func (h *handler) listPage(c *echo.Context, l lists.List) error {
 	ctx, err := c.Request().Context(), error(nil)
 	mv, ts := ok2(&err, h.loadMembers, ctx, l.ID, int64(0)), ok1(&err, h.Lists.Targets, ctx, l.ID)
+	maskedTxt, _ := h.Lists.MaskedRulesURLs()
 	v := listPageView{
-		Members: mv, Targets: ok1(&err, h.targetsOf, ctx, ts), Warnings: ok1(&err, h.Lists.Warnings, ctx, l.ID),
+		RulesMaskedTxt: maskedTxt,
+		Members:        mv, Targets: ok1(&err, h.targetsOf, ctx, ts), Warnings: ok1(&err, h.Lists.Warnings, ctx, l.ID),
 		Activity: ok0(&err, func() ([]ui.EventLine, error) {
 			return h.recentActivity(ctx, lists.Subject(l.ID), l.Name, "routing.list_updated", func(p map[string]any) string { return "lists.event." + lists.Change(p) })
 		}),
-		Line: trN(ctx, "lists.services_n", len(mv.View.Members)) + " · " + trN(ctx, "lists.domains_n", mv.View.Result.Count()) + web.OwnerNote(ctx, l.OwnerID) + cond(l.Default, " · "+tr(ctx, "lists.default_line")),
-		Band: cond(web.QueryInt(c, "added") > 0, trN(ctx, "lists.added_band", web.QueryInt(c, "added"))),
+		Line:     trN(ctx, "lists.services_n", len(mv.View.Members)) + " · " + trN(ctx, "lists.domains_n", mv.View.Result.Count()) + web.OwnerNote(ctx, l.OwnerID) + cond(l.Default, " · "+tr(ctx, "lists.default_line")),
+		Band:     cond(web.QueryInt(c, "added") > 0, trN(ctx, "lists.added_band", web.QueryInt(c, "added"))),
+		BandKind: "pine",
+	}
+	if l.HasRulesToken && err == nil {
+		v.RulesTxtURL, v.RulesYAMLURL, _, err = h.Lists.RulesURLs(ctx, l.ID, scope(ctx))
 	}
 	if n, nerr := strconv.Atoi(c.QueryParam("refreshing")); nerr == nil && c.QueryParam("refreshing") != "" {
 		v.Band = trN(ctx, "refresh.refreshing_band", n)
+	} else if c.QueryParam("rules_in_use") == "1" {
+		v.Band, v.BandKind = tr(ctx, "lists.rules.band.in_use"), "gold"
+	} else if b := queryBand(c, [2]string{"rules_enabled", "lists.rules.band.enabled"}, [2]string{"rules_regenerated", "lists.rules.band.regenerated"}, [2]string{"rules_disabled", "lists.rules.band.disabled"}); b != "" {
+		v.Band = b
 	}
 	return renderIf(c, err, rlistPage(h.shell(c, l.Name, listsPath), v))
 }
