@@ -4,16 +4,18 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/httpx"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
 // ErrorHandler answers errors with a page (403, 404, 500) in the signed-in
 // space and with plain text on public routes, where nothing may be revealed.
-func ErrorHandler(log *slog.Logger) echo.HTTPErrorHandler {
+func ErrorHandler(log *slog.Logger, cat *i18n.Catalog) echo.HTTPErrorHandler {
 	return func(c *echo.Context, err error) {
 		if r, _ := echo.UnwrapResponse(c.Response()); r != nil && r.Committed {
 			return
@@ -32,6 +34,16 @@ func ErrorHandler(log *slog.Logger) echo.HTTPErrorHandler {
 		if isPublicPath(c.Request().URL.Path) {
 			_ = c.String(code, http.StatusText(code)+"\n")
 			return
+		}
+		if cat != nil && c.Response().Header().Get("Content-Language") == "" {
+			lang, ok := i18n.Match(c.Request().Header.Get("Accept-Language"))
+			if !ok {
+				lang = i18n.EN
+			}
+			loc := cat.Localizer(lang, time.UTC)
+			current(c).Loc = loc
+			c.Response().Header().Set("Content-Language", string(lang))
+			c.SetRequest(c.Request().WithContext(i18n.WithLocalizer(c.Request().Context(), loc)))
 		}
 		page := ui.ErrorPage(code)
 		var fe *access.ForbiddenError

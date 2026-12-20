@@ -13,6 +13,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/proxier/internal/platform/httpx"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 	"github.com/tikhonp/proxier/internal/platform/web"
@@ -199,6 +200,32 @@ func TestTokenPathsAreMaskedInLogs(t *testing.T) {
 	} {
 		if got := httpx.MaskPath(p); got != want {
 			t.Errorf("MaskPath(%q) = %q, want %q", p, got, want)
+		}
+	}
+}
+
+func TestErrorHandlerLocalizesBeforeI18nMiddleware(t *testing.T) {
+	cat := i18n.NewCatalog()
+	_ = cat.Add("test", map[string]i18n.Message{
+		"err.500":      {EN: "Something went wrong", RU: "Что-то пошло не так"},
+		"err.500.text": {EN: "Try again.", RU: "Повторите позже."},
+		"err.back":     {EN: "Back", RU: "Назад"},
+	})
+	e := httpx.New(httpx.Options{Log: slog.New(slog.DiscardHandler)})
+	web.Mount(e, web.Deps{Log: slog.New(slog.DiscardHandler), I18n: cat, BaseURL: &url.URL{Scheme: "http", Host: "proxier.test"}}, ui.StaticFS, ui.StaticHash)
+	e.GET("/early-boom", func(*echo.Context) error { return errors.New("boom") })
+	for _, tc := range []struct{ accept, lang, want string }{
+		{"", "en", "Something went wrong"},
+		{"ru,en;q=0.5", "ru", "Что-то пошло не так"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/early-boom", nil)
+		if tc.accept != "" {
+			req.Header.Set("Accept-Language", tc.accept)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != 500 || rec.Header().Get("Content-Language") != tc.lang || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "err.500") {
+			t.Errorf("accept=%q: code=%d lang=%q body=%q", tc.accept, rec.Code, rec.Header().Get("Content-Language"), rec.Body.String())
 		}
 	}
 }

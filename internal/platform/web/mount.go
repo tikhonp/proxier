@@ -19,7 +19,7 @@ import (
 // visitor is sent to sign in, never told a page is forbidden.
 func Mount(e *echo.Echo, d Deps, static fs.FS, staticHash string) Routes {
 	https := d.BaseURL != nil && d.BaseURL.Scheme == "https"
-	e.HTTPErrorHandler = ErrorHandler(d.Log)
+	e.HTTPErrorHandler = ErrorHandler(d.Log, d.I18n)
 
 	e.GET("/static/:hash/*", Static(static, staticHash), SecureHeaders(https))
 	e.GET("/favicon.ico", RootIcon(static, "icons/favicon.ico"), SecureHeaders(https))
