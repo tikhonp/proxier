@@ -46,8 +46,8 @@ func addTpl(t *testing.T, d *db.DB) {
 }
 func fkOn(t *testing.T, d *db.DB) {
 	t.Helper()
-	if dbtest.Count(t, d, `PRAGMA foreign_keys`) != 1 {
-		t.Fatal("foreign_keys off")
+	if on, err := db.Get[int](context.Background(), d.W, `PRAGMA foreign_keys`); err != nil || on != 1 {
+		t.Fatalf("foreign_keys on W: %d %v", on, err)
 	}
 }
 
@@ -270,7 +270,8 @@ func TestHistoricalUpgrades(t *testing.T) {
 	files, _ := db.SelectMap[string, string](ctx, d9.R, `SELECT f.path AS k, CAST(f.content AS TEXT) AS v FROM servers_template_files f JOIN servers_template_versions v ON v.id = f.version_id WHERE v.template_id = 1 AND v.number = 2`)
 	if dbtest.Count(t, d9, `SELECT default_version FROM servers_templates WHERE slug = 'vless-xhttp'`) != 2 ||
 		!strings.Contains(files["manifest.yaml"], "os: [debian-12+, ubuntu-22.04+]") || strings.Contains(files["manifest.yaml"], "ubuntu-24.04") || files["compose.yaml"] != "services: {}\n" ||
-		dbtest.Count(t, d9, `SELECT count(*) FROM servers_template_versions WHERE template_id = 2`) != 1 {
+		dbtest.Count(t, d9, `SELECT count(*) FROM servers_template_versions WHERE template_id = 2`) != 1 ||
+		dbtest.Count(t, d9, `SELECT default_version FROM servers_templates WHERE id = 2`) != 1 {
 		t.Fatalf("00009 up: %+v", files)
 	}
 	const q = `SELECT f.version_id || ':' || f.path || '=' || CAST(f.content AS TEXT) FROM servers_template_files f JOIN servers_template_versions v ON v.id = f.version_id WHERE v.template_id = 1 AND v.number = 2 ORDER BY f.path`

@@ -129,10 +129,15 @@ func (s *Service) testRow(ctx context.Context, id int64, scope access.Scope) (te
 		return r, err
 	}
 	if r.RouterID == 0 {
-		return r, store.Pick[error](scope.Reads(r.OwnerID), nil, ErrTestNotFound)
+		if !scope.Reads(r.OwnerID) {
+			return testRow{}, ErrTestNotFound
+		}
+		return r, nil
 	}
-	_, err = getRouterRow(ctx, s.d.DB.R, r.RouterID, scope)
-	return store.NotFound(r, err, ErrTestNotFound)
+	if _, err = getRouterRow(ctx, s.d.DB.R, r.RouterID, scope); err != nil {
+		return testRow{}, store.Pick(errors.Is(err, ErrNotFound), ErrTestNotFound, err)
+	}
+	return r, nil
 }
 
 func (s *Service) LatestTest(ctx context.Context, routerID int64) (Test, bool, error) {

@@ -224,6 +224,8 @@ func TestPlansMaskingAndUpgrades(t *testing.T) {
 		func(files map[string][]byte) { files["site/extra.css"] = []byte("body{}\n") },
 	), true)
 	apply(hu, idu, deploy.Target{Version: vu3}, jobs.Succeeded)
+	_, hadExtra := vpsFile(hu, "site/extra.css")
+	ok(t, hadExtra, "v3 extra.css")
 	hu.VPS.PutFile(stack+"certbot/conf/live/x/fullchain.pem", []byte("cert"))
 	vu4 := hu.PublishVersion(all(
 		serverstest.ReplaceFile("manifest.yaml", "  - { path: site/extra.css }\n", ""),
@@ -234,7 +236,9 @@ func TestPlansMaskingAndUpgrades(t *testing.T) {
 			"    - run: \"echo addrs={{ range .Addresses }}{{ .IP }},{{ end }} clients={{ range .Clients }}{{ .Name }},{{ end }}\"\n    - compose-down: { volumes: true }"),
 	), true)
 	p4 := must(hu.Mod.Deploy.Plan(bg, idu, deploy.Target{Version: vu4}))
-	ok(t, len(p4.Warnings) == 1 && p4.Warnings[0].Key == "servers.plan.warn.endpoint_removed" && p4.Warnings[0].Args["key"] == "main", "removed ep warn")
+	ok(t, len(p4.Files) == 1 && p4.Files[0].Path == "site/extra.css" && p4.Files[0].Change == "removed" && p4.UploadCount == 0 &&
+		len(p4.Endpoints) == 2 && slices.Contains(p4.Endpoints, deploy.EndpointChange{Key: "main", Change: "removed"}) && slices.Contains(p4.Endpoints, deploy.EndpointChange{Key: "alt", Change: "added"}) &&
+		len(p4.Warnings) == 1 && p4.Warnings[0].Key == "servers.plan.warn.endpoint_removed" && p4.Warnings[0].Args["key"] == "main", "removed plan: %+v", p4)
 	apply(hu, idu, deploy.Target{Version: vu4}, jobs.Succeeded)
 	_, stillExtra := vpsFile(hu, "site/extra.css")
 	cert, hasCert := vpsFile(hu, "certbot/conf/live/x/fullchain.pem")

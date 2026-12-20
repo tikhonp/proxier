@@ -440,7 +440,7 @@ func Verify(m *Manifest, files map[string][]byte) (out []finding.Finding) {
 		}
 	}
 
-	declared := map[string]bool{Name: true}
+	declared := map[string]bool{}
 	for _, f := range m.Files {
 		if perr := ValidPath(f.Path); perr != nil {
 			err(f.Line, "file %q: %v", f.Path, perr)
@@ -466,7 +466,7 @@ func Verify(m *Manifest, files map[string][]byte) (out []finding.Finding) {
 	for _, p := range slices.Sorted(maps.Keys(files)) {
 		if perr := ValidPath(p); perr != nil {
 			out = append(out, finding.Errorf("manifest", p, 0, "%v", perr))
-		} else if !declared[p] {
+		} else if p != Name && !declared[p] {
 			out = append(out, finding.Errorf("manifest", p, 0, "not declared in the manifest: add it to files or delete it"))
 		}
 	}

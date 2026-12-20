@@ -122,6 +122,11 @@ func TestStepsAndUpload(t *testing.T) {
 		slices.ContainsFunc(got, func(f string) bool { return strings.HasSuffix(f, ".proxier-tmp") }) {
 		t.Fatalf("files: %v", got)
 	}
+	for p, want := range map[string]string{"nginx/default.conf": "server {listen 443;}\n", ".env": "A=2\n"} {
+		if b, _ := v.File(stackDir + "/" + p); string(b) != want {
+			t.Errorf("%s = %q, want %q", p, b, want)
+		}
+	}
 	for _, p := range []string{"../etc/passwd", "/etc/passwd", "a/../../b", "a//b", "./a", "a\\b", ""} {
 		if _, err := remote.UploadFiles(ctx, env, c, stackDir, []remote.File{{Path: p, Mode: 0o644, Content: []byte("x")}}, nil); err == nil {
 			t.Errorf("uploaded unsafe path %q", p)

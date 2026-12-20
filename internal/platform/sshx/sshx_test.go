@@ -357,7 +357,8 @@ func TestIdentityPersonalKeysAndKnownHosts(t *testing.T) {
 		e.check(errors.Is(e.ssh.Accept(bg, id, "admin"), ErrNoPending) && errors.Is(e.ssh.Accept(bg, 9999, "admin"), ErrNotFound), "accept errors")
 		srv.RotateHostKey()
 		e.must(e.ssh.Forget(bg, id, "admin"))
-		e.check(errors.Is(e.ssh.Forget(bg, 9999, "admin"), ErrNotFound), "forget missing")
+		forgotten := e.events("ssh.host_forgotten")
+		e.check(len(forgotten) == 1 && forgotten[0].Payload["address"] == srv.Addr && errors.Is(e.ssh.Forget(bg, 9999, "admin"), ErrNotFound), "forget: %+v", forgotten)
 		e.mustConnect(tg)
 		e.check(must1(e.ssh.KnownHost(bg, srv.Addr))(t).Fingerprint == fp(srv.HostKey()), "after forget")
 

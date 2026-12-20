@@ -2,6 +2,7 @@ package pages_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -265,10 +266,16 @@ func TestRoutingOwnershipAndAccess(t *testing.T) {
 		admin.go_(sharedP+"/refresh", nil, "")
 	})
 	t.Run("connection_test_privacy", func(t *testing.T) {
-		u := "/routing/routers/tests/" + i64s(mustID(t)(h.Mod.Routers.StartTest(bg(), 0, annaW, routers.Connection{Host: "10.20.9.1", Port: 22, User: "proxier"}, "member:2")))
-		anna.getCode(u, 200, sitetest.HX)
-		boris.getCode(u, 404, sitetest.HX)
-		boris.postCode(u+"/confirm", vals("decision", "trust"), 404)
+		conn := routers.Connection{Host: "10.20.9.1", Port: 22, User: "proxier"}
+		for _, rid := range []int64{0, router} {
+			id := mustID(t)(h.Mod.Routers.StartTest(bg(), rid, annaW, conn, "member:2"))
+			_, err := h.Mod.Routers.Test(bg(), id, borisW.Scope(access.Routing))
+			assert(t, errors.Is(err, routers.ErrTestNotFound), "boris Test(%d): %v", rid, err)
+			u := "/routing/routers/tests/" + i64s(id)
+			anna.getCode(u, 200, sitetest.HX)
+			boris.getCode(u, 404, sitetest.HX)
+			boris.postCode(u+"/confirm", vals("decision", "trust"), 404)
+		}
 	})
 }
 

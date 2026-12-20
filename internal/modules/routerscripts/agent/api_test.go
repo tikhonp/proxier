@@ -100,10 +100,17 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 		Name, Default string
 		Hidden        bool
 	}
-	var chkOut struct {
-		Saved bool
-		Check struct{ Parameters []paramInfo }
+	type checkInfo struct {
+		OK               bool `json:"ok"`
+		Ended            bool `json:"end_marker"`
+		Errors, Warnings int
+		Parameters       []paramInfo
 	}
+	type checkResp struct {
+		Saved bool
+		Check checkInfo
+	}
+	var chkOut checkResp
 	sitetest.Must(t, json.Unmarshal(chk0.Body.Bytes(), &chkOut))
 	pByName := map[string]paramInfo{}
 	for _, p := range chkOut.Check.Parameters {
@@ -119,12 +126,9 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	ok := e.do("PUT", "/draft", op.Token, etag, edited)
 	sitetest.ExpectCode(t, ok, 200)
 	var putOut struct {
-		ETag    string `json:"etag"`
-		Changed bool   `json:"changed"`
-		Check   struct {
-			OK    bool `json:"ok"`
-			Ended bool `json:"end_marker"`
-		} `json:"check"`
+		ETag    string
+		Changed bool
+		Check   checkInfo
 	}
 	sitetest.Must(t, json.Unmarshal(ok.Body.Bytes(), &putOut))
 	same := e.do("PUT", "/draft", op.Token, putOut.ETag, edited)
@@ -154,6 +158,9 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	sitetest.ExpectCode(t, r, 200)
 	sitetest.MustNotContain(t, r.Body.String(), leaks...)
 	sitetest.MustContain(t, r.Body.String(), "Duplicate parameter lanNet.", "MASKED-BY-PROXIER!", "proxierKey")
+	var badOut checkResp
+	sitetest.Must(t, json.Unmarshal(r.Body.Bytes(), &badOut))
+	check(t, !badOut.Saved && !badOut.Check.OK && badOut.Check.Errors == 1 && badOut.Check.Warnings == 1, "broken check")
 	uh := e.do("POST", "/draft/check", op.Token, "", strings.Replace(edited, "# router admin password\n# @secret\n", "# router admin password\n", 1))
 	sitetest.ExpectCode(t, uh, 422)
 	sitetest.MustNotContain(t, uh.Body.String(), leaks...)
@@ -163,9 +170,21 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, adminBody, "admin"))(t)
 	ctxRec := e.do("GET", "/context", op.Token, "", "")
 	sitetest.MustNotContain(t, ctxRec.Body.String(), "pass word 1", "pass word 2")
-	var ctxOut struct{ Diff *string }
+	var ctxOut struct {
+		Problem string
+		Diff    *string
+		Masked  string `json:"masked_value"`
+		Script  struct {
+			Name, Slug  string
+			BaseVersion int `json:"base_version"`
+			Revision    int
+		}
+		Check checkInfo
+	}
 	sitetest.Must(t, json.Unmarshal(ctxRec.Body.Bytes(), &ctxOut))
-	check(t, ctxOut.Diff != nil && !strings.Contains(*ctxOut.Diff, "adminPass") && strings.Contains(*ctxOut.Diff, `+:local lanNet "10.240.1"`), "context diff")
+	check(t, ctxOut.Diff != nil && !strings.Contains(*ctxOut.Diff, "adminPass") && strings.Contains(*ctxOut.Diff, `+:local lanNet "10.240.1"`) &&
+		ctxOut.Script.Name == "fresh-router" && ctxOut.Script.Slug == "fresh-router" && ctxOut.Script.BaseVersion == 1 && ctxOut.Script.Revision == 3 &&
+		ctxOut.Masked == agent.Masked && ctxOut.Check.OK && strings.Contains(ctxOut.Problem, "container"), "context")
 	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, putOut.ETag, edited+"# agent\n"), 412)
 	check(t, e.draftBody() == adminBody && rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 1, "stale put preserved admin edit")
 	sitetest.MustContain(t, e.do("GET", "/context", e.open(agent.Open{}).Token, "", "").Body.String(), `"diff":null`)

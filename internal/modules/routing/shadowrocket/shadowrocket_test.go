@@ -51,7 +51,9 @@ func TestConfigCRUDVersionsAndOwnership(t *testing.T) {
 		h.Check(err == nil && c.Name == "iphone" && c.List == "Main" && c.Policy == "PROXY" && c.Enabled && c.Version == 1 && c.Rules == 2, "config: %+v %v", c, err)
 		u, _ := sr.URL(bg, id, access.All)
 		v1, err := sr.Version(bg, id, 1)
-		h.Check(regexp.MustCompile(`^http://proxier\.test/r/[A-Za-z0-9_-]{43}/iphone\.conf$`).MatchString(u) && err == nil && v1.Content == base, "url=%q v1=%+v %v", u, v1, err)
+		ev := h.Events("routing.shadowrocket_created")
+		h.Check(regexp.MustCompile(`^http://proxier\.test/r/[A-Za-z0-9_-]{43}/iphone\.conf$`).MatchString(u) && err == nil && v1.Content == base &&
+			len(ev) == 1 && ev[0].Subject.String() == "shadowrocket:1" && ev[0].Payload["name"] == "iphone" && ev[0].Payload["list"] == "Main", "url=%q v1=%+v %v ev=%+v", u, v1, err, ev)
 		for _, tc := range []struct{ raw, want string }{{" iPad ", "ipad"}, {"iPhone Mom", "iphone-mom"}} {
 			nid, err := sr.Create(bg, routingtest.Owner, shadowrocket.New{Name: tc.raw, ListID: 1, Policy: "PROXY", Base: base}, "admin")
 			got, _ := sr.Get(bg, nid, access.All)
@@ -73,6 +75,7 @@ func TestConfigCRUDVersionsAndOwnership(t *testing.T) {
 			fe, ok := errors.AsType[store.FieldErrors](err)
 			h.Check(ok && fe[tc.field] == tc.key, "%+v: %v", tc.n, err)
 		}
+		h.Check(len(h.Events("routing.shadowrocket_created")) == 3, "created events: %d", len(h.Events("routing.shadowrocket_created")))
 
 		// Versions, restore, conflict
 		for i, extra := range []string{"# two\n", "# three\n", "# four\n"} {

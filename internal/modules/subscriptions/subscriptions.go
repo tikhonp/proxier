@@ -183,13 +183,13 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 }
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
 	spec, ok := map[string][2]string{"subscription": {"subs_subscriptions", "/subscriptions/"}, "link": {"subs_links", "/links/"}}[typ]
+	raw, out := map[int64][]string{}, map[string]ui.SubjectRef{}
 	var parsed []int64
 	for _, id := range ids {
 		if n, err := strconv.ParseInt(id, 10, 64); ok && err == nil {
-			parsed = append(parsed, n)
+			parsed, raw[n] = append(parsed, n), append(raw[n], id)
 		}
 	}
-	out := map[string]ui.SubjectRef{}
 	if len(parsed) == 0 {
 		return out, nil
 	}
@@ -198,8 +198,9 @@ func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (ma
 		Name string `db:"name"`
 	}](ctx, m.deps.DB.R, `SELECT id, name FROM `+spec[0]+` WHERE id IN (?)`, parsed)
 	for _, r := range rows {
-		id := strconv.FormatInt(r.ID, 10)
-		out[id] = ui.SubjectRef{Label: r.Name, Href: spec[1] + id}
+		for _, id := range raw[r.ID] {
+			out[id] = ui.SubjectRef{Label: r.Name, Href: spec[1] + id}
+		}
 	}
 	return out, err
 }

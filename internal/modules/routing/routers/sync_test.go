@@ -92,8 +92,12 @@ func openaiRouter(t *testing.T, opts ...routingtest.RouterOption) (*routingtest.
 }
 
 func TestJumpUserCommandsAndHops(t *testing.T) {
-	got := routers.JumpUserCommands("proxier", "ssh-ed25519 AAAA proxier@home\n")
-	routingtest.Check(t, strings.Contains(got, "restrict,port-forwarding ssh-ed25519 AAAA proxier@home") && strings.Contains(got, "useradd"), "JumpUserCommands:\n%s", got)
+	sitetest.MustContain(t, routers.JumpUserCommands("proxier", "ssh-ed25519 AAAA proxier@home\n"),
+		"useradd --create-home --shell /usr/sbin/nologin --password '*' proxier",
+		"mkdir -p -m 700 ~proxier/.ssh",
+		"'restrict,port-forwarding ssh-ed25519 AAAA proxier@home'",
+		"chmod 600 ~proxier/.ssh/authorized_keys",
+		"chown -R proxier: ~proxier/.ssh")
 	behind, direct := routers.Router{Conn: routers.Connection{Host: "10.20.2.1", Tailnet: true, JumpHost: "parents-pi"}}, routers.Router{Conn: routers.Connection{Host: "10.20.1.1"}}
 	up, off := tailnet.Status{State: tailnet.Running, Name: "proxier"}, tailnet.Status{State: tailnet.Off}
 	for _, c := range []struct {

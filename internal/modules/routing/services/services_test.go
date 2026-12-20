@@ -79,7 +79,8 @@ func TestAddUpstreamSwitchAndRemove(t *testing.T) {
 	h.Exec(`DELETE FROM routing_list_services WHERE service_id = ?`, id)
 	sitetest.Must(t, h.Mod.Services.Remove(bg, id, access.All, "admin"))
 	_, err = h.Mod.Services.Get(bg, id, access.All)
-	h.Check(errors.Is(err, services.ErrNotFound) && errors.Is(h.Mod.Services.Remove(bg, id, access.All, "admin"), services.ErrNotFound), "after remove")
+	rmEv := h.Events("routing.service_removed")
+	h.Check(errors.Is(err, services.ErrNotFound) && errors.Is(h.Mod.Services.Remove(bg, id, access.All, "admin"), services.ErrNotFound) && len(rmEv) == 1 && rmEv[0].Payload["tag"] == "anthropic" && rmEv[0].Payload["selector"] == "v2fly:anthropic", "after remove: %+v", rmEv)
 }
 
 func TestCustomPasteSaveIDNAndRename(t *testing.T) {

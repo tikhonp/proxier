@@ -42,8 +42,8 @@ func TestModuleWiringSearchNotificationsAndBoundaries(t *testing.T) {
 	ctx := i18n.WithLocalizer(context.Background(), app.I18n.Localizer(i18n.EN, nil))
 	id := h.Script("fresh-router", paramstest.WithEnd(paramstest.Today()))
 	h.Exec(`UPDATE rscripts_scripts SET slug = 'fr-boot' WHERE id = ?`, id)
-	got := rscriptstest.Must(h.Mod.NameSubjects(ctx, "router_script", []string{strconv.FormatInt(id, 10), "99", "x"}))(t)
-	check(t, len(got) == 1 && got["1"].Label == "fresh-router" && got["1"].Href == "/router-scripts/1", "subjects")
+	got := rscriptstest.Must(h.Mod.NameSubjects(ctx, "router_script", []string{strconv.FormatInt(id, 10), "01", "99", "x"}))(t)
+	check(t, len(got) == 2 && got["1"].Label == "fresh-router" && got["1"].Href == "/router-scripts/1" && got["01"] == got["1"], "subjects")
 	for _, q := range []string{"FRESH", "fr-boot", ""} {
 		hits := rscriptstest.Must(h.Mod.Search(ctx, sitetest.Owner, q, 10))(t)
 		check(t, len(hits) == 2 && hits[0].Label == "fresh-router" && hits[0].Meta == "router script · v1 · 0 generations" && hits[1].Label == "Generate for a new router · fresh-router" && hits[1].Href == "/router-scripts/1/generate", "search %q", q)

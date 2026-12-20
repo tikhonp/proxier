@@ -131,10 +131,10 @@ func TestModuleWiringSearchUsageAndPorts(t *testing.T) {
 	h.Disable(mom)
 	h.DeleteLink(gone)
 	sid, mid, gid := itoa(fam), itoa(mom), itoa(gone)
-	subN, err := h.Mod.NameSubjects(ctx, "subscription", []string{sid, "999", "x"})
+	subN, err := h.Mod.NameSubjects(ctx, "subscription", []string{sid, "0" + sid, "999", "x"})
 	otherN, _ := h.Mod.NameSubjects(ctx, "server", []string{sid})
 	linkN, err2 := h.Mod.NameSubjects(ctx, "link", []string{mid, gid, "999"})
-	mchk(t, err == nil && len(subN) == 1 && subN[sid].Label == "Family" && subN[sid].Href == "/subscriptions/"+sid && len(otherN) == 0 && err2 == nil && len(linkN) == 2 && linkN[mid].Label == "Mom — iPhone" && linkN[gid].Label == "Mom — old phone", "names")
+	mchk(t, err == nil && len(subN) == 2 && subN[sid].Label == "Family" && subN[sid].Href == "/subscriptions/"+sid && subN["0"+sid].Label == "Family" && subN["0"+sid].Href == "/subscriptions/0"+sid && len(otherN) == 0 && err2 == nil && len(linkN) == 2 && linkN[mid].Label == "Mom — iPhone" && linkN[gid].Label == "Mom — old phone", "names")
 	for _, c := range []struct {
 		q, label, meta, href string
 		n                    int

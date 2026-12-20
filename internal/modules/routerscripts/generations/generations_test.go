@@ -199,8 +199,14 @@ func TestGenerateWithRealModulesAndRollback(t *testing.T) {
 		ge[0].Payload["link_created"] == true && ge[0].Payload["registered"] == true, "generated")
 	sitetest.MustContain(t, body(t, m.Harness, gid), `:local subUrl "`+m.Subs.Links.URL(rscriptstest.Must(m.Subs.Links.Token(bg, g.LinkID, access.All))(t))+`"`, `:local vpnList "to_vpn_list"`, `:local dohForwarder "vpn-doh"`)
 	again := rscriptstest.Must(m.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, gid))(t)
+	_, hasSecret := again.Form.Values["image"]
 	gid2 := rscriptstest.Must(m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, again.Form, events.MemberActor(1)))(t)
-	check(t, again.Form.Link.Mode == generations.LinkExisting && again.Form.Router.Mode == generations.RouterExisting && again.Kept["image"] && linkCount() == 2 && routerCount() == 1 && body(t, m.Harness, gid2) == body(t, m.Harness, gid), "again")
+	g2, b2 := rscriptstest.Must(m.Mod.Generations.Get(bg, gid2, access.All))(t), body(t, m.Harness, gid2)
+	check(t, !hasSecret && again.Kept["image"] && again.Form.RouterName == "Parents" && again.Form.Values["lanNet"] == "10.20.3" &&
+		again.Form.Link.Mode == generations.LinkExisting && again.Form.Link.LinkID == g.LinkID &&
+		again.Form.Router.Mode == generations.RouterExisting && again.Form.Router.RouterID == g.RouterID &&
+		g2.LinkID == g.LinkID && g2.RouterID == g.RouterID && !g2.LinkCreated && !g2.RouterRegistered && g2.RouterName == "Parents" &&
+		linkCount() == 2 && routerCount() == 1 && strings.Contains(b2, `:local image "registry.example/mihomo:1"`) && b2 == body(t, m.Harness, gid), "again")
 	again.Form.Values["image"] = "registry.example/mihomo:2"
 	sitetest.MustContain(t, body(t, m.Harness, rscriptstest.Must(m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, again.Form, events.MemberActor(1)))(t)), `"registry.example/mihomo:2"`)
 	sitetest.Must(t, m.Subs.Links.RegenerateToken(bg, g.LinkID, access.All, "admin"))
@@ -378,7 +384,7 @@ func TestOwnershipHandoverAndRouterSetUpEndToEnd(t *testing.T) {
 	m2.RunSchedule(routers.JobProbeRound)
 	m2.Drain()
 	rt, k := rscriptstest.Must(m2.Routing.Routers.Get(bg, eg.RouterID, access.All))(t), rscriptstest.Must(m2.App.SSH.KnownHost(bg, r.Addr))(t)
-	check(t, rt.State == routers.StateActive && rt.Connected() && k.Subject == routers.RouterSubject(eg.RouterID) && len(r.Names("openai")) == 2, "e2e synced")
+	check(t, rt.State == routers.StateActive && rt.Connected() && k.Subject == routers.RouterSubject(eg.RouterID) && len(m2.Events("routing.router_connected")) == 1 && len(r.Names("openai")) == 2, "e2e synced")
 	gp2 := m2.Login.MustGet("/router-scripts/generations/1")
 	sitetest.MustContain(t, gp2, "fetched at 15:00 from 198.51.100.4 · Mikrotik/7.24.5 Fetch", "connected at 15:00 · synced at 15:00", "used at 15:00")
 	sitetest.MustNotContain(t, gp2, `hx-trigger="every 10s"`)

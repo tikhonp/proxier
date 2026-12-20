@@ -124,13 +124,13 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 	return out, err
 }
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
+	raw, out := map[int64][]string{}, map[string]ui.SubjectRef{}
 	var parsed []int64
 	for _, id := range ids {
 		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
-			parsed = append(parsed, n)
+			parsed, raw[n] = append(parsed, n), append(raw[n], id)
 		}
 	}
-	out := map[string]ui.SubjectRef{}
 	var names map[int64]string
 	var href func(int64) string
 	var err error
@@ -143,7 +143,10 @@ func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (ma
 		href = pages.GenerationHref
 	}
 	for id, label := range names {
-		out[strconv.FormatInt(id, 10)] = ui.SubjectRef{Label: label, Href: href(id)}
+		ref := ui.SubjectRef{Label: label, Href: href(id)}
+		for _, k := range raw[id] {
+			out[k] = ref
+		}
 	}
 	return out, err
 }

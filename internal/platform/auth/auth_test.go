@@ -404,9 +404,9 @@ func TestTOTPAndPasskeys(t *testing.T) {
 			!must1(e.s.TOTPEnabled(e.ctx, 1))(t) && e.events("auth.totp_enabled") == 0, "setup checks")
 		e.must(e.s.EnableTOTP(e.ctx, s1, setup.Token, code))
 		var stored []byte
-		_ = e.db.R.GetContext(e.ctx, &stored, `SELECT secret FROM totp`)
+		err := e.db.R.GetContext(e.ctx, &stored, `SELECT secret FROM totp`)
 		raw, _ := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(setup.Secret)
-		e.check(must1(e.s.TOTPEnabled(e.ctx, 1))(t) && e.events("auth.totp_enabled") == 1 && !bytes.Contains(stored, raw), "totp enabled/sealed")
+		e.check(err == nil && must1(e.s.TOTPEnabled(e.ctx, 1))(t) && e.events("auth.totp_enabled") == 1 && !bytes.Contains(stored, raw), "totp enabled/sealed: %v", err)
 		e.wantErr(errOf(e.s.BeginTOTP(e.ctx, s1, goodPassword)), auth.ErrTOTPOn)
 		e.wantErr(e.s.DisableTOTP(e.ctx, 1, "wrong password!!"), auth.ErrWrongCredentials)
 		e.must(e.s.DisableTOTP(e.ctx, 1, goodPassword))
@@ -430,11 +430,11 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		e2.failN("2.2.2.2", 2)
 		p = e2.pending("2.2.2.2")
 		for range 3 {
-			_ = e2.codeErr(p, "000000", "2.2.2.2")
+			e2.wantErr(e2.codeErr(p, "000000", "2.2.2.2"), auth.ErrWrongCode)
 		}
 		pl := e2.lastPayload("auth.sign_in_failed")
 		var locked *auth.LockedError
-		e2.check(strings.Contains(pl, `"stage":"code"`) && !strings.Contains(pl, "000000") && len(e2.slept) == 5 &&
+		e2.check(strings.Contains(pl, `"stage":"code"`) && !strings.Contains(pl, "000000") && slices.Equal(e2.slept, slices.Repeat([]time.Duration{auth.FailureFloor}, 5)) && e2.events("auth.locked") == 1 &&
 			errors.As(e2.codeErr(p, auth.CodeAt(secret, e2.now), "2.2.2.2"), &locked) && errors.As(e2.signInErr("admin", goodPassword, "2.2.2.2"), &locked), "shared lockout")
 
 		_ = e2.st.Set(e2.ctx, "admin", "security", map[string]string{"security.lockout_failures": "20"})
@@ -495,6 +495,7 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		e.check(r.Session.Token != "" && r.Pending == "" && strings.Contains(e.lastPayload("auth.signed_in"), `"method":"passkey"`) &&
 			len(keys) == 1 && keys[0].Name == "MacBook" && !keys[0].LastUsedAt.IsZero() && must1(e.s.HasPasskeys(e.ctx))(t), "passkey sign-in")
 
+		a.Count = 2
 		for _, mut := range []func(){func() { a.Flags = authtest.FlagUP }, func() { a.Flags, a.Origin = authtest.FlagUP|authtest.FlagUV, "https://evil.example" }, func() { a.Origin, a.RPID = origin, "evil.example" }} {
 			mut()
 			e.wantErr(errOf(e.passkeySignIn(a, "1.1.1.1")), auth.ErrPasskeyRejected)
@@ -546,7 +547,9 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		opts, tok, _ = e.s.BeginPasskey(e.ctx, sess, "Anna's phone", goodPassword)
 		e.must(e.s.FinishPasskey(e.ctx, sess, tok, b.Create(opts)))
 		b.Count = 1
-		e.check(must1(e.passkeySignIn(b, "3.3.3.3"))(t).Session.MemberID == anna, "anna passkey")
-		e.wantErr(e.s.RemovePasskey(e.ctx, 1, must1(e.s.Passkeys(e.ctx, anna))(t)[0].ID, goodPassword), auth.ErrNoPasskey)
+		r = must1(e.passkeySignIn(b, "3.3.3.3"))(t)
+		theirs := must1(e.s.Passkeys(e.ctx, anna))(t)
+		e.check(r.Session.MemberID == anna && len(must1(e.s.Passkeys(e.ctx, 1))(t)) == 0 && len(theirs) == 1, "anna passkey")
+		e.wantErr(e.s.RemovePasskey(e.ctx, 1, theirs[0].ID, goodPassword), auth.ErrNoPasskey)
 	})
 }

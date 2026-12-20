@@ -107,6 +107,7 @@ func TestManifest(t *testing.T) {
 		{"  - { path: site/index.html }", "  - { path: ../site/index.html }", "may not contain", false},
 		{"    required: false\n    sample: admin@example.com        # used by validation\n", "    required: true\n", "give a sample value", false},
 		{"compose-down: { volumes: true }", "compose-down: { volumes: false, volumes: true }", `"volumes" is given twice`, false},
+		{"run: ./issue-cert.sh", "run: ./manifest.yaml", "./manifest.yaml is not among the files", false},
 	} {
 		if f := hasErr(verify(c.old, c.new), c.want); f == nil || (!c.noLine && f.Line == 0) {
 			t.Errorf("%q: want %q (noLine=%v)", c.new, c.want, c.noLine)
