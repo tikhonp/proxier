@@ -167,16 +167,25 @@ func TestUpgradeAndDowngradeDataPreservation(t *testing.T) {
 		m.ok(`INSERT INTO sign_in_attempts (ip, time, success) VALUES ('1.1.1.1', ?, 1), ('2.2.2.2', ?, 0)`, now, now)
 		m.up()
 		m.counts(map[string]int{
-			`SELECT count(*) FROM members WHERE id = 1 AND username = 'Alex' AND language = 'ru' AND webauthn_user_id = x'0102' AND created_by = 'cli'`: 1,
-			`SELECT count(*) FROM sessions WHERE member_id = 1`: 2, `SELECT count(*) FROM totp WHERE member_id = 1 AND secret = x'5ec2e7' AND last_step = 42`: 1,
-			`SELECT count(*) FROM passkeys WHERE member_id = 1 AND credential_id = x'c1'`: 1,
-			`SELECT count(*) FROM sign_in_attempts WHERE success = 1 AND member_id = 1`:   1, `SELECT count(*) FROM sign_in_attempts WHERE success = 0 AND member_id IS NULL`: 1,
+			`SELECT count(*) FROM members WHERE id = 1 AND username = 'Alex' AND language = 'ru' AND webauthn_user_id = x'0102' AND jobs_seen_at = '` + now + `' AND created_by = 'cli'`: 1,
+			`SELECT count(*) FROM sessions WHERE member_id = 1`: 2, `SELECT count(*) FROM sessions WHERE end_reason = 'second_factor_reset'`: 1,
+			`SELECT count(*) FROM totp WHERE member_id = 1 AND secret = x'5ec2e7' AND last_step = 42`: 1,
+			`SELECT count(*) FROM passkeys WHERE member_id = 1 AND credential_id = x'c1'`:             1,
+			`SELECT count(*) FROM sign_in_attempts WHERE success = 1 AND member_id = 1`:               1, `SELECT count(*) FROM sign_in_attempts WHERE success = 0 AND member_id IS NULL`: 1,
 			`SELECT count(*) FROM sqlite_master WHERE name = 'admin'`: 0,
 		})
 		m.ok(member, "anna", "en", now, now)
 		m.ok(`INSERT INTO sessions (token_hash, member_id, created_at, last_seen_at, expires_at, created_ip, last_ip) VALUES (x'cc', 2, ?, ?, ?, 'ip', 'ip')`, now, now, now)
+		m.ok(`INSERT INTO totp (member_id, secret, created_at) VALUES (2, x'02', ?)`, now)
+		m.ok(`INSERT INTO passkeys (member_id, credential_id, name, credential, created_at) VALUES (2, x'c2', 'Phone', '{}', ?)`, now)
 		m.down(6)
-		m.counts(map[string]int{`SELECT count(*) FROM admin WHERE username = 'Alex'`: 1, `SELECT count(*) FROM sessions`: 2, `SELECT count(*) FROM pragma_table_info('sign_in_attempts') WHERE name = 'member_id'`: 0})
+		m.counts(map[string]int{
+			`SELECT count(*) FROM admin WHERE id = 1 AND username = 'Alex' AND jobs_seen_at = '` + now + `'`: 1,
+			`SELECT count(*) FROM admin`: 1, `SELECT count(*) FROM sessions WHERE admin_id = 1`: 2, `SELECT count(*) FROM sessions`: 2,
+			`SELECT count(*) FROM totp WHERE id = 1 AND secret = x'5ec2e7'`: 1, `SELECT count(*) FROM totp`: 1,
+			`SELECT count(*) FROM passkeys WHERE credential_id = x'c1'`: 1, `SELECT count(*) FROM passkeys`: 1,
+			`SELECT count(*) FROM pragma_table_info('sign_in_attempts') WHERE name = 'member_id'`: 0,
+		})
 		m.fail("second admin", `INSERT INTO admin (id, username, password_hash, language, created_at, password_changed_at) VALUES (2, 'b', 'h', 'en', ?, ?)`, now, now)
 		m.up()
 	})
@@ -195,9 +204,12 @@ func TestUpgradeAndDowngradeDataPreservation(t *testing.T) {
 		m.ok(`DELETE FROM notifications WHERE id = 41`)
 		m.up()
 		m.counts(map[string]int{
-			`SELECT count(*) FROM member_access WHERE member_id = 1`: 6, `SELECT count(*) FROM events WHERE type IN ('member.added', 'member.language_changed')`: 2,
+			`SELECT count(*) FROM member_access WHERE member_id = 1`:                                                    6,
+			`SELECT count(*) FROM member_access WHERE member_id = 1 AND area = 'settings' AND level = 'manage'`:         1,
+			`SELECT count(*) FROM events WHERE type IN ('member.added', 'member.language_changed')`:                     2,
 			`SELECT count(*) FROM members WHERE id = 1 AND telegram_chat_id = '-1001' AND telegram_chat_title = 'Home'`: 1,
 			`SELECT count(*) FROM settings WHERE key IN ('telegram.chat_id', 'telegram.chat_title')`:                    0,
+			`SELECT count(*) FROM settings WHERE key = 'telegram.bot_username' AND value = 'bot'`:                       1,
 			`SELECT count(*) FROM notification_rules WHERE member_id = 1 AND event_type = 'member.language_changed'`:    1,
 			`SELECT count(*) FROM notifications WHERE id = 40 AND member_id = 1`:                                        1,
 			`SELECT count(*) FROM sqlite_master WHERE instr(sql, '_new') > 0 OR instr(sql, '_old') > 0`:                 0,

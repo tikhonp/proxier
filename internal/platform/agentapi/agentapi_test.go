@@ -118,6 +118,9 @@ func TestManagerLifecycleAndAuth(t *testing.T) {
 		t.Fatalf("ValidateOpen = %q, %v, %v", p, dur, err)
 	}
 
+	if id, tok, exp, err := m.Open(ctx, agentapi.OpenInput{TargetID: 7, Problem: "bad", Agent: "codex", For: time.Hour}, ""); err == nil || id != 0 || tok != "" || !exp.IsZero() {
+		t.Fatalf("failed Open = %d, %q, %v, %v", id, tok, exp, err)
+	}
 	id1, tok1, exp1, err := m.Open(ctx, agentapi.OpenInput{TargetID: 7, Problem: "first", Agent: "claude-code", For: time.Hour}, "member:1")
 	if err != nil || !exp1.Equal(clk.Now().Add(time.Hour)) {
 		t.Fatalf("Open 1: %d, %v, %v", id1, exp1, err)
@@ -286,9 +289,9 @@ func TestReadBodyStreamingMaxBytes(t *testing.T) {
 
 func TestMaxRequestsCap(t *testing.T) {
 	ctx := context.Background()
-	m, clk, e, _ := setupManager(t)
+	m, clk, e, d := setupManager(t)
 
-	_, tok, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 11, Problem: "cap", Agent: "codex", For: 2 * time.Hour}, "member:1")
+	id, tok, _, err := m.Open(ctx, agentapi.OpenInput{TargetID: 11, Problem: "cap", Agent: "codex", For: 2 * time.Hour}, "member:1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,12 +305,14 @@ func TestMaxRequestsCap(t *testing.T) {
 	}
 	// Advance past the current minute window so per-minute limit cannot trip.
 	clk.Advance(time.Minute)
-	rec := doReq(e, http.MethodGet, "/agent/ping", tok, "", "")
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("req %d = %d, want 429: %s", agentapi.MaxRequests+1, rec.Code, rec.Body.String())
+	for range 2 {
+		rec := doReq(e, http.MethodGet, "/agent/ping", tok, "", "")
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("over-cap req = %d Retry-After=%q: %s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+		}
 	}
-	if ra := rec.Header().Get("Retry-After"); ra == "" {
-		t.Fatalf("missing Retry-After on 429")
+	if sess, err := m.ByID(ctx, d.R, id); err != nil || sess.Requests != agentapi.MaxRequests {
+		t.Fatalf("persisted requests = %d (err=%v), want %d", sess.Requests, err, agentapi.MaxRequests)
 	}
 }
 

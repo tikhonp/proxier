@@ -758,7 +758,10 @@ func TestStackTab(t *testing.T) {
 			check(t, page(h, base+"/stack/diff/"+sid(d.ID)), s("xray-config.json", "•••client_uuid (old)•••", "•••client_uuid (new)•••"), s(oldUUID))
 		}
 	}
-	_, _ = h.App.DB.W.Exec(`UPDATE servers_deployed_files SET content = ? WHERE deployment_id = ? AND path = 'site/index.html'`, []byte("corrupt"), cur.ID)
+	res, err := h.App.DB.W.Exec(`UPDATE servers_deployed_files SET content = ? WHERE deployment_id = ? AND path = 'site/index.html'`, []byte("corrupt"), cur.ID)
+	must(t, err)
+	n, err := res.RowsAffected()
+	eq(t, err == nil && n == 1, "corrupt sibling rows: %d %v", n, err)
 	hRun(h, step{p: base + "/stack/files/" + sid(cur.ID) + "/xray-config.json", ns: true, has: s(secret["xhttp_path"], secret["client_uuid"])})
 }
 func TestRolloutPage(t *testing.T) {

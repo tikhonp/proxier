@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -57,17 +58,21 @@ func TestSettingsStore(t *testing.T) {
 	cur, _ := st.Get(ctx, "demo.name")
 	check(errors.As(err, &fe) && len(fe) == 4 && len(changes()) == 0 && cur == "Proxier", "refusal")
 	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "Proxier", "demo.count": "5"}) == nil && len(changes()) == 0, "default save")
-	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "  Home  ", "demo.count": "07", "demo.on": "on", "demo.every": "90s", "demo.lang": "ru"}) == nil, "set")
+	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "  Home  ", "demo.count": "5", "demo.on": "on", "demo.every": "90s", "demo.lang": "ru"}) == nil, "set")
 	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "Home", "demo.lang": "ru"}) == nil, "idempotent set")
-	for k, want := range map[string]string{"demo.name": "Home", "demo.count": "7", "demo.on": "true", "demo.every": "1m30s", "demo.lang": "ru"} {
+	evs := changes()
+	check(len(evs) == 1 && evs[0].Type == "settings.changed" && evs[0].Module == "platform" && evs[0].Subject.String() == "settings:demo" &&
+		evs[0].Actor == actor && slices.Equal(evs[0].Payload["keys"].([]any), []any{"demo.every", "demo.lang", "demo.name", "demo.on"}), "events")
+	lang, _ := st.Lookup(ctx, "demo.lang")
+	check(lang.Value == "ru" && !lang.IsDefault && st.Set(ctx, actor, "demo", map[string]string{"demo.count": "07", "demo.lang": "en", "demo.on": "true"}) == nil, "update/reset")
+	for k, want := range map[string]string{"demo.name": "Home", "demo.count": "7", "demo.on": "true", "demo.every": "1m30s"} {
 		got, err := st.Lookup(ctx, k)
 		check(err == nil && got.Value == want && !got.IsDefault, "%s=%+v", k, got)
 	}
-	evs := changes()
-	check(len(evs) == 1 && evs[0].Subject.String() == "settings:demo" && len(evs[0].Payload["keys"].([]any)) == 5, "events")
-	check(st.Set(ctx, actor, "demo", map[string]string{"demo.lang": "en"}) == nil, "reset")
 	got, _ := st.Lookup(ctx, "demo.lang")
-	check(got.IsDefault && dbtest.Count(t, d, `SELECT count(*) FROM settings WHERE key = 'demo.lang'`) == 0 && len(changes()) == 2, "back to default")
+	evs = changes()
+	check(got.IsDefault && dbtest.Count(t, d, `SELECT count(*) FROM settings WHERE key = 'demo.lang'`) == 0 &&
+		len(evs) == 2 && slices.Equal(evs[1].Payload["keys"].([]any), []any{"demo.count", "demo.lang"}), "back to default")
 
 	const tok = "123456:AAH-super-secret-bot-token"
 	check(st.Set(ctx, actor, "demo", map[string]string{"demo.token": tok}) == nil, "secret set")

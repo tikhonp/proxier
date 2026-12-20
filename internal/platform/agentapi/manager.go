@@ -220,7 +220,10 @@ func (m *Manager) Open(ctx context.Context, in OpenInput, actor string) (id int6
 		_, err = m.Events.Record(ctx, tx, ev)
 		return err
 	})
-	return id, token, exp.Time, err
+	if err != nil {
+		return 0, "", time.Time{}, err
+	}
+	return id, token, exp.Time, nil
 }
 
 // Close ends an open session in tx and records ClosedEvent.

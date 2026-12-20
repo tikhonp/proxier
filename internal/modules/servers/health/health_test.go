@@ -282,6 +282,8 @@ func (f *fixture) Healthy() {
 	ok(f.T, f.Health().Health == health.Healthy, "health %s", f.Health().Health)
 }
 func (f *fixture) reset() {
+	f.App.Jobs.Kick()
+	f.Drain()
 	for _, q := range []string{
 		`DELETE FROM servers_check_results`, `DELETE FROM events WHERE type = 'server.health_changed'`,
 		`UPDATE servers_servers SET health = 'unknown', candidate = NULL, candidate_count = 0, counted_proxy_at = NULL, health_detail = '', health_reason = ''`,
@@ -576,7 +578,9 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		before := fw.Health()
 		fw.round(5*time.Minute, func() { fw.Self(health.SelfOK); fw.Proxy("main", false, "stalled", "x", 0, 0) })
 		ok(t, fw.Health().CandidateCount == before.CandidateCount && fw.jobs(health.JobEvaluate) == 1, "waiting")
-		fw.round(3*time.Minute, func() { fw.Self(health.SelfOK); fw.Proxy("main", false, "stalled", "x", 0, 0) })
+		fw.Tick(3 * time.Minute)
+		fw.App.Jobs.Kick()
+		fw.Drain()
 		ok(t, fw.Health().Candidate.String == health.Blocked, "wait expired")
 		fw.reset()
 		fw.setNodes()

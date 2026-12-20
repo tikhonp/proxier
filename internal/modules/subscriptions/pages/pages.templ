@@ -411,14 +411,9 @@ templ linkFormPage(s ui.Shell, v linkFormView) {
 }
 templ dashboardLinks(rows []dashRow) {
 	for _, r := range rows {
-		<a href={ templ.SafeURL(linkHref(r.ID)) } class="row drow pc-row" data-row={ "link-" + i64(r.ID) } data-href={ linkHref(r.ID) } data-hint={ i18n.T(ctx, "links.hints.row", i18n.Args{"name": r.Name}) }>
-			<span class="caret" aria-hidden="true">›</span>
-			<span class="bold">{ r.Name }</span>
-			@ui.Status(r.Kind, r.Word)
-			<span class="sm subtle">{ r.Note }</span>
-		</a>
+		<a href={ templ.SafeURL(linkHref(r.ID)) } class="row dashlnk pc-row"><span class="bold">{ r.Name }</span>@ui.Status(r.Kind, r.Word)<span class="sm subtle">{ r.Note }</span></a>
 	}
-	<p class="list-foot"><a href="/links">{ i18n.T(ctx, "links.title") } →</a></p>
+	<div class="row dashsrv"><span class="flex1"></span><a href="/links" class="pc-btn pc-sm">{ i18n.T(ctx, "links.title") } →</a></div>
 }
 templ linkPage(s ui.Shell, v linkView) {
 	{{ loc, st, deleted := i18n.From(ctx), v.L.Status(v.Now), v.L.State == "deleted" }}

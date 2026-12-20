@@ -55,8 +55,11 @@ func TestServersMigrationsRoundTripAndConstraints(t *testing.T) {
 	d := dbtest.OpenEmpty(t)
 	up(t, d, dbtest.Platform, src)
 	files, _ := fs.Glob(migrations.FS, "*.sql")
-	for range files {
+	for i := range files {
 		down(t, d, src)
+		if i == len(files)-2 && dbtest.Count(t, d, `SELECT count(*) FROM servers_locations`) != 0 {
+			t.Fatal("00002 down created locations on empty db")
+		}
 	}
 	if n := dbtest.Count(t, d, `SELECT count(*) FROM sqlite_master WHERE name LIKE 'servers\_%' ESCAPE '\' AND name NOT LIKE '%goose%'`); n != 0 {
 		t.Fatalf("%d tables left after down", n)

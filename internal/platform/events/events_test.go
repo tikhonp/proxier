@@ -174,15 +174,22 @@ func TestDispatcherDeliveryRetryTxFilterAndHealth(t *testing.T) {
 			return nil
 		}},
 	)
-	f.record("server.created", "a")
-	f.record("server.created", "b")
-	last := f.record("server.created", "c")
+	var last int64
+	f.must(f.d.Write(ctx, func(tx *sqlx.Tx) (err error) {
+		for _, id := range []string{"a", "b", "c"} {
+			if last, err = f.c.Record(ctx, tx, events.Event{Type: "server.created", Actor: events.ActorSystem, Subject: events.Subject{Type: "server", ID: id}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 	dbtest.WaitFor(t, 5*time.Second, "subscribers caught up", func() bool {
 		return f.cursor("test.order") > last && f.cursor("test.filter") > last && f.cursor("test.retry") >= last && f.cursor("test.tx") >= last
 	})
 	mu.Lock()
 	f.check(slices.Equal(retried, []string{"a", "b", "b", "c"}) && slices.Equal(filtered, []string{"tx"}) &&
-		dbtest.Count(t, f.d, `SELECT count(*) FROM events WHERE type = 'server.activated'`) == 1 && len(ordered) == 4 && ordered[0] == "a",
+		slices.Equal(ordered, []string{"a", "b", "c", "tx"}) &&
+		dbtest.Count(t, f.d, `SELECT count(*) FROM events WHERE type = 'server.activated'`) == 1,
 		"retried=%v filtered=%v ordered=%v", retried, filtered, ordered)
 	mu.Unlock()
 

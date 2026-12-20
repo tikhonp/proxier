@@ -543,9 +543,10 @@ func (h *handler) loadManifest(x cx, tplID int64, ver int) *manifest.Manifest {
 		return nil
 	}
 	v, err := h.Templates.Version(x, tplID, ver)
-	if err != nil {
+	if errors.Is(err, templates.ErrNotFound) {
 		return nil
 	}
+	chk(err)
 	m, fs := manifest.Parse(v.Files[manifest.Name])
 	return pick(m != nil && (finding.Report{Findings: fs}).OK(), m, nil)
 }
@@ -982,8 +983,13 @@ func (h *handler) importDo(c ec) error {
 	}
 	target := templates.ImportTarget{TemplateID: intoID}
 	if intoID == 0 {
-		target.Name = cmp.Or(v.Name, templates.ManifestName(files))
-		target.Slug = cmp.Or(v.Slug, templates.Slugify(target.Name))
+		target.Name, target.Slug = v.Name, v.Slug
+		if target.Name == "" {
+			target.Name = templates.ManifestName(files)
+		}
+		if target.Slug == "" {
+			target.Slug = templates.Slugify(target.Name)
+		}
 		v.Name, v.Slug = target.Name, target.Slug
 	}
 	id, err := h.Templates.Import(x, target, files, src, web.ActorOf(c))

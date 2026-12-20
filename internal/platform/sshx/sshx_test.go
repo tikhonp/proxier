@@ -328,8 +328,9 @@ func TestIdentityPersonalKeysAndKnownHosts(t *testing.T) {
 		e.mustConnect(tg)
 		old := fp(srv.HostKey())
 		e.mustConnect(tg)
+		pinned := e.events("ssh.host_key_pinned")
 		e.check(len(e.hosts()) == 1 && e.hosts()[0].Address == srv.Addr && e.hosts()[0].Subject == "server:12" && e.hosts()[0].Fingerprint == old &&
-			e.hosts()[0].KeyType == "ssh-ed25519" && len(e.events("ssh.host_key_pinned")) == 1, "pinned")
+			e.hosts()[0].KeyType == "ssh-ed25519" && len(pinned) == 1 && pinned[0].Payload["address"] == srv.Addr && pinned[0].Payload["fingerprint"] == old, "pinned")
 
 		tg2 := e.target(srv2, "router:3")
 		tg2.FirstContact = ConfirmFirstContact
@@ -338,7 +339,8 @@ func TestIdentityPersonalKeysAndKnownHosts(t *testing.T) {
 		e.check(errors.As(err, &unknown) && unknown.Fingerprint == fp(srv2.HostKey()) && len(e.hosts()) == 1, "confirm: %v", err)
 		e.must(e.ssh.Pin(bg, srv2.Addr, "router:3", unknown.Key, "admin"))
 		e.must(e.ssh.Pin(bg, srv2.Addr, "router:3", unknown.Key, "admin"))
-		e.check(len(e.events("ssh.host_key_pinned")) == 2, "idempotent pin")
+		pinned = e.events("ssh.host_key_pinned")
+		e.check(len(pinned) == 2 && pinned[0].Actor == "admin", "idempotent pin")
 		e.mustConnect(tg2)
 
 		srv.RotateHostKey()
@@ -347,7 +349,8 @@ func TestIdentityPersonalKeysAndKnownHosts(t *testing.T) {
 			var changed *HostKeyChangedError
 			e.check(errors.As(err, &changed) && changed.Old == old && changed.New == fp(srv.HostKey()) && !changed.TypeChanged && jobs.IsPermanent(err), "changed: %v", err)
 		}
-		e.check(len(e.events("ssh.host_key_changed")) == 1, "host_key_changed count")
+		changedEv := e.events("ssh.host_key_changed")
+		e.check(len(changedEv) == 1 && changedEv[0].Payload["old"] == old && changedEv[0].Payload["new"] == fp(srv.HostKey()), "host_key_changed")
 		id := e.hosts()[0].ID
 		e.must(e.ssh.Accept(bg, id, "admin"))
 		e.mustConnect(tg)

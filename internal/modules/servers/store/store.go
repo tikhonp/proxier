@@ -640,6 +640,9 @@ func SetReminded(ctx context.Context, tx ex, id int64, at db.Time) error {
 	return db.Exec(ctx, tx, `UPDATE servers_servers SET reminded_at = ? WHERE id = ?`, at, id)
 }
 func SetWarned(ctx context.Context, tx ex, id int64, cert, disk *bool) error {
+	if cert == nil && disk == nil {
+		return nil
+	}
 	return db.Exec(ctx, tx, `UPDATE servers_servers SET cert_warned = COALESCE(?, cert_warned), disk_warned = COALESCE(?, disk_warned) WHERE id = ?`, optVal(cert), optVal(disk), id)
 }
 func InsertCheckResult(ctx context.Context, tx ex, r CheckResult) error {

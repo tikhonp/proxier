@@ -354,7 +354,7 @@ func (s *Service) EditDraft(ctx context.Context, id int64, actor string) (out Dr
 		})
 		return err
 	})
-	return out, err
+	return pick(err != nil, Draft{}, out), err
 }
 func (s *Service) SaveDraft(ctx context.Context, id int64, revision int, body, actor string) (int, error) {
 	return s.SaveDraftIn(ctx, id, revision, body, actor, nil)
@@ -377,7 +377,7 @@ func (s *Service) SaveDraftIn(ctx context.Context, id int64, revision int, body,
 		return s.execRec(ctx, tx, `UPDATE rscripts_drafts SET body = ?, revision = ?, updated_at = ?, updated_by = ? WHERE script_id = ?`,
 			[]any{body, rev, db.At(s.d.Now()), actor, id}, "routerscript.draft_saved", id, actor, map[string]any{"based_on": d.BasedOn})
 	})
-	return rev, err
+	return pick(err != nil, 0, rev), err
 }
 func (s *Service) DiscardDraft(ctx context.Context, id int64, actor string) error {
 	return s.writeScript(ctx, id, func(tx *sqlx.Tx, sc Script) error {

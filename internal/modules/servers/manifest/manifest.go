@@ -2,10 +2,8 @@
 package manifest
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"regexp"
@@ -44,18 +42,18 @@ type (
 		Required, Secret       bool
 		Default, Sample        *string
 		Options                []string
-		Line                   int `yaml:"-"`
+		Line                   int
 	}
 	Generated struct {
 		Key, Kind, Prefix string
 		Length, Bytes     int
-		Line              int `yaml:"-"`
+		Line              int
 		Rotate            bool
 	}
 	File struct {
 		Path, Validate string
 		Mode           fs.FileMode
-		Line           int `yaml:"-"`
+		Line           int
 	}
 	Steps struct{ Install, Redeploy, Uninstall []Step }
 	Step  struct {
@@ -68,11 +66,11 @@ type (
 		Key, Type, Host, Port, Credential string
 		Params                            map[string]string
 		Address                           int
-		Line                              int `yaml:"-"`
+		Line                              int
 	}
 	ProxyTest struct {
 		URL  string
-		Line int `yaml:"-"`
+		Line int
 	}
 	argSpec struct{ args, req []string }
 )
@@ -97,232 +95,265 @@ var (
 	pathChars       = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 )
 
-func yamlErrFindings(err error) (out []finding.Finding) {
-	msgs := []string{strings.TrimPrefix(err.Error(), "yaml: ")}
-	if te, ok := errors.AsType[*yaml.TypeError](err); ok && len(te.Errors) > 0 {
-		msgs = te.Errors
-	}
-	for _, msg := range msgs {
-		line := 0
-		if m := yamlLine.FindStringSubmatch(msg); m != nil {
-			line, _ = strconv.Atoi(m[1])
-		}
-		out = append(out, finding.Errorf("manifest", Name, line, "%s", msg))
-	}
-	return out
-}
-
 func Parse(b []byte) (*Manifest, []finding.Finding) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return nil, yamlErrFindings(err)
+		line := 0
+		if m := yamlLine.FindStringSubmatch(err.Error()); m != nil {
+			line, _ = strconv.Atoi(m[1])
+		}
+		return nil, []finding.Finding{finding.Errorf("manifest", Name, line, "%s", strings.TrimPrefix(err.Error(), "yaml: "))}
 	}
+	m := &Manifest{}
 	if doc.Kind == 0 || len(doc.Content) == 0 {
-		return &Manifest{}, []finding.Finding{finding.Errorf("manifest", Name, 0, "the manifest is empty")}
-	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return &Manifest{}, []finding.Finding{finding.Errorf("manifest", Name, root.Line, "the manifest must be a mapping")}
-	}
-	var raw struct {
-		Name, Description, Dir string
-		Requires               *Requires
-		Ports                  []yaml.Node
-		Parameters             []struct {
-			Key, Label, Type, Help string
-			Required, Secret       yaml.Node
-			Default, Sample        *string
-			Options                []string
-		}
-		Generated []struct {
-			Key, Kind, Prefix     string
-			Length, Bytes, Rotate yaml.Node
-		}
-		Files []struct {
-			Path, Validate string
-			Mode           yaml.Node
-		}
-		Steps     struct{ Install, Redeploy, Uninstall []yaml.Node }
-		Endpoints []struct {
-			Key, Type, Host, Port, Credential string
-			Params                            map[string]string
-			Address                           yaml.Node
-		}
-		Checks    []yaml.Node
-		ProxyTest *ProxyTest `yaml:"proxy_test"`
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(&raw); err != nil && !errors.Is(err, io.EOF) {
-		return nil, yamlErrFindings(err)
-	}
-	m := &Manifest{
-		Name: raw.Name, Description: raw.Description, Dir: raw.Dir,
-		HasRequires: raw.Requires != nil, ProxyTest: raw.ProxyTest,
-	}
-	if raw.Requires != nil {
-		m.Requires = *raw.Requires
+		return m, []finding.Finding{finding.Errorf("manifest", Name, 0, "the manifest is empty")}
 	}
 	var findings []finding.Finding
 	addErr := func(line int, f string, a ...any) {
 		findings = append(findings, finding.Errorf("manifest", Name, line, f, a...))
 	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		addErr(root.Line, "the manifest must be a mapping")
+		return m, findings
+	}
 
-	seqLines := map[string][]int{}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		k, v := root.Content[i].Value, root.Content[i+1]
-		if v.Kind == yaml.SequenceNode {
-			for _, c := range v.Content {
-				seqLines[k] = append(seqLines[k], c.Line)
+	pairs := func(n *yaml.Node, what string, fn func(k, v *yaml.Node)) {
+		if n.Kind != yaml.MappingNode {
+			addErr(n.Line, "%s must be a mapping", what)
+			return
+		}
+		seen := map[string]bool{}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			if seen[k.Value] {
+				addErr(k.Line, "%s: %q is given twice", what, k.Value)
+			} else {
+				seen[k.Value] = true
+				fn(k, v)
 			}
-		} else if k == "proxy_test" && m.ProxyTest != nil && len(v.Content) >= 2 {
-			m.ProxyTest.Line = v.Content[1].Line
 		}
 	}
-	lineAt := func(k string, i int) int {
-		if ls := seqLines[k]; i < len(ls) {
-			return ls[i]
-		}
-		return 0
-	}
-	parseBool := func(n yaml.Node, what string) bool {
-		if n.Kind == 0 {
-			return false
-		}
+	scalar := func(n *yaml.Node, what string) (string, bool) {
 		if n.Kind != yaml.ScalarNode {
 			addErr(n.Line, "%s must be a single value", what)
-		} else if n.Value == "true" || n.Value == "false" {
-			return n.Value == "true"
-		} else {
-			addErr(n.Line, "%s must be true or false", what)
+			return "", false
 		}
+		return n.Value, true
+	}
+	seq := func(n *yaml.Node, what string) []*yaml.Node {
+		if n.Kind != yaml.SequenceNode {
+			addErr(n.Line, "%s must be a list", what)
+			return nil
+		}
+		return n.Content
+	}
+	strList := func(n *yaml.Node, what string) (out []string) {
+		for _, c := range seq(n, what) {
+			if s, ok := scalar(c, what); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	parseBool := func(n *yaml.Node, what string) bool {
+		if s, ok := scalar(n, what); !ok {
+			return false
+		} else if s == "true" || s == "false" {
+			return s == "true"
+		}
+		addErr(n.Line, "%s must be true or false", what)
 		return false
 	}
-	parseInt := func(n yaml.Node, what string) int {
-		if n.Kind == 0 {
+	parseInt := func(n *yaml.Node, what string) int {
+		s, ok := scalar(n, what)
+		if !ok {
 			return 0
 		}
-		if n.Kind != yaml.ScalarNode {
-			addErr(n.Line, "%s must be a single value", what)
-		} else if v, err := strconv.Atoi(n.Value); err == nil {
-			return v
-		} else {
+		v, err := strconv.Atoi(s)
+		if err != nil {
 			addErr(n.Line, "%s must be a whole number", what)
 		}
-		return 0
+		return v
 	}
-	for i, rp := range raw.Parameters {
-		m.Parameters = append(m.Parameters, Parameter{
-			rp.Key, rp.Label, rp.Type, rp.Help,
-			parseBool(rp.Required, "required"), parseBool(rp.Secret, "secret"),
-			rp.Default, rp.Sample, rp.Options, lineAt("parameters", i),
+	decode := func(n *yaml.Node, what string, spec map[string]any) {
+		pairs(n, what, func(k, v *yaml.Node) {
+			t, ok := spec[k.Value]
+			if !ok {
+				addErr(k.Line, "%s: unknown field %q", what, k.Value)
+				return
+			}
+			switch d := t.(type) {
+			case *string:
+				*d, _ = scalar(v, k.Value)
+			case **string:
+				if s, ok := scalar(v, k.Value); ok {
+					*d = &s
+				}
+			case *bool:
+				*d = parseBool(v, k.Value)
+			case *int:
+				*d = parseInt(v, k.Value)
+			case *[]string:
+				*d = strList(v, k.Value)
+			case func(*yaml.Node):
+				d(v)
+			}
 		})
 	}
-	for i, rg := range raw.Generated {
-		m.Generated = append(m.Generated, Generated{
-			rg.Key, rg.Kind, rg.Prefix,
-			parseInt(rg.Length, "length"), parseInt(rg.Bytes, "bytes"),
-			lineAt("generated", i), parseBool(rg.Rotate, "rotate"),
-		})
-	}
-	for _, c := range raw.Ports {
-		if num, proto, ok := strings.Cut(c.Value, "/"); c.Kind != yaml.ScalarNode {
-			addErr(c.Line, "a port must be a single value")
-		} else if n, err := strconv.Atoi(num); !ok || err != nil || n < 1 || n > 65535 || (proto != "tcp" && proto != "udp") {
-			addErr(c.Line, "port %q must look like 443/tcp (1–65535, tcp or udp)", c.Value)
-		} else {
-			m.Ports = append(m.Ports, Port{n, c.Line, proto})
-		}
-	}
-	for i, rf := range raw.Files {
-		f := File{rf.Path, rf.Validate, 0o644, lineAt("files", i)}
-		if rf.Mode.Kind != 0 {
-			if n, err := strconv.ParseUint(rf.Mode.Value, 8, 32); rf.Mode.Kind != yaml.ScalarNode || err != nil || n > 0o777 {
-				addErr(rf.Mode.Line, "mode %q must be an octal file mode such as \"0644\"", rf.Mode.Value)
-			} else {
-				f.Mode = fs.FileMode(n)
-			}
-		}
-		m.Files = append(m.Files, f)
-	}
-	for i, re := range raw.Endpoints {
-		if re.Params == nil {
-			re.Params = map[string]string{}
-		}
-		e := Endpoint{re.Key, re.Type, re.Host, re.Port, re.Credential, re.Params, 0, lineAt("endpoints", i)}
-		if re.Address.Kind != 0 {
-			if n, err := strconv.Atoi(strings.TrimSpace(re.Address.Value)); re.Address.Kind != yaml.ScalarNode || err != nil || n < 1 {
-				addErr(re.Address.Line, "endpoint address must be a number of the server's addresses, 1 or more")
-			} else {
-				e.Address = n
-			}
-		}
-		m.Endpoints = append(m.Endpoints, e)
-	}
-	m.Steps = Steps{
-		parseSteps(raw.Steps.Install, "steps.install", addErr),
-		parseSteps(raw.Steps.Redeploy, "steps.redeploy", addErr),
-		parseSteps(raw.Steps.Uninstall, "steps.uninstall", addErr),
-	}
-	m.Checks = parseSteps(raw.Checks, "checks", addErr)
-	return m, findings
-}
-
-func parseSteps(nodes []yaml.Node, what string, addErr func(int, string, ...any)) (out []Step) {
-	for i, c := range nodes {
-		pos := fmt.Sprintf("%s[%d]", what, i)
-		s := Step{Pos: pos, Line: c.Line, Args: map[string]any{}}
-		readArgs := func(node *yaml.Node, scope string) {
-			seen := map[string]bool{}
-			for j := 0; j+1 < len(node.Content); j += 2 {
-				k, vv := node.Content[j], node.Content[j+1]
-				if seen[k.Value] {
-					addErr(k.Line, "%s: %q is given twice", scope, k.Value)
-					continue
+	parseSteps := func(v *yaml.Node, what string) (out []Step) {
+		readArgs := func(n *yaml.Node, scope, pos string, args map[string]any) {
+			pairs(n, scope, func(k, vv *yaml.Node) {
+				s, ok := scalar(vv, pos+" "+k.Value)
+				if !ok {
+					return
 				}
-				seen[k.Value] = true
-				if vv.Kind != yaml.ScalarNode {
-					addErr(vv.Line, "%s %s must be a single value", pos, k.Value)
-					continue
-				}
-				s.Args[k.Value] = vv.Value
+				args[k.Value] = s
 				switch vv.Tag {
 				case "!!bool":
-					s.Args[k.Value] = vv.Value == "true"
+					args[k.Value] = s == "true"
 				case "!!int":
-					if n, err := strconv.Atoi(vv.Value); err == nil {
-						s.Args[k.Value] = n
+					if n, err := strconv.Atoi(s); err == nil {
+						args[k.Value] = n
+					}
+				}
+			})
+		}
+		for i, c := range seq(v, what) {
+			pos := fmt.Sprintf("%s[%d]", what, i)
+			s := Step{Pos: pos, Line: c.Line, Args: map[string]any{}}
+			switch c.Kind {
+			case yaml.ScalarNode:
+				s.Kind = c.Value
+			case yaml.MappingNode:
+				if len(c.Content) == 0 {
+					addErr(c.Line, "%s is empty", pos)
+					continue
+				}
+				if s.Kind = c.Content[0].Value; s.Kind == "run" {
+					readArgs(c, pos, pos, s.Args)
+					break
+				}
+				if len(c.Content) > 2 {
+					addErr(c.Content[2].Line, "%s: %q is a step of its own; put its fields in a mapping under %q", pos, c.Content[2].Value, s.Kind)
+				}
+				if val := c.Content[1]; val.Kind == yaml.MappingNode {
+					readArgs(val, pos+" "+s.Kind, pos, s.Args)
+				} else if val.Kind != yaml.ScalarNode || val.Tag != "!!null" {
+					addErr(val.Line, "%s: %q takes fields in a mapping", pos, s.Kind)
+				}
+			default:
+				addErr(c.Line, "%s must be a step name or a mapping", pos)
+				continue
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+
+	decode(root, "the manifest", map[string]any{
+		"name": &m.Name, "description": &m.Description, "dir": &m.Dir,
+		"requires": func(v *yaml.Node) {
+			m.HasRequires = true
+			decode(v, "requires", map[string]any{
+				"os":   func(vv *yaml.Node) { m.Requires.OS = strList(vv, "requires.os") },
+				"arch": func(vv *yaml.Node) { m.Requires.Arch = strList(vv, "requires.arch") },
+			})
+		},
+		"ports": func(v *yaml.Node) {
+			for _, c := range seq(v, "ports") {
+				if s, ok := scalar(c, "a port"); ok {
+					num, proto, found := strings.Cut(s, "/")
+					if n, err := strconv.Atoi(num); !found || err != nil || n < 1 || n > 65535 || (proto != "tcp" && proto != "udp") {
+						addErr(c.Line, "port %q must look like 443/tcp (1–65535, tcp or udp)", s)
+					} else {
+						m.Ports = append(m.Ports, Port{n, c.Line, proto})
 					}
 				}
 			}
-		}
-		switch c.Kind {
-		case yaml.ScalarNode:
-			s.Kind = c.Value
-		case yaml.MappingNode:
-			if len(c.Content) == 0 {
-				addErr(c.Line, "%s is empty", pos)
-				continue
+		},
+		"parameters": func(v *yaml.Node) {
+			for _, c := range seq(v, "parameters") {
+				par := Parameter{Line: c.Line}
+				decode(c, "a parameter", map[string]any{
+					"key": func(vv *yaml.Node) { par.Key, _ = scalar(vv, "parameter key") }, "label": &par.Label, "type": &par.Type,
+					"help": &par.Help, "required": &par.Required, "secret": &par.Secret, "default": &par.Default, "sample": &par.Sample, "options": &par.Options,
+				})
+				m.Parameters = append(m.Parameters, par)
 			}
-			if s.Kind = c.Content[0].Value; s.Kind == "run" {
-				readArgs(&c, pos)
-				break
+		},
+		"generated": func(v *yaml.Node) {
+			for _, c := range seq(v, "generated") {
+				g := Generated{Line: c.Line}
+				decode(c, "a generated value", map[string]any{
+					"key": func(vv *yaml.Node) { g.Key, _ = scalar(vv, "generated key") }, "kind": &g.Kind, "prefix": &g.Prefix,
+					"length": &g.Length, "bytes": &g.Bytes, "rotate": &g.Rotate,
+				})
+				m.Generated = append(m.Generated, g)
 			}
-			if len(c.Content) > 2 {
-				addErr(c.Content[2].Line, "%s: %q is a step of its own; put its fields in a mapping under %q", pos, c.Content[2].Value, s.Kind)
+		},
+		"files": func(v *yaml.Node) {
+			for _, c := range seq(v, "files") {
+				f := File{Mode: 0o644, Line: c.Line}
+				decode(c, "a file", map[string]any{
+					"path": &f.Path, "validate": &f.Validate,
+					"mode": func(vv *yaml.Node) {
+						if s, ok := scalar(vv, "mode"); ok {
+							if n, err := strconv.ParseUint(s, 8, 32); err != nil || n > 0o777 {
+								addErr(vv.Line, "mode %q must be an octal file mode such as \"0644\"", s)
+							} else {
+								f.Mode = fs.FileMode(n)
+							}
+						}
+					},
+				})
+				m.Files = append(m.Files, f)
 			}
-			if val := c.Content[1]; val.Kind == yaml.MappingNode {
-				readArgs(val, pos+" "+s.Kind)
-			} else if val.Kind != yaml.ScalarNode || val.Tag != "!!null" {
-				addErr(val.Line, "%s: %q takes fields in a mapping", pos, s.Kind)
+		},
+		"steps": func(v *yaml.Node) {
+			decode(v, "steps", map[string]any{
+				"install":   func(vv *yaml.Node) { m.Steps.Install = parseSteps(vv, "steps.install") },
+				"redeploy":  func(vv *yaml.Node) { m.Steps.Redeploy = parseSteps(vv, "steps.redeploy") },
+				"uninstall": func(vv *yaml.Node) { m.Steps.Uninstall = parseSteps(vv, "steps.uninstall") },
+			})
+		},
+		"endpoints": func(v *yaml.Node) {
+			for _, c := range seq(v, "endpoints") {
+				e := Endpoint{Line: c.Line, Params: map[string]string{}}
+				decode(c, "an endpoint", map[string]any{
+					"key": func(vv *yaml.Node) { e.Key, _ = scalar(vv, "endpoint key") }, "type": func(vv *yaml.Node) { e.Type, _ = scalar(vv, "endpoint type") },
+					"host": &e.Host, "port": &e.Port, "credential": &e.Credential,
+					"address": func(vv *yaml.Node) {
+						if s, ok := scalar(vv, "endpoint address"); ok {
+							if n, err := strconv.Atoi(strings.TrimSpace(s)); err != nil || n < 1 {
+								addErr(vv.Line, "endpoint address must be a number of the server's addresses, 1 or more")
+							} else {
+								e.Address = n
+							}
+						}
+					},
+					"params": func(vv *yaml.Node) {
+						pairs(vv, "endpoint params", func(pk, pv *yaml.Node) {
+							if s, ok := scalar(pv, "param "+pk.Value); ok {
+								e.Params[pk.Value] = s
+							}
+						})
+					},
+				})
+				m.Endpoints = append(m.Endpoints, e)
 			}
-		default:
-			addErr(c.Line, "%s must be a step name or a mapping", pos)
-			continue
-		}
-		out = append(out, s)
-	}
-	return out
+		},
+		"checks": func(v *yaml.Node) { m.Checks = parseSteps(v, "checks") },
+		"proxy_test": func(v *yaml.Node) {
+			decode(v, "proxy_test", map[string]any{
+				"url": func(vv *yaml.Node) {
+					u, _ := scalar(vv, "proxy_test.url")
+					m.ProxyTest = &ProxyTest{URL: u, Line: vv.Line}
+				},
+			})
+		},
+	})
+	return m, findings
 }
 
 func ValidPath(p string) error {

@@ -321,7 +321,7 @@ func (s *Service) Update(ctx context.Context, id int64, scope access.Scope, st S
 		}
 		return err
 	})
-	return ch, err
+	return ch && err == nil, err
 }
 func (s *Service) Holders(ctx context.Context, id int64, scope access.Scope) ([]Holder, error) {
 	_, err := s.Get(ctx, id, scope)

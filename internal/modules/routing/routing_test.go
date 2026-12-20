@@ -249,14 +249,19 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	list := h.ListOf(anna, "Anna list", svc, shared)
 	_, rtID := h.Router("anna-router", list, routingtest.OwnedBy(anna))
 	owned, err := h.Mod.OwnedSubjects(ctx, 2)
-	h.Check(err == nil && len(owned) == 3, "owned: %v %v", owned, err)
+	wantOwned := map[events.Subject]bool{events.IntSubject("routing_list", list): true, events.IntSubject("router", rtID): true, events.IntSubject("service", svc): true}
+	for _, s := range owned {
+		h.Check(wantOwned[s], "unexpected owned subject %s", s)
+		delete(wantOwned, s)
+	}
+	h.Check(err == nil && len(wantOwned) == 0, "owned: %v missing %v err=%v", owned, wantOwned, err)
 	for _, c := range []struct {
 		s     events.Subject
 		owner int64
 		ok    bool
 	}{
-		{events.IntSubject("routing_list", list), 2, true}, {events.IntSubject("service", svc), 2, true},
-		{events.IntSubject("service", shared), 0, false}, {events.IntSubject("server", list), 0, false},
+		{events.IntSubject("routing_list", list), 2, true}, {events.IntSubject("router", rtID), 2, true}, {events.IntSubject("service", svc), 2, true},
+		{events.IntSubject("service", shared), 0, false}, {events.IntSubject("routing_list", 9999), 0, false}, {events.IntSubject("server", list), 0, false},
 	} {
 		owner, ok, err := h.Mod.Owner(ctx, c.s)
 		h.Check(err == nil && owner == c.owner && ok == c.ok, "Owner(%s) = (%d, %v, %v)", c.s, owner, ok, err)

@@ -67,8 +67,16 @@ func TestManifest(t *testing.T) {
 	if _, fs := manifest.Parse([]byte("name: x\nsteps: [\n")); len(fs) != 1 || fs[0].Line == 0 {
 		t.Errorf("syntax error needs line: %v", fs)
 	}
-	if _, fs := manifest.Parse([]byte("name: x\nstep: {}\n")); len(fs) != 1 || fs[0].Line != 2 {
-		t.Errorf("unknown field needs line 2: %v", fs)
+	if m, fs := manifest.Parse([]byte("name: Example\nstep: {}\n")); m == nil || m.Name != "Example" || len(fs) != 1 || fs[0].Line != 2 {
+		t.Errorf("unknown field needs Name preserved and line 2: %+v %v", m, fs)
+	}
+	if m, fs := manifest.Parse([]byte("parameters:\n  - { key: a, type: string, default: null, sample: null }\n  - { key: b, type: string, default: \"\" }\n  - { key: c, type: string }\n")); len(fs) != 0 ||
+		m.Parameters[0].Default == nil || *m.Parameters[0].Default != "null" || m.Parameters[0].Sample == nil || *m.Parameters[0].Sample != "null" ||
+		m.Parameters[1].Default == nil || *m.Parameters[1].Default != "" || m.Parameters[2].Default != nil || m.Parameters[2].Sample != nil {
+		t.Errorf("parameter null/empty semantics: %+v %v", m.Parameters, fs)
+	}
+	if _, fs := manifest.Parse([]byte("requires: {os: null}\n")); hasErr(fs, "requires.os must be a list") == nil {
+		t.Errorf("requires.os null must fail: %v", fs)
 	}
 	for _, c := range []struct {
 		old, new, want string

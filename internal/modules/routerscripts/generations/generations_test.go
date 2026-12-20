@@ -250,10 +250,21 @@ func TestFetchURLLifecycleServeAndConcurrency(t *testing.T) {
 	sitetest.ExpectCode(t, fetch(h, "GET", tok1, ""), 404)
 	u1, fev := urlRows()[0], h.Events("routerscript.fetched")
 	_, _, live1, _ := h.Mod.Generations.Live(bg, gid)
+	sitetest.Must(t, h.App.Notify.AddChannel(rscriptstest.StubChannel{}))
+	allEv := h.Events("")
+	sitetest.Must(t, h.App.DB.Write(bg, func(tx *sqlx.Tx) error {
+		for _, e := range allEv {
+			if err := h.App.Notify.Subscriber().Handle(bg, tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 	check(t, res.Code == 200 && res.Body.String() == h.Login.MustGet("/router-scripts/generations/1/download") &&
 		res.Header().Get("Content-Disposition") == `attachment; filename="fresh-router-Parents-v1.rsc"` && res.Header().Get("Cache-Control") == "no-store" && res.Header().Get("Set-Cookie") == "" &&
 		u1.State == "used" && u1.Token == nil && u1.Lookup == nil && !live1 && len(fev) == 1 && fev[0].Actor == "system" && fev[0].Subject == generations.Subject(gid) &&
 		strings.Contains(log.String(), "/f/•••") && !strings.Contains(log.String(), tok1) &&
+		h.Count(`SELECT count(*) FROM notifications WHERE event_id = ?`, fev[0].ID) == 1 && h.Count(`SELECT count(*) FROM notifications WHERE instr(message, ?) > 0`, tok1) == 0 &&
 		h.Count(`SELECT count(*) FROM events WHERE instr(payload, ?) > 0`, tok1)+h.Count(`SELECT count(*) FROM jobs WHERE instr(coalesce(payload,''), ?) > 0`, tok1) == 0, "serve/log")
 	_, tokLong := createURL(t, h, gid)
 	sitetest.ExpectCode(t, fetch(h, "GET", tokLong, strings.Repeat("ж", 300)), 200)
@@ -285,12 +296,15 @@ func TestFetchURLLifecycleServeAndConcurrency(t *testing.T) {
 	expRow := postScan[len(postScan)-1]
 	check(t, expRow.State == "expired" && expRow.Token == nil && expRow.Lookup == nil, "expired token erased")
 	sitetest.Must(t, h.Mod.Scripts.Archive(bg, 1, true, "admin"))
-	createURL(t, h, gid)
+	uOld, _ := createURL(t, h, gid)
 	h.Advance(time.Hour + time.Minute)
 	_, _, live, _ := h.Mod.Generations.Live(bg, gid)
 	createURL(t, h, gid)
-	ev, types, sch := h.Events("routerscript.fetch_url_created"), h.Mod.JobTypes(), h.Mod.Schedules()
-	check(t, !live && ev[len(ev)-1].Payload["replaced"] == false && len(types) == 2 && types[0].Name == generations.JobFetchURLs && types[0].Quiet && len(sch) == 2 && sch[0].Every == 5*time.Minute, "post-expire/jobs")
+	rows, exp, ev, types, sch := urlRows(), h.Events("routerscript.fetch_url_expired"), h.Events("routerscript.fetch_url_created"), h.Mod.JobTypes(), h.Mod.Schedules()
+	oldR, newR := rows[len(rows)-2], rows[len(rows)-1]
+	check(t, !live && oldR.State == "expired" && oldR.Token == nil && oldR.Lookup == nil && newR.State == "waiting" &&
+		len(exp) == 2 && exp[1].Subject == generations.Subject(gid) && exp[1].Payload["expired"] == uOld.ExpiresAt.UTC().Format(db.TimeLayout) &&
+		ev[len(ev)-1].Payload["replaced"] == false && len(types) == 2 && types[0].Name == generations.JobFetchURLs && types[0].Quiet && len(sch) == 2 && sch[0].Every == 5*time.Minute, "post-expire/jobs")
 }
 
 func TestOwnershipHandoverAndRouterSetUpEndToEnd(t *testing.T) {

@@ -13,19 +13,11 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/generations"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/params/paramstest"
 	"github.com/tikhonp/proxier/internal/modules/routerscripts/rscriptstest"
-	"github.com/tikhonp/proxier/internal/platform/auth"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/notify"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
-
-type stubChannel struct{}
-
-func (stubChannel) Name() string                                       { return "stub" }
-func (stubChannel) Configured(context.Context) (bool, error)           { return true, nil }
-func (stubChannel) Address(auth.Member) string                         { return "addr" }
-func (stubChannel) Send(context.Context, string, notify.Message) error { return nil }
 
 func TestModuleWiringSearchNotificationsAndBoundaries(t *testing.T) {
 	check, h := rscriptstest.Check, rscriptstest.New(t)
@@ -59,7 +51,7 @@ func TestModuleWiringSearchNotificationsAndBoundaries(t *testing.T) {
 	sitetest.Must(t, h.Mod.Scripts.Archive(ctx, id, true, "admin"))
 	check(t, len(rscriptstest.Must(h.Mod.Search(ctx, sitetest.Owner, "zzz", 10))(t)) == 0 && len(rscriptstest.Must(h.Mod.Search(ctx, sitetest.Owner, "fresh", 10))(t)) == 0, "empty/archived search")
 	sitetest.MustContain(t, h.Login.MustGet("/activity?subject=router_script:1"), `href="/router-scripts/1"`)
-	sitetest.Must(t, app.Notify.AddChannel(stubChannel{}))
+	sitetest.Must(t, app.Notify.AddChannel(rscriptstest.StubChannel{}))
 	gid := h.Generate(h.Script("annotated", paramstest.Annotated()), "Dacha", func(f *generations.Form) { f.Router.Mode, f.Link.Mode = generations.RouterNone, generations.LinkType })
 	for _, c := range []struct {
 		lang            i18n.Lang

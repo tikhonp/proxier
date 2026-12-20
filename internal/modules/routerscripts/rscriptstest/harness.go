@@ -26,8 +26,10 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/substest"
 	"github.com/tikhonp/proxier/internal/platform"
 	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/auth"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/module"
+	"github.com/tikhonp/proxier/internal/platform/notify"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
@@ -39,6 +41,13 @@ var (
 	fakeSubs   = []subscriptions.IssuerSubscription{{ID: 1, Name: "Family", Servers: 3}, {ID: 2, Name: "Me", Servers: 4}}
 	fakeLists  = []routing.RegistrarList{{ID: 1, Name: "Main", Default: true}, {ID: 2, Name: "Kids"}}
 )
+
+type StubChannel struct{}
+
+func (StubChannel) Name() string                                       { return "stub" }
+func (StubChannel) Configured(context.Context) (bool, error)           { return true, nil }
+func (StubChannel) Address(auth.Member) string                         { return "addr" }
+func (StubChannel) Send(context.Context, string, notify.Message) error { return nil }
 
 func Must[T any](v T, err error) func(*testing.T) T {
 	return func(t *testing.T) T { t.Helper(); sitetest.Must(t, err); return v }

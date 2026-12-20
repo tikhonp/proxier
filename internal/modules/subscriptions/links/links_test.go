@@ -618,6 +618,7 @@ func TestDetectFetchLifecycleAndBrowserPage(t *testing.T) {
 	h.Now = time.Date(2026, 12, 1, 23, 59, 59, 0, msk)
 	ui := rawHdr(get("/s/"+token), "subscription-userinfo")
 	chk(t, len(ui) == 1 && ui[0] == "upload=0; download=0; total=0; expire=1796158799", "userinfo")
+	mustServe(t, h, token, "🇳🇱 Netherlands 1", "🇩🇪 Germany 1")
 	h.Now = time.Date(2026, 12, 2, 0, 0, 0, 0, msk)
 	mustStub(t, h, token, "⏳ Expired on 1 Dec 2026 · @example_admin")
 	h.EditLink(id, func(e *links.Edit) { e.Lang = "ru" })

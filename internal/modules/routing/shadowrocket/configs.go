@@ -135,7 +135,11 @@ func getConfig(ctx context.Context, q sqlx.QueryerContext, id int64, scope acces
 	return store.Get[configRow](ctx, q, ErrNotFound, configSelect+` WHERE c.id = ? AND ? IN (0, c.owner_id)`, id, scope)
 }
 func getVersionRow(ctx context.Context, q sqlx.QueryerContext, configID int64, number int) (versionRow, error) {
-	return db.Get[versionRow](ctx, q, `SELECT number, content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? AND (? = 0 OR number = ?) ORDER BY number DESC LIMIT 1`, configID, number, number)
+	const cols = `SELECT number, content, note, created_at FROM routing_shadowrocket_versions WHERE config_id = ? `
+	if number == 0 {
+		return db.Get[versionRow](ctx, q, cols+`ORDER BY number DESC LIMIT 1`, configID)
+	}
+	return db.Get[versionRow](ctx, q, cols+`AND number = ?`, configID, number)
 }
 func insertVersion(w *store.Tx, configID int64, number int, content, note string, at db.Time) {
 	w.Exec(`INSERT INTO routing_shadowrocket_versions (config_id, number, content, note, created_at) VALUES (?, ?, ?, ?, ?)`, configID, number, content, note, at)

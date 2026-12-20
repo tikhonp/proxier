@@ -183,15 +183,25 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 }
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
 	spec, ok := map[string][2]string{"subscription": {"subs_subscriptions", "/subscriptions/"}, "link": {"subs_links", "/links/"}}[typ]
-	out := map[string]ui.SubjectRef{}
+	var parsed []int64
 	for _, id := range ids {
 		if n, err := strconv.ParseInt(id, 10, 64); ok && err == nil {
-			if name, found, err := db.GetOpt[string](ctx, m.deps.DB.R, `SELECT name FROM `+spec[0]+` WHERE id = ?`, n); err == nil && found {
-				out[id] = ui.SubjectRef{Label: name, Href: spec[1] + id}
-			}
+			parsed = append(parsed, n)
 		}
 	}
-	return out, nil
+	out := map[string]ui.SubjectRef{}
+	if len(parsed) == 0 {
+		return out, nil
+	}
+	rows, err := db.SelectIn[struct {
+		ID   int64  `db:"id"`
+		Name string `db:"name"`
+	}](ctx, m.deps.DB.R, `SELECT id, name FROM `+spec[0]+` WHERE id IN (?)`, parsed)
+	for _, r := range rows {
+		id := strconv.FormatInt(r.ID, 10)
+		out[id] = ui.SubjectRef{Label: r.Name, Href: spec[1] + id}
+	}
+	return out, err
 }
 func (m *Module) RenderNotification(ctx context.Context, e events.Event, loc *i18n.Localizer) (notify.Message, bool, error) {
 	id, ok := e.Subject.Int64()

@@ -589,8 +589,8 @@ func mergePayload(fn func(json.RawMessage, json.RawMessage) (json.RawMessage, er
 }
 
 func (r jobRow) job() Job {
-	j := r.Job
-	j.Subject, j.RawPayload, j.Payload = events.Subject{Type: r.SubjectType, ID: r.SubjectID}, json.RawMessage(r.PayloadText), json.RawMessage(r.PayloadText)
+	j, p := r.Job, json.RawMessage(r.PayloadText)
+	j.Subject, j.RawPayload, j.Payload = events.Subject{Type: r.SubjectType, ID: r.SubjectID}, p, p
 	return j
 }
 func getRow(ctx context.Context, q sqlx.QueryerContext, id int64) (jobRow, error) {
@@ -1227,7 +1227,8 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 	}
 	cctx, cfn := context.WithCancel(context.Background())
 	defer cfn()
-	run := &Run{s: s, info: row.job().Info, payload: []byte(row.PayloadText), cancelCtx: cctx, cancelFn: cfn, log: &Logger{s: s, jobID: id, kick: make(chan struct{}, 1)}}
+	info := row.job().Info
+	run := &Run{s: s, info: info, payload: info.RawPayload, cancelCtx: cctx, cancelFn: cfn, log: &Logger{s: s, jobID: id, kick: make(chan struct{}, 1)}}
 	if run.secrets, err = s.openSecrets(id, row.Secrets); err != nil {
 		s.log.Error("jobs: open secrets", "id", id, "error", err)
 		run.secrets = map[string]string{}

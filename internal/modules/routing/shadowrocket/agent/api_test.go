@@ -147,6 +147,9 @@ func TestOpenSessionAndWiring(t *testing.T) {
 	e.Check(errors.Is(ag.Revoke(bg, other, second.SessionID, "admin"), agent.ErrNotFound), "revoke other")
 	sitetest.Must(t, ag.Revoke(bg, e.ID, second.SessionID, events.MemberActor(1)))
 	sitetest.ExpectCode(t, e.do("GET", "/base", second.Token, "", ""), http.StatusUnauthorized)
+	e.Check(errors.Is(ag.Revoke(bg, e.ID, second.SessionID, "admin"), agent.ErrNotOpen), "revoke twice")
+	closed = e.Events("routing.shadowrocket_agent_session_closed")
+	e.Check(len(closed) == 2 && closed[1].Payload["reason"] == "revoked" && closed[1].Actor == events.MemberActor(1), "revoked: %+v", closed)
 
 	third := e.open(agent.Open{For: 30 * time.Minute})
 	e.Advance(31 * time.Minute)
@@ -251,13 +254,16 @@ func TestAgentReadCheckSaveAndRefusals(t *testing.T) {
 		Check   checkJSON `json:"check"`
 	}
 	e.decode(rec, &ans)
-	e.Check(ans.Version == 2 && ans.ETag == `"2"` && ans.Changed && ans.Check.OK && e.current().Note == "allow example.org", "save: %+v", ans)
+	v := e.current()
+	ev := e.Events("routing.shadowrocket_updated")
+	e.Check(ans.Version == 2 && ans.ETag == `"2"` && rec.Header().Get("ETag") == `"2"` && ans.Changed && ans.Check.OK &&
+		v.Number == 2 && v.Content == strings.Replace(base, "FINAL,DIRECT", "DOMAIN-SUFFIX,example.org,DIRECT\nFINAL,DIRECT", 1) && v.Note == "allow example.org", "save: %+v %+v", ans, v)
+	e.Check(len(ev) == 1 && ev[0].Actor == events.AgentActor(op.SessionID) && ev[0].Payload["changes"] == "base" && ev[0].Payload["version"] == 2.0, "updated: %+v", ev)
 	out, _ := e.Mod.Shadowrocket.Output(bg, e.ID, access.All)
 	sitetest.MustContain(t, string(out), "DOMAIN-SUFFIX,example.org,DIRECT", "pw-home-1")
 
-	evBefore := len(e.Events("routing.shadowrocket_updated"))
 	e.decode(e.do("PUT", "/base", op.Token, `"2"`, edited), &ans)
-	e.Check(!ans.Changed && ans.Version == 2 && len(e.Events("routing.shadowrocket_updated")) == evBefore, "unchanged save: %+v", ans)
+	e.Check(!ans.Changed && ans.Version == 2 && len(e.Events("routing.shadowrocket_updated")) == len(ev), "unchanged save: %+v", ans)
 	sitetest.ExpectCode(t, e.do("PUT", "/base", op.Token, `"2"`, strings.Replace(edited, "example.org", "example.net", 1)), http.StatusOK)
 	sess, err := e.Mod.ShadowrocketAgent.Current(bg, e.ID)
 	e.Check(e.current().Note == "saved by an agent" && err == nil && sess.Saves == 2, "note=%q saves=%d %v", e.current().Note, sess.Saves, err)

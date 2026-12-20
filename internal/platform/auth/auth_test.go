@@ -243,10 +243,11 @@ func TestSignInLockoutSessionsAndPasswords(t *testing.T) {
 		e.must(e.s.ChangePassword(e.ctx, laptop.Session, goodPassword, "a brand new password"))
 		e.wantErr(e.authErr(phone.Session.Token, "2.2.2.2"), auth.ErrNoSession)
 		e.must(e.authErr(laptop.Session.Token, "1.1.1.1"))
+		e.check(e.events("auth.password_changed") == 1 && strings.Contains(e.lastPayload("auth.password_changed"), `"via":"ui"`), "password_changed")
 
 		e.advance(time.Second)
 		e.failN("1.1.1.1", 5)
-		e.check(must1(e.s.ResetPassword(e.ctx, 1, goodPassword))(t) == 1, "reset count")
+		e.check(must1(e.s.ResetPassword(e.ctx, 1, goodPassword))(t) == 1 && e.events("auth.password_changed") == 2 && strings.Contains(e.lastPayload("auth.password_changed"), `"via":"cli"`), "reset count/event")
 		e.wantErr(e.authErr(laptop.Session.Token, "1.1.1.1"), auth.ErrNoSession)
 		var le *auth.LockedError
 		e.check(errors.As(e.signInErr("admin", goodPassword, "1.1.1.1"), &le), "lockout lost")
@@ -399,12 +400,13 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		tampered[5] ^= 1
 		e.check(strings.HasPrefix(setup.URI, "otpauth://totp/Proxier:admin?") && strings.Contains(setup.URI, "secret="+setup.Secret) &&
 			errors.Is(e.s.EnableTOTP(e.ctx, s1, setup.Token, "000000"), auth.ErrWrongCode) &&
-			e.s.EnableTOTP(e.ctx, auth.Session{ID: 2, MemberID: 1}, setup.Token, code) != nil && e.s.EnableTOTP(e.ctx, s1, string(tampered), code) != nil, "setup checks")
+			e.s.EnableTOTP(e.ctx, auth.Session{ID: 2, MemberID: 1}, setup.Token, code) != nil && e.s.EnableTOTP(e.ctx, s1, string(tampered), code) != nil &&
+			!must1(e.s.TOTPEnabled(e.ctx, 1))(t) && e.events("auth.totp_enabled") == 0, "setup checks")
 		e.must(e.s.EnableTOTP(e.ctx, s1, setup.Token, code))
 		var stored []byte
 		_ = e.db.R.GetContext(e.ctx, &stored, `SELECT secret FROM totp`)
 		raw, _ := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(setup.Secret)
-		e.check(!bytes.Contains(stored, raw), "secret stored plaintext")
+		e.check(must1(e.s.TOTPEnabled(e.ctx, 1))(t) && e.events("auth.totp_enabled") == 1 && !bytes.Contains(stored, raw), "totp enabled/sealed")
 		e.wantErr(errOf(e.s.BeginTOTP(e.ctx, s1, goodPassword)), auth.ErrTOTPOn)
 		e.wantErr(e.s.DisableTOTP(e.ctx, 1, "wrong password!!"), auth.ErrWrongCredentials)
 		e.must(e.s.DisableTOTP(e.ctx, 1, goodPassword))
@@ -438,7 +440,7 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		_ = e2.st.Set(e2.ctx, "admin", "security", map[string]string{"security.lockout_failures": "20"})
 		p = e2.pending("3.3.3.3")
 		for range auth.MaxCodeTries {
-			_ = e2.codeErr(p, "000000", "3.3.3.3")
+			e2.wantErr(e2.codeErr(p, "000000", "3.3.3.3"), auth.ErrWrongCode)
 		}
 		e2.wantErr(e2.codeErr(p, auth.CodeAt(secret, e2.now), "3.3.3.3"), auth.ErrSignInExpired)
 		e2.wantErr(e2.codeErr(e2.pending("3.3.3.3"), auth.CodeAt(secret, e2.now), "4.4.4.4"), auth.ErrSignInExpired)

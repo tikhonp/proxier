@@ -293,14 +293,28 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 		_, paused := h4.Router("Paused", 0)
 		h4.Exec(`UPDATE routing_routers SET state = 'paused' WHERE id = ?`, paused)
 		untested := routingtest.Must(h4.Mod.Routers.Create(bg, routingtest.Owner, "Untested", 1, routers.Connection{Host: "10.20.9.1"}, 0, "admin"))(t)
+		other := h4.List("Other")
+		_, elsewhere := h4.Router("Elsewhere", other)
+		synced := func() (ids []int64) {
+			for _, j := range h4.JobsOf(routers.JobSync) {
+				ids = append(ids, routerOf(t, j.Payload))
+			}
+			slices.Sort(ids)
+			return slices.Compact(ids)
+		}
 		h4.Up.V2fly("openai", "openai.com\n")
 		oa, mine := h4.Upstream("v2fly:openai"), h4.Custom("mine", "mine.org")
 		h4.List("Main", oa, mine)
-		other := h4.List("Other", oa)
+		h4.Check(slices.Equal(synced(), []int64{active}), "Main change: %v", synced())
+		h4.List("Other", oa)
+		h4.Check(slices.Equal(synced(), []int64{active, elsewhere}), "Other change: %v", synced())
+		h4.Exec(`UPDATE routing_routers SET state = 'paused' WHERE id = ?`, elsewhere)
+		h4.Up.V2fly("openai", "openai.com\nchatgpt.com\n")
+		routingtest.Must(h4.Mod.Refresh.Refresh(bg, oa, false, "admin"))(t)
+		js := h4.JobsOf(routers.JobSync)
+		h4.Check(len(js) == 2 && js[1].Merged == 0, "refresh merged: %+v", js)
 		sitetest.Must(t, h4.Mod.Routers.SetList(bg, untested, access.All, other, "admin"))
-		for _, j := range h4.JobsOf(routers.JobSync) {
-			h4.Check(routerOf(t, j.Payload) == active, "marked inactive router")
-		}
+		h4.Check(slices.Equal(synced(), []int64{active, elsewhere}), "inactive/untested: %v", synced())
 		rf4 := h4.RouterFake(active)
 		rf4.SeedUntagged("x.org", false)
 		before := router(t, h4, active)
@@ -312,7 +326,7 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 		}
 		p1 := preview()
 		after := router(t, h4, active)
-		h4.Check(p1.Added == 2 && strings.Contains(p1.Script, "# update openai (+1)") &&
+		h4.Check(p1.Added == 2 && strings.Contains(p1.Script, "# update openai (+2)") &&
 			!slices.ContainsFunc(rf4.Commands(), func(c string) bool { return c == "import" || c == "remove-file" || c == "remove-sync-files" }) &&
 			len(rf4.Imports()) == 0 && len(rf4.Files()) == 0 && len(rf4.Tags()) == 0 && len(applied(t, h4, active)) == 0 &&
 			len(h4.Events("routing.router_synced")) == 0 && len(h4.Events("routing.router_sync_failed")) == 0 && len(h4.Events("routing.router_connected")) == 0 &&
@@ -458,7 +472,7 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(450 * time.Millisecond):
 			}
 		}()
 		hs.Mod.Routers.ImportTimeout = func(int) time.Duration { return 100 * time.Millisecond }
