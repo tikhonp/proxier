@@ -630,7 +630,11 @@ func (s *System) List(ctx context.Context, f Filter) ([]Job, error) {
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	rows, err := db.Select[jobRow](ctx, s.d.R, q+" ORDER BY id DESC LIMIT ?", append(args, cmp.Or(f.Limit, 50))...)
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := db.Select[jobRow](ctx, s.d.R, q+" ORDER BY id DESC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list: %w", err)
 	}
@@ -737,7 +741,7 @@ func (s *System) next(ctx context.Context, c Schedule, now time.Time) time.Time 
 	l := now.In(loc)
 	t := time.Date(l.Year(), l.Month(), l.Day(), tt.Hour(), tt.Minute(), 0, 0, loc)
 	if !t.After(now) {
-		t = t.AddDate(0, 0, 1)
+		t = time.Date(l.Year(), l.Month(), l.Day()+1, tt.Hour(), tt.Minute(), 0, 0, loc)
 	}
 	return t.Add(s.jitter(c.Jitter))
 }
@@ -846,9 +850,16 @@ func (s *System) PlatformTypes() ([]Type, []Schedule) {
 				if err != nil {
 					return err
 				}
-				t := time.NewTicker(time.Duration(cmp.Or(p.IntervalMS, 1000)) * time.Millisecond)
+				interval, n := p.IntervalMS, p.Seconds
+				if interval <= 0 {
+					interval = 1000
+				}
+				if n <= 0 {
+					n = 60
+				}
+				t := time.NewTicker(time.Duration(interval) * time.Millisecond)
 				defer t.Stop()
-				for i, n := 1, cmp.Or(p.Seconds, 60); i <= n; i++ {
+				for i := 1; i <= n; i++ {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()

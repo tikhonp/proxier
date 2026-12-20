@@ -231,6 +231,10 @@ func TestLinkListFiltersNewFormAndDetail(t *testing.T) {
 	checkPage(t, h.Login, "/links?alerts=1", []string{">Sam<", `aria-pressed="true"`, `name="alerts" value="1"`}, []string{">Mom<"})
 	must(t, h.Mod.Links.SetAlertLimits(t.Context(), soon, access.All, 0, 0, true, "admin"))
 	no(t, h.Login.MustGet("/links"), "looks shared", "with an alert")
+	h.Shared(dad, 11)
+	h.DeleteLink(dad)
+	no(t, h.Login.MustGet("/links"), "with an alert")
+	checkPage(t, h.Login, "/links?state=deleted&alerts=1", []string{">Dad<", "looks shared"}, []string{">Old phone<"})
 
 	h2 := substest.New(t)
 	g2, p2, r2 := h2.Login.MustGet, h2.Login.MustPost, h2.Login.MustRedirect

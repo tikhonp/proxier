@@ -25,15 +25,14 @@ func TestMaskAndUnmask(t *testing.T) {
 	plain := "# PARAMETERS\n:local a \"b\"\n# END PARAMETERS\n"
 	g1, e1 := unmask(strings.Replace(masked, `:local lanNet "10.20.1"`, `:local lanNet "10.231.1"`, 1), secretScript)
 	g2, e2 := unmask(strings.Replace(masked, `:local pass "MASKED-BY-PROXIER"`, `:local pass "new-one"`, 1), secretScript)
-	g3, e3 := unmask(strings.Replace(masked, "# admin password\n# @secret\n", "# admin password\n", 1), secretScript)
 	check(maskBody(plain) == plain && e1 == nil && g1 == strings.Replace(secretScript, "10.20.1", "10.231.1", 1) &&
-		e2 == nil && strings.Contains(g2, `:local pass "new-one"`) && strings.Contains(g2, "tok123") &&
-		e3 == nil && strings.Contains(g3, `:local pass "hunter 2!"`), "mask/unmask")
+		e2 == nil && strings.Contains(g2, `:local pass "new-one"`) && strings.Contains(g2, "tok123"), "mask/unmask")
 	for name, body := range map[string]string{
-		"renamed":       strings.Replace(masked, ":local pass ", ":local password ", 1),
-		"not a secret":  strings.Replace(masked, `:local lanNet "10.20.1"`, `:local lanNet "MASKED-BY-PROXIER"`, 1),
-		"quotes gone":   strings.Replace(masked, `:local pass "MASKED-BY-PROXIER"`, `:local pass MASKED-BY-PROXIER`, 1),
-		"new parameter": strings.Replace(masked, "# END PARAMETERS", ":local extra MASKED-BY-PROXIER\n# END PARAMETERS", 1),
+		"renamed":            strings.Replace(masked, ":local pass ", ":local password ", 1),
+		"not a secret":       strings.Replace(masked, `:local lanNet "10.20.1"`, `:local lanNet "MASKED-BY-PROXIER"`, 1),
+		"annotation dropped": strings.Replace(masked, "# admin password\n# @secret\n", "# admin password\n", 1),
+		"quotes gone":        strings.Replace(masked, `:local pass "MASKED-BY-PROXIER"`, `:local pass MASKED-BY-PROXIER`, 1),
+		"new parameter":      strings.Replace(masked, "# END PARAMETERS", ":local extra MASKED-BY-PROXIER\n# END PARAMETERS", 1),
 	} {
 		_, err := unmask(body, secretScript)
 		check(errors.Is(err, ErrMaskLeft), name)

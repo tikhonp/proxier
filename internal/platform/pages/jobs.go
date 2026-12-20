@@ -509,8 +509,10 @@ func (h *handler) activityPage(c *echo.Context) error {
 		args := i18n.PlainArgs(e.Payload)
 		args["subject"], args["actor"] = sentinel, row.Actor
 		key := "event." + e.Type
-		if t, ok := h.Events.Lookup(e.Type); ok && t.Variant != nil && loc.Has(key+"."+t.Variant(e.Payload)) {
-			key += "." + t.Variant(e.Payload)
+		if t, ok := h.Events.Lookup(e.Type); ok && t.Variant != nil {
+			if v := t.Variant(e.Payload); v != "" && loc.Has(key+"."+v) {
+				key += "." + v
+			}
 		}
 		text := pick(loc.Has(key), loc.T(key, args), e.Type)
 		switch pre, post, ok := strings.Cut(text, sentinel); {

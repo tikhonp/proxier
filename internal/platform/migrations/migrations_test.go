@@ -23,6 +23,12 @@ func openMig(t *testing.T) mig           { t.Helper(); return mig{t, dbtest.Open
 func (m mig) ok(q string, a ...any)      { m.t.Helper(); dbtest.MustExec(m.t, m.d, q, a...) }
 func (m mig) fail(w, q string, a ...any) { m.t.Helper(); dbtest.MustFail(m.t, m.d, w, q, a...) }
 func (m mig) down(v int)                 { m.t.Helper(); dbtest.DownTo(m.t, m.d, dbtest.Platform, v) }
+func (m mig) stepDown() {
+	m.t.Helper()
+	if err := db.MigrateDown(context.Background(), m.d, dbtest.Discard, dbtest.Platform); err != nil {
+		m.t.Fatalf("down: %v", err)
+	}
+}
 func (m mig) fails(q string, cs map[string][]any) {
 	m.t.Helper()
 	for what, a := range cs {
@@ -179,6 +185,8 @@ func TestUpgradeAndDowngradeDataPreservation(t *testing.T) {
 		m := openMig(t)
 		m.down(7)
 		m.ok(member, "alex", "ru", now, now)
+		m.ok(member, "gone", "en", now, now)
+		m.ok(`DELETE FROM members WHERE username = 'gone'`)
 		m.ok(`INSERT INTO sessions (token_hash, member_id, created_at, last_seen_at, expires_at, created_ip, last_ip) VALUES (x'aa', 1, ?, ?, ?, 'ip', 'ip')`, now, now, now)
 		m.ok(`INSERT INTO events (time, module, type, subject_type, subject_id, actor) VALUES (?, 'platform', 'admin.created', 'member', '1', 'cli'), (?, 'platform', 'admin.language_changed', 'member', '1', 'admin')`, now, now)
 		m.ok(`INSERT INTO settings (key, value, updated_at) VALUES ('telegram.chat_id', '-1001', ?), ('telegram.chat_title', 'Home', ?), ('telegram.bot_username', 'bot', ?)`, now, now, now)
@@ -194,14 +202,34 @@ func TestUpgradeAndDowngradeDataPreservation(t *testing.T) {
 			`SELECT count(*) FROM notifications WHERE id = 40 AND member_id = 1`:                                        1,
 			`SELECT count(*) FROM sqlite_master WHERE instr(sql, '_new') > 0 OR instr(sql, '_old') > 0`:                 0,
 		})
-		m.ok(`INSERT INTO notifications (event_id, channel, member_id, lang, message, state, created_at) VALUES (9, 'telegram', 1, 'en', '{}', 'queued', ?)`, now)
-		m.counts(map[string]int{`SELECT max(id) FROM notifications`: 42})
-		m.down(9)
+		m.ok(member, "anna", "en", now, now)
+		m.ok(`UPDATE members SET telegram_chat_id = '77', telegram_chat_title = 'Other' WHERE id = 3`)
+		m.ok(`INSERT INTO notification_rules (member_id, event_type, enabled, updated_at) VALUES (3, 'auth.locked', 1, ?)`, now)
+		m.ok(`INSERT INTO notifications (event_id, channel, member_id, lang, message, state, created_at) VALUES (9, 'telegram', 1, 'en', '{}', 'queued', ?), (9, 'telegram', 3, 'en', '{}', 'queued', ?)`, now, now)
+		m.counts(map[string]int{`SELECT id FROM members WHERE username = 'anna'`: 3, `SELECT max(id) FROM notifications`: 43})
+		m.stepDown()
 		m.fail("telegram_chats dropped", `SELECT 1 FROM telegram_chats`)
-		m.down(8)
-		m.counts(map[string]int{`SELECT count(*) FROM settings WHERE key = 'telegram.chat_id' AND value = '-1001'`: 1, `SELECT count(*) FROM pragma_table_info('members') WHERE name LIKE 'telegram_%'`: 0})
-		m.down(7)
-		m.counts(map[string]int{`SELECT count(*) FROM events WHERE type = 'admin.created'`: 1, `SELECT count(*) FROM events WHERE type = 'admin.language_changed'`: 1})
+		m.stepDown()
+		m.counts(map[string]int{
+			`SELECT count(*) FROM settings WHERE key = 'telegram.chat_id' AND value = '-1001'`:         1,
+			`SELECT count(*) FROM settings WHERE key = 'telegram.chat_title' AND value = 'Home'`:       1,
+			`SELECT count(*) FROM notification_rules`:                                                  2,
+			`SELECT count(*) FROM notification_rules WHERE event_type = 'auth.locked' AND enabled = 0`: 1,
+			`SELECT count(*) FROM notifications`:                                                       2,
+			`SELECT count(*) FROM pragma_table_info('members') WHERE name LIKE 'telegram_%'`:           0,
+		})
+		m.ok(`DELETE FROM members WHERE id = 1`)
+		m.counts(map[string]int{`SELECT count(*) FROM sessions`: 0, `SELECT count(*) FROM member_access`: 0})
+		m.ok(member, "keep", "en", now, now)
+		m.ok(`UPDATE members SET removed_at = ?, removed_by = 'member:4' WHERE id = 3`, now)
+		m.ok(`INSERT INTO sessions (token_hash, member_id, created_at, last_seen_at, expires_at, created_ip, last_ip, ended_at, end_reason) VALUES (x'bb', 3, ?, ?, ?, 'ip', 'ip', ?, 'member_removed')`, now, now, now, now)
+		m.ok(`INSERT INTO members (username, language, webauthn_user_id, created_at, created_by) VALUES ('pending', 'en', randomblob(32), ?, 'member:4')`, now)
+		m.ok(`INSERT INTO events (time, module, type, subject_type, subject_id, actor) VALUES (?, 'platform', 'member.added', 'member', '4', 'member:4')`, now)
+		m.stepDown()
+		m.counts(map[string]int{
+			`SELECT count(*) FROM members`: 1, `SELECT count(*) FROM members WHERE username = 'keep'`: 1, `SELECT count(*) FROM sessions`: 0,
+			`SELECT count(*) FROM events WHERE type = 'admin.created'`: 1, `SELECT count(*) FROM events WHERE type = 'admin.language_changed'`: 1,
+		})
 		m.up()
 	})
 }

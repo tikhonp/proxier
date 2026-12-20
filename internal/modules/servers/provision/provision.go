@@ -266,23 +266,29 @@ func ToRemoteFiles(in []render.RenderedFile) []remote.File {
 	return out
 }
 
-func LoadServerState(ctx context.Context, q sqlx.QueryerContext, v *vault.Vault, serverID int64) (st ServerState, err error) {
-	if st.Server, err = store.GetServer(ctx, q, serverID); err != nil {
-		return st, err
-	}
-	extra, err := store.ServerAddresses(ctx, q, st.Server.ID)
+func LoadServerState(ctx context.Context, q sqlx.QueryerContext, v *vault.Vault, srv store.Server) (st ServerState, err error) {
+	st.Server = srv
+	extra, err := store.ServerAddresses(ctx, q, srv.ID)
 	if err != nil {
 		return st, err
 	}
-	st.Addrs, st.Public = RenderAddresses(st.Server, extra), store.ParseParams(st.Server.Params)
-	if st.Secret, err = sealed.OpenParams(v, st.Server.ID, st.Server.ParamsSecret); err != nil {
+	st.Addrs, st.Public = RenderAddresses(srv, extra), store.ParseParams(srv.Params)
+	if st.Secret, err = sealed.OpenParams(v, srv.ID, srv.ParamsSecret); err != nil {
 		return st, err
 	}
-	if st.GenRows, err = store.GeneratedValues(ctx, q, st.Server.ID); err != nil {
+	if st.GenRows, err = store.GeneratedValues(ctx, q, srv.ID); err != nil {
 		return st, err
 	}
-	st.Gen, err = sealed.OpenGenerated(v, st.Server.ID, st.GenRows)
+	st.Gen, err = sealed.OpenGenerated(v, srv.ID, st.GenRows)
 	return st, err
+}
+
+func (s *Service) loadServerState(ctx context.Context, serverID int64) (ServerState, error) {
+	srv, err := store.GetServer(ctx, s.DB.R, serverID)
+	if err != nil {
+		return ServerState{}, err
+	}
+	return LoadServerState(ctx, s.DB.R, s.Vault, srv)
 }
 
 func OpenEndpoints(ctx context.Context, q sqlx.QueryerContext, v *vault.Vault, serverID int64) ([]endpoint.Endpoint, error) {
@@ -909,7 +915,7 @@ func (s *Service) load(ctx context.Context, r *jobs.Run) (*data, error) {
 	if err := r.Payload(&d.Payload); err != nil {
 		return nil, err
 	}
-	st, err := LoadServerState(ctx, s.DB.R, s.Vault, d.Payload.ServerID)
+	st, err := s.loadServerState(ctx, d.Payload.ServerID)
 	if err != nil {
 		return nil, fmt.Errorf("load server %d: %w", d.Payload.ServerID, err)
 	}
@@ -1235,7 +1241,7 @@ func (s *Service) ActivateAnyway(ctx context.Context, serverID int64, actor stri
 }
 
 func (s *Service) PreviewContext(ctx context.Context, serverID int64, reveal bool) (func(m *manifest.Manifest, slug string) (render.Context, error), error) {
-	st, err := LoadServerState(ctx, s.DB.R, s.Vault, serverID)
+	st, err := s.loadServerState(ctx, serverID)
 	if err != nil {
 		return nil, err
 	}

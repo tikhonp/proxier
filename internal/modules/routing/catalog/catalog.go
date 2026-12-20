@@ -52,7 +52,6 @@ const (
 )
 
 var (
-	Sources      = []string{"v2fly", "iplist:main", "iplist:beta", "iplist:russia"}
 	Subject      = events.Subject{Type: "routing", ID: "catalog"}
 	sha          = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	v2flyName    = regexp.MustCompile(`^[a-z0-9][a-z0-9._!-]{0,62}$`)
@@ -142,8 +141,13 @@ type catalogPayload struct {
 	Failed map[string]bool `json:"failed,omitempty"`
 }
 
-func New(d Deps) *Service           { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
-func portalOf(source string) string { p, _ := strings.CutPrefix(source, "iplist:"); return p }
+func New(d Deps) *Service { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
+func portalOf(source string) string {
+	if p, ok := strings.CutPrefix(source, "iplist:"); ok {
+		return p
+	}
+	return ""
+}
 func (s *Service) sources(ctx context.Context, q sqlx.QueryerContext) ([]sourceRow, error) {
 	return db.Select[sourceRow](ctx, q, `SELECT `+sourceCols+` FROM routing_catalog_sources ORDER BY CASE source WHEN 'v2fly' THEN 0 WHEN 'iplist:main' THEN 1 WHEN 'iplist:beta' THEN 2 ELSE 3 END`)
 }

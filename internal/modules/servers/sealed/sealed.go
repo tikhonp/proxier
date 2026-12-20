@@ -167,10 +167,3 @@ func SealEndpoints(v *vault.Vault, serverID int64, eps []endpoint.Endpoint) []st
 	}
 	return rows
 }
-func EndpointRows(v *vault.Vault, serverID int64, rendered []render.RenderedEndpoint, flag, countryName string, number int) ([]store.EndpointRow, error) {
-	eps, err := Endpoints(rendered, flag, countryName, number)
-	if err != nil {
-		return nil, err
-	}
-	return SealEndpoints(v, serverID, eps), nil
-}

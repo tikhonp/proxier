@@ -302,19 +302,31 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 			h4.Check(routerOf(t, j.Payload) == active, "marked inactive router")
 		}
 		rf4 := h4.RouterFake(active)
+		rf4.SeedUntagged("x.org", false)
+		before := router(t, h4, active)
 		preview := func() routers.Sync {
 			h4.StartJobs()
 			pid := routingtest.Must(h4.Mod.Routers.Preview(bg, active, access.All, "admin"))(t)
 			h4.Settle()
 			return routingtest.Must(h4.Mod.Routers.SyncRecord(bg, active, pid))(t)
 		}
-		h4.Check(preview().Added == 2 && len(rf4.Imports()) == 0, "preview mutated")
+		p1 := preview()
+		after := router(t, h4, active)
+		h4.Check(p1.Added == 2 && strings.Contains(p1.Script, "# update openai (+1)") &&
+			!slices.ContainsFunc(rf4.Commands(), func(c string) bool { return c == "import" || c == "remove-file" || c == "remove-sync-files" }) &&
+			len(rf4.Imports()) == 0 && len(rf4.Files()) == 0 && len(rf4.Tags()) == 0 && len(applied(t, h4, active)) == 0 &&
+			len(h4.Events("routing.router_synced")) == 0 && len(h4.Events("routing.router_sync_failed")) == 0 && len(h4.Events("routing.router_connected")) == 0 &&
+			after.Untagged == before.Untagged && after.ReadAt.Equal(before.ReadAt) && after.LastResult == "", "preview mutated: %+v %+v", p1, after)
+		rf4.Offline(true)
+		pf := preview()
+		rt := router(t, h4, active)
+		h4.Check(pf.State == "failed" && pf.Step == "connect" && strings.Contains(pf.Error, "can't reach the router") &&
+			rt.Failures == 0 && rt.LastResult == "" && len(h4.Events("routing.router_sync_failed")) == 0 && len(h4.Events("job.failed")) == 0, "failed preview: %+v %+v", pf, rt)
+		rf4.Offline(false)
 		h4.SyncNow(active)
 		sitetest.Must(t, h4.Mod.Routers.SetList(bg, active, access.All, other, "admin"))
 		p2 := preview()
 		h4.Check(p2.Removed == 1 && p2.Unchanged == 1 && strings.Contains(p2.Script, `remove [find comment="mine"`), "switch preview")
-		rf4.Offline(true)
-		h4.Check(preview().State == "failed" && router(t, h4, active).Failures == 0, "failed preview counted failure")
 	})
 
 	// Keepalive regression (ADR 0010): direct & behind jump.
@@ -431,7 +443,7 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 
 	t.Run("slow DNS padding", func(t *testing.T) {
 		hs, rs, ids := openaiRouter(t)
-		rs.SlowDNSRead(200 * time.Millisecond)
+		rs.SlowDNSRead(300 * time.Millisecond)
 		rel := rs.Hold(1)
 		done := make(chan struct{})
 		defer close(done)
@@ -446,12 +458,12 @@ func TestRetriesVerifySplitPreviewAndHangs(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(250 * time.Millisecond):
 			}
 		}()
 		hs.Mod.Routers.ImportTimeout = func(int) time.Duration { return 100 * time.Millisecond }
 		st, e := hs.Job(hs.SyncNow(ids))
-		hs.Check(st == "succeeded", "slow read padding: %s %s", st, e)
+		hs.Check(st == "succeeded" && len(hs.Events("routing.router_sync_failed")) == 0 && applied(t, hs, ids)["openai"].Hash == openaiHash, "slow read padding: %s %s", st, e)
 	})
 
 	t.Run("end-jobs and permission warning", func(t *testing.T) {

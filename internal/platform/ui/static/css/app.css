@@ -509,7 +509,7 @@ a.pc-sb { display: inline-flex; align-items: center; text-decoration: none; }
 .colhead.fetch { align-items: end; }
 .row.who .ua { word-break: break-word; }
 .field .pc-inp.num { width: 100px; }
-.row.dashlnk { display: grid; grid-template-columns: minmax(0, 1fr) 130px minmax(0, 1.4fr); gap: 16px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--overlay); text-decoration: none; }
+.row.dashlnk { display: grid; grid-template-columns: minmax(0, 1fr) 130px minmax(0, 1.4fr); gap: 16px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--overlay); text-decoration: none; color: inherit; }
 .row.dashlnk:first-child { border-top: 0; }
 .row.cutoff { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
 .row.cutoff-item { grid-template-columns: 120px minmax(0, 1fr) auto; gap: 4px 12px; }

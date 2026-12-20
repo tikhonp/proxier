@@ -433,7 +433,7 @@ func (s *Service) prepareComputed(ctx context.Context, srv store.Server, t Targe
 			t.Kind = KindUpgrade
 		}
 	}
-	st, err := provision.LoadServerState(ctx, s.DB.R, s.Vault, srv.ID)
+	st, err := provision.LoadServerState(ctx, s.DB.R, s.Vault, srv)
 	if err != nil {
 		return nil, nil, err
 	}

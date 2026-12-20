@@ -689,6 +689,9 @@ func (s *Service) ArchivedCount(ctx context.Context) (int, error) {
 	return db.Count(ctx, s.d.R, `SELECT count(*) FROM servers_templates WHERE archived_at IS NOT NULL`)
 }
 func (s *Service) Get(ctx context.Context, id int64) (Info, error) {
+	if id <= 0 {
+		return Info{}, ErrNotFound
+	}
 	infos, err := s.loadInfos(ctx, id)
 	if err != nil || len(infos) == 0 {
 		return Info{}, cmp.Or(err, ErrNotFound)

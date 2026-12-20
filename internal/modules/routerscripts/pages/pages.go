@@ -759,13 +759,17 @@ func (h *handler) genView(ctx context.Context, v generations.View, showErrs bool
 		lbl, ok := strings.CutPrefix(k, "param.")
 		gv.Problems = append(gv.Problems, pick(ok, lbl, gt("field."+strings.ReplaceAll(k, ".", "_")))+": "+msg)
 	}
+	changed := make(map[string]bool, len(v.Plan.Changed))
+	for _, c := range v.Plan.Changed {
+		changed[c] = true
+	}
 	for _, g := range v.Parsed.Groups {
 		for i, it := range g.Items {
 			if it.Param == nil {
 				continue
 			}
 			p := *it.Param
-			fd := genField{P: p, Desc: pick(i == 0 && g.Heading != "", "", it.Description()), Lock: v.Locked[p.Name], Changed: slices.Contains(v.Plan.Changed, p.Name), Err: gv.Errs["param."+p.Name]}
+			fd := genField{P: p, Desc: pick(i == 0 && g.Heading != "", "", it.Description()), Lock: v.Locked[p.Name], Changed: changed[p.Name], Err: gv.Errs["param."+p.Name]}
 			switch p.Annotations.Fill {
 			case params.FillLink:
 				gv.SecretNote, fd.Lockable = "generations.sum.secret", h.Generations.HasLinks() && v.HasLinkParam

@@ -244,6 +244,7 @@ func TestQueriesDemoSchedulesRetentionAndLogging(t *testing.T) {
 			{"Europe/Moscow", jobs.Schedule{At: "03:30"}, now, time.Date(2026, 3, 11, 0, 30, 0, 0, time.UTC)},
 			{"Europe/Moscow", jobs.Schedule{At: "23:30"}, time.Date(2026, 3, 10, 20, 0, 0, 0, time.UTC), time.Date(2026, 3, 10, 20, 30, 0, 0, time.UTC)},
 			{"Europe/Berlin", jobs.Schedule{At: "03:30"}, time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC), time.Date(2026, 3, 29, 1, 30, 0, 0, time.UTC)},
+			{"Europe/Berlin", jobs.Schedule{At: "02:30"}, time.Date(2026, 3, 29, 12, 0, 0, 0, time.UTC), time.Date(2026, 3, 30, 0, 30, 0, 0, time.UTC)},
 		} {
 			if tc.tz != "" {
 				r.must(r.Settings.Set(bg, "admin", "general", map[string]string{"general.time_zone": tc.tz}))
@@ -640,18 +641,31 @@ func TestRestartReapHealthHooksAndSecrets(t *testing.T) {
 			okT, badT,
 			jobs.Type{Name: "test.sec", Queue: jobs.Provisioning, MaxAttempts: 1, Steps: []jobs.Step{
 				{Name: "login", Run: func(ctx context.Context, run *jobs.Run) error {
-					v, has, _ := run.Secret("root_password")
-					r.check(has, "secret missing")
+					v, has, err := run.Secret("root_password")
+					if err != nil {
+						return err
+					}
+					if !has {
+						return errors.New("secret missing")
+					}
 					readBack = v
 					return run.DeleteSecret(ctx, "root_password")
 				}},
 				{Name: "after", Run: func(_ context.Context, run *jobs.Run) error {
 					var blob []byte
-					r.must(r.DB.R.Get(&blob, `SELECT secrets FROM jobs WHERE id = ?`, run.Info().ID))
-					m := must1(r.Sys.OpenSecretsForTest(run.Info().ID, blob))(t)
+					if err := r.DB.R.Get(&blob, `SELECT secrets FROM jobs WHERE id = ?`, run.Info().ID); err != nil {
+						return err
+					}
+					m, err := r.Sys.OpenSecretsForTest(run.Info().ID, blob)
+					if err != nil {
+						return err
+					}
 					_, hasPW := m["root_password"]
 					_, hasKeep := m["keep"]
-					_, still, _ := run.Secret("root_password")
+					_, still, err := run.Secret("root_password")
+					if err != nil {
+						return err
+					}
 					goneSec = !hasPW && hasKeep && !still
 					return jobs.Permanent(context.Canceled)
 				}},
@@ -668,13 +682,14 @@ func TestRestartReapHealthHooksAndSecrets(t *testing.T) {
 		a, b := r.enq(jobs.Request{Type: "test.change", ResourceKey: "server:1"}), r.enq(jobs.Request{Type: "test.broken_hook", ResourceKey: "server:2"})
 		r.Drain()
 
-		jp, jrd := r.job(p.ID), r.job(rd.ID)
+		jp, jrd, jsec := r.job(p.ID), r.job(rd.ID), r.job(secJob.ID)
 		want := "stderr: login •••, client •••: exit status 1"
 		var stepErr string
 		_ = r.DB.R.Get(&stepErr, `SELECT error FROM job_steps WHERE job_id = ?`, rd.ID)
 		r.check(jp.State == jobs.Failed && runs.Load() == 1 && jp.Error == "bad credentials" && jp.ErrorStep == "push" &&
-			jrd.State == jobs.Failed && jrd.Error == want && sawCause && stepErr == want && readBack == "hunter2" && goneSec &&
-			!slices.ContainsFunc(r.logs(rd.ID), func(l string) bool { return strings.Contains(l, "hunter2") || strings.Contains(l, "uuid-added") }), "perm/redact/sec")
+			jrd.State == jobs.Failed && jrd.Error == want && sawCause && stepErr == want &&
+			jsec.State == jobs.Failed && jsec.ErrorStep == "after" && jsec.Error == context.Canceled.Error() && readBack == "hunter2" && goneSec &&
+			!slices.ContainsFunc(r.logs(rd.ID), func(l string) bool { return strings.Contains(l, "hunter2") || strings.Contains(l, "uuid-added") }), "perm/redact/sec: %+v", jsec)
 		byType := map[string]events.Event{}
 		for _, ev := range must1(events.After(bg, r.DB.R, 0, 10))(t) {
 			if ev.Type != "job.failed" || ev.Payload["type"] == "test.perm" {

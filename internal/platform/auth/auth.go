@@ -522,10 +522,10 @@ func (s *Service) fail(ctx context.Context, rules lockoutRules, start time.Time,
 		x.record("auth.sign_in_failed", "system", events.Subject{}, payload)
 		x.do(func() error {
 			until, err := rules.lockedUntil(ctx, x.tx, ip, now.Time)
-			if err == nil && !until.IsZero() {
-				x.record("auth.locked", "system", events.Subject{}, map[string]any{"ip": ip, "failures": rules.failures, "minutes": int(rules.duration.Minutes())})
+			if err != nil || until.IsZero() {
+				return err
 			}
-			return err
+			return s.record(ctx, x.tx, "auth.locked", "system", events.Subject{}, map[string]any{"ip": ip, "failures": rules.failures, "minutes": int(rules.duration.Minutes())})
 		})
 	}); err != nil {
 		return err

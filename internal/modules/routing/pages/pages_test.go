@@ -328,11 +328,13 @@ func TestServicesList(t *testing.T) {
 func TestAddServicePage(t *testing.T) {
 	h, p := newEnv(t)
 	h.Up.V2fly("anthropic", "anthropic.com\nclaude.ai\n")
+	h.Up.V2fly("broken-inc", "a.com\ninclude:missing-inc\n")
 	p.get("/routing/services/add", `placeholder="v2fly:anthropic"`, "a bare name means v2fly:")
 	for sel, want := range map[string]string{
 		"": "Type a selector.", "foo:bar": "Unknown source &#39;foo&#39;", "iplist:alpha:apple": "iplist has no portal &#39;alpha&#39;",
 		"ftp://x/y": "Only http:// and https:// addresses", "https://x/.txt": "Can&#39;t make a tag from this URL",
-		"v2fly:nosuchlist": "v2fly has no list &#39;nosuchlist&#39;.", h.Up.URL() + "/files/gone.txt": "/files/gone.txt: HTTP 404",
+		"v2fly:nosuchlist": "v2fly has no list &#39;nosuchlist&#39;.", "v2fly:broken-inc": "Couldn&#39;t fetch it: include:missing-inc: HTTP 404",
+		h.Up.URL() + "/files/gone.txt": "/files/gone.txt: HTTP 404",
 	} {
 		p.post("/routing/services", vals("selector", sel), 422, want)
 	}

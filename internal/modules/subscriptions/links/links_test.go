@@ -349,7 +349,8 @@ func TestAlertThresholdsCooldownAndCountries(t *testing.T) {
 			chk(t, e.Actor == "job:1" && events.Int(e.Payload, "networks") == c.nets && events.Int(e.Payload, "apps") == c.appWant && e.Payload["window"] == "24h" && !strings.Contains(fmt.Sprint(e.Payload), "198.51."), "%s ev", c.name)
 		}
 		got, err := h.Mod.Links.AlertCounts(bg, id, h.Now.Add(-links.AlertWindow))
-		chk(t, err == nil && len(got.Networks) == c.nets && len(got.Apps) == c.appWant && (c.alerts == 0 || h.Mod.Links.HasAlert(h.GetLink(id), h.Now)), "%s counts", c.name)
+		l := h.GetLink(id)
+		chk(t, err == nil && len(got.Networks) == c.nets && len(got.Apps) == c.appWant && (c.alerts == 0 && l.AlertedAt.IsZero() || c.alerts > 0 && h.Mod.Links.HasAlert(l, h.Now)), "%s counts", c.name)
 	}
 
 	h2, start := substest.New(t), time.Date(2026, 10, 7, 10, 0, 0, 0, time.UTC)

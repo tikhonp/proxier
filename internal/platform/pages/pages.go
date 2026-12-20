@@ -174,10 +174,7 @@ func withID(fn func(*echo.Context, int64) error) echo.HandlerFunc {
 }
 func redirectErr(c *echo.Context, to string, err error, notFound ...error) error {
 	if err != nil {
-		if len(notFound) > 0 {
-			return web.NotFound(err, notFound[0])
-		}
-		return err
+		return web.NotFound(err, notFound...)
 	}
 	return web.Redirect(c, to)
 }

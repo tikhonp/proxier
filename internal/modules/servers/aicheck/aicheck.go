@@ -504,7 +504,10 @@ func (s *Service) checkEndpoint(ctx context.Context, id int64, key, gen string, 
 func (s *Service) reputation(ctx context.Context, r store.AIResult, ip netip.Addr, actor string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := cmp.Or(ctx.Err(), s.requireEnabled(ctx)); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.requireEnabled(ctx); err != nil {
 		return err
 	}
 	var cache *store.AICache

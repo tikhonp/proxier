@@ -75,9 +75,12 @@ func (b *Browser) endpoint(ctx context.Context) (v version, wsURL string, err er
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&v); err != nil {
 		return v, "", fmt.Errorf("cdp: /json/version: %w", err)
 	}
+	if v.WebSocket == "" {
+		return v, "", errors.New("cdp: /json/version has no webSocketDebuggerUrl")
+	}
 	ws, err := url.Parse(v.WebSocket)
-	if v.WebSocket == "" || err != nil {
-		return v, "", fmt.Errorf("cdp: webSocketDebuggerUrl: %v", err)
+	if err != nil {
+		return v, "", fmt.Errorf("cdp: webSocketDebuggerUrl: %w", err)
 	}
 	ws.Host = addr
 	return v, ws.String(), nil

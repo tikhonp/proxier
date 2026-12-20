@@ -273,7 +273,10 @@ func (s *Service) sealToken(ctx context.Context, tx *sqlx.Tx, ep *error, id int6
 
 func (s *Service) Create(ctx context.Context, w access.Who, n New, actor string) (id int64, err error) {
 	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { id, _, err = s.CreateTx(ctx, tx, w, n, actor); return err })
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 func (s *Service) CreateTx(ctx context.Context, tx *sqlx.Tx, w access.Who, n New, actor string) (int64, string, error) {
 	n.Name, n.Note = strings.TrimSpace(n.Name), strings.TrimSpace(n.Note)
@@ -299,7 +302,10 @@ func (s *Service) CreateTx(ctx context.Context, tx *sqlx.Tx, w access.Who, n New
 	}
 	s.sealToken(ctx, tx, &err, id, token)
 	s.rec(ctx, tx, &err, s.d.Now(), "link.created", Subject(id), actor, map[string]any{"subscription": sn, "expiry": timeText(n.Expires)})
-	return id, token, err
+	if err != nil {
+		return 0, "", err
+	}
+	return id, token, nil
 }
 
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Link, error) {
@@ -388,6 +394,7 @@ func (s *Service) MoveAll(ctx context.Context, fromSub, toSub int64, scope acces
 		return 0, subs.ErrNotFound
 	}
 	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		moved = 0
 		w := scope.Writable()
 		from, err := subName(ctx, tx, fromSub, w)
 		to := grab(&err, func() (string, error) { return subName(ctx, tx, toSub, w) })
@@ -400,7 +407,10 @@ func (s *Service) MoveAll(ctx context.Context, fromSub, toSub int64, scope acces
 		}
 		return err
 	})
-	return moved, err
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
 }
 func (s *Service) SetExpiry(ctx context.Context, id int64, scope access.Scope, expires time.Time, actor string) error {
 	if !expires.IsZero() && !expires.After(s.d.Now()) {
@@ -885,7 +895,10 @@ func (s *Service) CutOff(ctx context.Context, linkID int64, scope access.Scope, 
 		s.rec(ctx, tx, &err, now.Time, "link.cut_off", Subject(linkID), actor, map[string]any{"servers": strings.Join(rotate, ", "), "skipped": strings.Join(skipped, ", ")})
 		return
 	})
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 func (s *Service) advance(ctx context.Context, tx *sqlx.Tx, cutoffID int64, actor string) error {
 	items, err := cutOffItems(ctx, tx, cutoffID)

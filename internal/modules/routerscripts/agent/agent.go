@@ -105,7 +105,7 @@ func unmask(posted, stored string) (string, error) {
 			continue
 		}
 		orig, ok := saved.Param(p.Name)
-		if !ok || !Hidden(orig) {
+		if !ok || !Hidden(orig) || !Hidden(p) {
 			return "", fmt.Errorf("%w: %s", ErrMaskLeft, p.Name)
 		}
 		vals[p.Name] = orig.Default

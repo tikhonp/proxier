@@ -147,7 +147,10 @@ func (s *Service) Series(ctx context.Context, serverID int64, r Range) (Series, 
 		}
 	}
 	for h, a := range groups {
-		out.Points = append(out.Points, fromHourly(a.hourly(serverID, h)))
+		p := fromHourly(a.hourly(serverID, h))
+		p.MemPct, p.DiskPct = a.memPct/float64(a.n), a.diskPct/float64(a.n)
+		p.MemUsed, p.MemTotal, p.DiskUsed, p.DiskTotal = a.last.MemUsed, a.last.MemTotal, a.last.DiskUsed, a.last.DiskTotal
+		out.Points = append(out.Points, p)
 	}
 	slices.SortFunc(out.Points, func(a, b Point) int { return a.At.Compare(b.At) })
 	return out, nil
@@ -204,8 +207,9 @@ func (s *Service) Rollup(ctx context.Context) error {
 
 type hourAcc struct {
 	n, cpuN                            int
-	load, cpu                          float64
+	load, cpu, memPct, diskPct         float64
 	mem, memTot, disk, diskTot, rx, tx int64
+	last                               store.Sample
 }
 
 func acc[K comparable](m map[K]*hourAcc, k K) *hourAcc {
@@ -228,8 +232,11 @@ func (a *hourAcc) add(r store.Sample) {
 	a.memTot += r.MemTotal
 	a.disk += r.DiskUsed
 	a.diskTot += r.DiskTotal
+	a.memPct += pct(r.MemUsed, r.MemTotal)
+	a.diskPct += pct(r.DiskUsed, r.DiskTotal)
 	a.rx += r.RXBytes.Int64
 	a.tx += r.TXBytes.Int64
+	a.last = r
 }
 
 func (a *hourAcc) hourly(serverID int64, hour time.Time) store.Hourly {

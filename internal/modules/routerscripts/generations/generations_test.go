@@ -176,19 +176,27 @@ func TestGenerateWithRealModulesAndRollback(t *testing.T) {
 	routerCount := func() int { rows, _ := m.Routing.Routers.List(bg, access.All); return len(rows) }
 	f := realForm(t, m, id, fam, "10.20.3.1")
 	f.Values["wanIface"] = "  "
-	check(t, refused(t, m.Harness, id, f)["param.wanIface"] == "params.err.required" && linkCount() == 0 && routerCount() == 0 && m.Count(`SELECT count(*) FROM rscripts_generations`) == 0, "required")
+	check(t, refused(t, m.Harness, id, f)["param.wanIface"] == "params.err.required" && linkCount() == 0 && routerCount() == 0 && m.Count(`SELECT count(*) FROM rscripts_generations`) == 0 &&
+		len(m.Events("link.created"))+len(m.Events("routing.router_added"))+len(m.Events("routerscript.generated")) == 0, "required")
 	m.Link("Router — Parents", fam)
 	f = realForm(t, m, id, fam, "http://10.20.3.1")
 	fe := refused(t, m.Harness, id, f)
-	check(t, fe["link.name"] == "generations.err.link_taken" && fe["router.host"] == "routers.err.host", "both refusals")
+	check(t, fe["link.name"] == "generations.err.link_taken" && fe["router.host"] == "routers.err.host" &&
+		len(m.Events("link.created")) == 1 && len(m.Events("routing.router_added"))+len(m.Events("routerscript.generated")) == 0, "both refusals")
 	f.Link.Name = "Router — Parents 2"
 	fe = refused(t, m.Harness, id, f)
-	check(t, len(fe) == 1 && fe["router.host"] == "routers.err.host" && linkCount() == 1 && routerCount() == 0, "rollback")
+	check(t, len(fe) == 1 && fe["router.host"] == "routers.err.host" && linkCount() == 1 && routerCount() == 0 &&
+		len(m.Events("link.created")) == 1 && len(m.Events("routing.router_added"))+len(m.Events("routerscript.generated")) == 0, "rollback")
 	f = realForm(t, m, id, fam, "10.20.3.1")
 	f.Link.Name, f.Values["vpnList"], f.Values["image"], f.Values["lanNet"] = "Router — Parents 2", "typed_list", "registry.example/mihomo:1", "10.20.3"
 	gid := rscriptstest.Must(m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, f, events.MemberActor(1)))(t)
 	g := rscriptstest.Must(m.Mod.Generations.Get(bg, gid, access.All))(t)
-	check(t, g.LinkCreated && g.RouterRegistered && g.Router != nil && g.Router.State == "awaiting" && g.Link != nil && g.Link.Name == "Router — Parents 2", "generated")
+	lc, ra, ge := m.Events("link.created"), m.Events("routing.router_added"), m.Events("routerscript.generated")
+	check(t, g.LinkCreated && g.RouterRegistered && g.Router != nil && g.Router.State == "awaiting" && g.Link != nil && g.Link.Name == "Router — Parents 2" &&
+		len(lc) == 2 && lc[1].Actor == events.MemberActor(1) && len(ra) == 1 && ra[0].Actor == events.MemberActor(1) && ra[0].Payload["by"] == "routerscripts" &&
+		len(ge) == 1 && ge[0].Actor == events.MemberActor(1) && ge[0].Subject == generations.Subject(gid) &&
+		ge[0].Payload["script"] == "fresh-router" && ge[0].Payload["router"] == "Parents" && ge[0].Payload["link"] == "Router — Parents 2" &&
+		ge[0].Payload["link_created"] == true && ge[0].Payload["registered"] == true, "generated")
 	sitetest.MustContain(t, body(t, m.Harness, gid), `:local subUrl "`+m.Subs.Links.URL(rscriptstest.Must(m.Subs.Links.Token(bg, g.LinkID, access.All))(t))+`"`, `:local vpnList "to_vpn_list"`, `:local dohForwarder "vpn-doh"`)
 	again := rscriptstest.Must(m.Mod.Generations.Form(bg, rscriptstest.Owner, id, 0, gid))(t)
 	gid2 := rscriptstest.Must(m.Mod.Generations.Generate(bg, rscriptstest.Owner, id, again.Form, events.MemberActor(1)))(t)
@@ -240,8 +248,11 @@ func TestFetchURLLifecycleServeAndConcurrency(t *testing.T) {
 	sitetest.MustNotContain(t, h.Login.MustGet("/router-scripts/generations/1/fetch-url/reveal?hide=1"), "<code>http://<wbr>proxier.test/<wbr>f/<wbr>"+tok1)
 	res := fetch(h, "GET", tok1, "Mikrotik/7.24.5 Fetch")
 	sitetest.ExpectCode(t, fetch(h, "GET", tok1, ""), 404)
+	u1, fev := urlRows()[0], h.Events("routerscript.fetched")
+	_, _, live1, _ := h.Mod.Generations.Live(bg, gid)
 	check(t, res.Code == 200 && res.Body.String() == h.Login.MustGet("/router-scripts/generations/1/download") &&
 		res.Header().Get("Content-Disposition") == `attachment; filename="fresh-router-Parents-v1.rsc"` && res.Header().Get("Cache-Control") == "no-store" && res.Header().Get("Set-Cookie") == "" &&
+		u1.State == "used" && u1.Token == nil && u1.Lookup == nil && !live1 && len(fev) == 1 && fev[0].Actor == "system" && fev[0].Subject == generations.Subject(gid) &&
 		strings.Contains(log.String(), "/f/•••") && !strings.Contains(log.String(), tok1) &&
 		h.Count(`SELECT count(*) FROM events WHERE instr(payload, ?) > 0`, tok1)+h.Count(`SELECT count(*) FROM jobs WHERE instr(coalesce(payload,''), ?) > 0`, tok1) == 0, "serve/log")
 	_, tokLong := createURL(t, h, gid)
@@ -266,8 +277,13 @@ func TestFetchURLLifecycleServeAndConcurrency(t *testing.T) {
 	check(t, r.State == "replaced" && r.Token == nil && r.Lookup == nil && ev[len(ev)-1].Payload["replaced"] == true && rscriptstest.Must(h.Mod.Generations.Expire(bg, "job:1"))(t) == 0, "replace/within-hour")
 	h.Advance(time.Minute)
 	sitetest.ExpectCode(t, fetch(h, "GET", tokB, ""), 404)
+	preScan := urlRows()
+	check(t, preScan[len(preScan)-1].State == "waiting" && len(h.Events("routerscript.fetched")) == 3, "pre-scan expired")
 	check(t, rscriptstest.Must(h.Mod.Generations.Expire(bg, "job:2"))(t) == 1 && len(h.Events("routerscript.fetch_url_expired")) == 1 &&
 		h.Events("routerscript.fetch_url_expired")[0].Actor == "job:2" && rscriptstest.Must(h.Mod.Generations.Expire(bg, "job:3"))(t) == 0, "expire")
+	postScan := urlRows()
+	expRow := postScan[len(postScan)-1]
+	check(t, expRow.State == "expired" && expRow.Token == nil && expRow.Lookup == nil, "expired token erased")
 	sitetest.Must(t, h.Mod.Scripts.Archive(bg, 1, true, "admin"))
 	createURL(t, h, gid)
 	h.Advance(time.Hour + time.Minute)
@@ -309,6 +325,7 @@ func TestOwnershipHandoverAndRouterSetUpEndToEnd(t *testing.T) {
 	viewer := m.Site.Join("vera", access.PresetViewer.Grant(), "")
 	sitetest.MustNotContain(t, viewer.MustGet(gp), `data-action="rs.fetch_create"`, `data-action="rs.gen_again"`)
 	sitetest.ExpectCode(t, viewer.Post(gp+"/fetch-url", nil), 403)
+	check(t, len(m.Events("routerscript.fetch_url_created")) == 0 && m.Count(`SELECT count(*) FROM rscripts_fetch_urls`) == 0, "403 fetch url")
 	sitetest.MustContain(t, anna.MustGet(gp), `data-action="rs.fetch_create"`)
 	owner, ok, err := m.Mod.Owner(bg, generations.Subject(gid))
 	_, scOk, _ := m.Mod.Owner(bg, events.IntSubject("router_script", id))

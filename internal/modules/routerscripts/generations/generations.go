@@ -47,6 +47,7 @@ const (
 	RouterNew, RouterExisting, RouterNone     = "new", "existing", "none"
 	JumpOther, LanNet, pendingLink, MaxName   = "other", "lanNet", "\x00link", 60
 	genSelect                                 = `SELECT id, owner_id, script_id, version, router_name, file_name, vals, secrets, changed, coalesce(link_id, 0) AS link_id, link_name, link_created, coalesce(router_id, 0) AS router_id, router_registered, key_fingerprint, created_at, created_by FROM rscripts_generations`
+	genMetaSelect                             = `SELECT g.id, g.script_id, s.name AS script_name, g.router_name, coalesce(g.router_id, 0) AS router_id, g.version, g.created_at FROM rscripts_generations g JOIN rscripts_scripts s ON s.id = g.script_id`
 	fetchCols                                 = `id, generation_id, state, created_at, created_by, expires_at, ended_at, ip, user_agent`
 	fetchSelect                               = `SELECT ` + fetchCols + ` FROM rscripts_fetch_urls`
 )
@@ -85,6 +86,15 @@ type (
 		KeyFingerprint   string                     `db:"key_fingerprint"`
 		CreatedAt        db.Time                    `db:"created_at"`
 		CreatedBy        string                     `db:"created_by"`
+	}
+	genMeta struct {
+		ID         int64   `db:"id"`
+		ScriptID   int64   `db:"script_id"`
+		ScriptName string  `db:"script_name"`
+		RouterName string  `db:"router_name"`
+		RouterID   int64   `db:"router_id"`
+		Version    int     `db:"version"`
+		CreatedAt  db.Time `db:"created_at"`
 	}
 	FetchURL struct {
 		ID           int64   `db:"id"`
@@ -335,8 +345,12 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Genera
 		RouterName: g.RouterName, FileName: g.FileName, Changed: g.Changed, LinkID: g.LinkID, LinkName: g.LinkName,
 		LinkCreated: g.LinkCreated, RouterID: g.RouterID, RouterRegistered: g.RouterRegistered, CreatedAt: g.CreatedAt.Time, CreatedBy: g.CreatedBy,
 	}, ""
+	changed := make(map[string]bool, len(out.Changed))
+	for _, c := range out.Changed {
+		changed[c] = true
+	}
 	for _, p := range params.Parse([]byte(ver.Body)).Params {
-		v := Value{Name: p.Name, Secret: p.IsSecret(), Changed: slices.Contains(out.Changed, p.Name), Value: pick(p.IsSecret(), "", plain[p.Name])}
+		v := Value{Name: p.Name, Secret: p.IsSecret(), Changed: changed[p.Name], Value: pick(p.IsSecret(), "", plain[p.Name])}
 		switch p.Annotations.Fill {
 		case params.FillKey:
 			v.Source, out.HasKey = "key", true
@@ -363,55 +377,74 @@ func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Genera
 	}
 	return pick(err != nil, Generation{}, out), err
 }
-func (s *Service) rows(ctx context.Context, gens []genRow) ([]Row, error) {
-	names, out := map[int64]string{}, make([]Row, 0, len(gens))
+func (s *Service) routerState(ctx context.Context, routerID int64) (string, error) {
+	if routerID == 0 || s.d.Routers == nil {
+		return "", nil
+	}
+	r, gone, err := s.getRouter(ctx, routerID, access.All)
+	if err != nil || r == nil {
+		return pick(gone, "removed", ""), err
+	}
+	return r.State, nil
+}
+func (s *Service) rows(ctx context.Context, gens []genMeta) ([]Row, error) {
+	out := make([]Row, 0, len(gens))
 	for _, g := range gens {
-		st := ""
-		if g.RouterID != 0 && s.d.Routers != nil {
-			r, gone, err := s.getRouter(ctx, g.RouterID, access.All)
-			if err != nil {
-				return nil, err
-			}
-			if gone {
-				st = "removed"
-			} else if r != nil {
-				st = r.State
-			}
+		st, err := s.routerState(ctx, g.RouterID)
+		if err != nil {
+			return nil, err
 		}
-		if _, ok := names[g.ScriptID]; !ok {
-			if sc, err := s.d.Scripts.Get(ctx, g.ScriptID); err == nil {
-				names[g.ScriptID] = sc.Name
-			}
-		}
-		out = append(out, Row{g.ID, g.ScriptID, names[g.ScriptID], g.RouterName, st, g.Version, g.CreatedAt.Time})
+		out = append(out, Row{g.ID, g.ScriptID, g.ScriptName, g.RouterName, st, g.Version, g.CreatedAt.Time})
 	}
 	return out, nil
 }
 func (s *Service) OfScript(ctx context.Context, scriptID int64, scope access.Scope) ([]Row, error) {
-	gens, err := db.Select[genRow](ctx, s.d.DB.R, genSelect+` WHERE script_id = ? AND ? IN (0, owner_id) ORDER BY id DESC`, scriptID, scope)
+	gens, err := db.Select[genMeta](ctx, s.d.DB.R, genMetaSelect+` WHERE g.script_id = ? AND ? IN (0, g.owner_id) ORDER BY g.id DESC`, scriptID, scope)
 	rows := grab(&err, func() ([]Row, error) { return s.rows(ctx, gens) })
 	return rows, err
 }
 func (s *Service) AwaitingCount(ctx context.Context, scriptID int64, scope access.Scope) (n int, err error) {
-	rows, err := s.OfScript(ctx, scriptID, scope)
-	for _, r := range rows {
-		if r.RouterState == "awaiting" {
+	if s.d.Routers == nil {
+		return 0, nil
+	}
+	ids, err := db.Select[int64](ctx, s.d.DB.R, `SELECT router_id FROM rscripts_generations WHERE script_id = ? AND ? IN (0, owner_id) AND router_id IS NOT NULL`, scriptID, scope)
+	for _, rid := range ids {
+		if st := grab(&err, func() (string, error) { return s.routerState(ctx, rid) }); st == "awaiting" {
 			n++
 		}
 	}
-	return n, err
+	return pick(err != nil, 0, n), err
 }
 func (s *Service) Search(ctx context.Context, scope access.Scope, q string, limit int) ([]Row, error) {
-	all, err := db.Select[genRow](ctx, s.d.DB.R, genSelect+` WHERE ? IN (0, owner_id) ORDER BY id DESC`, scope)
+	all, err := db.Select[genMeta](ctx, s.d.DB.R, genMetaSelect+` WHERE ? IN (0, g.owner_id) ORDER BY g.id DESC`, scope)
 	q = strings.ToLower(strings.TrimSpace(q))
-	var keep []genRow
+	var keep []genMeta
 	for _, g := range all {
-		if strings.Contains(strings.ToLower(g.RouterName), q) && len(keep) < limit {
+		if len(keep) >= limit {
+			break
+		}
+		if strings.Contains(strings.ToLower(g.RouterName), q) {
 			keep = append(keep, g)
 		}
 	}
 	rows := grab(&err, func() ([]Row, error) { return s.rows(ctx, keep) })
 	return rows, err
+}
+func (s *Service) Names(ctx context.Context, ids []int64) (map[int64]string, error) {
+	if len(ids) == 0 {
+		return map[int64]string{}, nil
+	}
+	rows, err := db.SelectIn[struct {
+		ID         int64  `db:"id"`
+		RouterName string `db:"router_name"`
+		Version    int    `db:"version"`
+		Script     string `db:"script"`
+	}](ctx, s.d.DB.R, `SELECT g.id, g.router_name, g.version, s.name AS script FROM rscripts_generations g JOIN rscripts_scripts s ON s.id = g.script_id WHERE g.id IN (?)`, ids)
+	out := make(map[int64]string, len(rows))
+	for _, r := range rows {
+		out[r.ID] = r.RouterName + " · " + r.Script + " v" + strconv.Itoa(r.Version)
+	}
+	return out, err
 }
 func (s *Service) file(ctx context.Context, id int64, scope access.Scope) (body string, file []byte, parsed params.Script, g genRow, err error) {
 	g = grab(&err, func() (genRow, error) { return s.row(ctx, id, scope) })
@@ -530,11 +563,16 @@ func (s *Service) Expire(ctx context.Context, actor string) (n int, err error) {
 		n = 0
 		list, err := db.Select[FetchURL](ctx, tx, fetchSelect+` WHERE state = 'waiting' AND expires_at <= ? ORDER BY id`, now)
 		for _, u := range list {
-			do(&err, func() error { n++; return s.expire(ctx, tx, u, now, actor) })
+			if err != nil {
+				break
+			}
+			if err = s.expire(ctx, tx, u, now, actor); err == nil {
+				n++
+			}
 		}
 		return err
 	})
-	return n, err
+	return pick(err != nil, 0, n), err
 }
 func (s *Service) JobTypes() []jobs.Type {
 	return []jobs.Type{jobs.MaintenanceJob(JobFetchURLs, jobs.Step{Name: "expire", Run: func(ctx context.Context, r *jobs.Run) error { _, err := s.Expire(ctx, r.Info().Actor()); return err }})}

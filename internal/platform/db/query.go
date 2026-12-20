@@ -244,6 +244,9 @@ func ExecChanged(ctx context.Context, x sqlx.ExtContext, query string, args ...a
 // fewer than batchSize rows are removed. The query must bind batchSize as its
 // last argument (e.g. LIMIT ?).
 func PruneBatches(ctx context.Context, d *DB, batchSize int, query string, args ...any) (int64, error) {
+	if batchSize <= 0 {
+		return 0, fmt.Errorf("db: invalid batch size %d", batchSize)
+	}
 	allArgs := append(slices.Clone(args), batchSize)
 	var total int64
 	for {
@@ -257,7 +260,7 @@ func PruneBatches(ctx context.Context, d *DB, batchSize int, query string, args 
 			return total, err
 		}
 		total += n
-		if n < int64(batchSize) {
+		if n == 0 || n < int64(batchSize) {
 			return total, nil
 		}
 	}

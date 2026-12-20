@@ -71,4 +71,6 @@ func TestCatalogPluralsDatesAndMatch(t *testing.T) {
 	} {
 		check(enNow.Ago(tc.at) == tc.en && ruNow.Ago(tc.at) == tc.ru, "Ago(%s)", tc.at)
 	}
+	check(Truncate("привет", 6, "…") == "привет" && Truncate("привет", 3, "…") == "при…" &&
+		Truncate("abc", 0, "…") == "" && Truncate("abc", -1, "…") == "", "Truncate")
 }

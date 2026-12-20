@@ -539,7 +539,14 @@ func timeAxis(loc *i18n.Localizer, from, to time.Time, short bool) []string {
 	return axis
 }
 func (h *handler) loadManifest(x cx, tplID int64, ver int) *manifest.Manifest {
-	m, fs := manifest.Parse(okNF(h.Templates.Version(x, tplID, ver)).Files[manifest.Name])
+	if ver <= 0 {
+		return nil
+	}
+	v, err := h.Templates.Version(x, tplID, ver)
+	if err != nil {
+		return nil
+	}
+	m, fs := manifest.Parse(v.Files[manifest.Name])
 	return pick(m != nil && (finding.Report{Findings: fs}).OK(), m, nil)
 }
 func versionOptions(x cx, vers []templates.VersionInfo, current int) (out []ui.FilterOption) {
@@ -975,7 +982,8 @@ func (h *handler) importDo(c ec) error {
 	}
 	target := templates.ImportTarget{TemplateID: intoID}
 	if intoID == 0 {
-		target.Name, target.Slug = cmp.Or(v.Name, templates.ManifestName(files)), cmp.Or(v.Slug, templates.Slugify(cmp.Or(v.Name, templates.ManifestName(files))))
+		target.Name = cmp.Or(v.Name, templates.ManifestName(files))
+		target.Slug = cmp.Or(v.Slug, templates.Slugify(target.Name))
 		v.Name, v.Slug = target.Name, target.Slug
 	}
 	id, err := h.Templates.Import(x, target, files, src, web.ActorOf(c))

@@ -58,7 +58,7 @@ func TestRunUsageAndHealthcheck(t *testing.T) {
 }
 
 func TestEveryCancelLinkTakesEsc(t *testing.T) {
-	cancelLink, sharedCancel, seen := regexp.MustCompile(`<a [^>]*>\{ i18n\.T\(ctx, "ui\.cancel"\) \}</a>`), regexp.MustCompile(`@(?:ui\.)?(?:CancelLink|FormActions|DeletePage)\(`), 0
+	cancelLink, sharedCancel, seen := regexp.MustCompile(`<a [^>]*>\{ (?:i18n\.T|T|tr)\(ctx, "ui\.cancel"\) \}</a>`), regexp.MustCompile(`@(?:ui\.)?(?:CancelLink|FormActions|DeletePage)\(`), 0
 	sitetest.Must(t, filepath.WalkDir("../../internal", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".templ") {
 			return err

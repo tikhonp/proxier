@@ -98,9 +98,19 @@ func TestManifest(t *testing.T) {
 		{"    - upload-files\n    - compose-up\n  uninstall", "    - upload-files\n    - base-bootstrap\n  uninstall", "base-bootstrap may only be at the start of redeploy", false},
 		{"  - { path: site/index.html }", "  - { path: ../site/index.html }", "may not contain", false},
 		{"    required: false\n    sample: admin@example.com        # used by validation\n", "    required: true\n", "give a sample value", false},
+		{"compose-down: { volumes: true }", "compose-down: { volumes: false, volumes: true }", `"volumes" is given twice`, false},
 	} {
 		if f := hasErr(verify(c.old, c.new), c.want); f == nil || (!c.noLine && f.Line == 0) {
 			t.Errorf("%q: want %q (noLine=%v)", c.new, c.want, c.noLine)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{{`length: "16"`, 16}, {`length: 010`, 10}} {
+		src := strings.Replace(string(seed.Files()["manifest.yaml"]), "length: 16", tc.raw, 1)
+		if m, fs := manifest.Parse([]byte(src)); m == nil || len(fs) != 0 || m.Generated[1].Length != tc.want {
+			t.Errorf("%s: got %+v %v", tc.raw, m, fs)
 		}
 	}
 	if len(verify("timeout: 5m", "timeout: 6m")) != 0 || len(verify(`host: "{{ .Server.ProxyHostname }}"`, "address: 2")) != 0 ||

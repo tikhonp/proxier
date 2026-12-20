@@ -26,7 +26,6 @@ const (
 	MaxName, MaxDescription, MaxNotes, MaxBody = 60, 500, 500, 512 << 10
 	DraftRef                                   = "draft"
 	versionTail                                = `, v.sha256, v.warnings, v.notes, v.published_at, v.published_by,
-	(SELECT count(*) FROM rscripts_generations g WHERE g.script_id = v.script_id AND g.version = v.number) AS generations,
 	coalesce(s.current_version = v.number, 0) AS current
 	FROM rscripts_versions v JOIN rscripts_scripts s ON s.id = v.script_id`
 )
@@ -234,6 +233,20 @@ func checkBody(body string, fe db.FieldErrors) {
 func (s *Service) Get(ctx context.Context, id int64) (Script, error) {
 	return scriptRow(ctx, s.d.DB.R, id)
 }
+func (s *Service) Names(ctx context.Context, ids []int64) (map[int64]string, error) {
+	if len(ids) == 0 {
+		return map[int64]string{}, nil
+	}
+	rows, err := db.SelectIn[struct {
+		ID   int64  `db:"id"`
+		Name string `db:"name"`
+	}](ctx, s.d.DB.R, `SELECT id, name FROM rscripts_scripts WHERE id IN (?)`, ids)
+	out := make(map[int64]string, len(rows))
+	for _, r := range rows {
+		out[r.ID] = r.Name
+	}
+	return out, err
+}
 func (s *Service) Draft(ctx context.Context, id int64) (Draft, error) {
 	return draftRow(ctx, s.d.DB.R, id)
 }
@@ -432,12 +445,22 @@ func (s *Service) Versions(ctx context.Context, id int64) ([]Version, error) {
 	if _, err := s.Get(ctx, id); err != nil {
 		return nil, err
 	}
-	return db.Select[Version](ctx, s.d.DB.R, `SELECT v.number, '' AS body`+versionTail+` WHERE v.script_id = ? ORDER BY v.number DESC`, id)
+	vs, err := db.Select[Version](ctx, s.d.DB.R, `SELECT v.number, '' AS body`+versionTail+` WHERE v.script_id = ? ORDER BY v.number DESC`, id)
+	counts := grab(&err, func() (map[int]int, error) {
+		return db.SelectMap[int, int](ctx, s.d.DB.R, `SELECT version AS k, count(*) AS v FROM rscripts_generations WHERE script_id = ? GROUP BY version`, id)
+	})
+	for i := range vs {
+		vs[i].Generations = counts[vs[i].Number]
+	}
+	return pick(err != nil, nil, vs), err
 }
 func (s *Service) Version(ctx context.Context, id int64, n int) (Version, error) {
 	sc, err := s.Get(ctx, id)
 	v := grab(&err, func() (Version, error) { return versionRow(ctx, s.d.DB.R, id, pick(n == 0, sc.Current, n)) })
-	return v, err
+	v.Generations = grab(&err, func() (int, error) {
+		return db.Count(ctx, s.d.DB.R, `SELECT count(*) FROM rscripts_generations WHERE script_id = ? AND version = ?`, id, v.Number)
+	})
+	return pick(err != nil, Version{}, v), err
 }
 func (s *Service) MakeCurrent(ctx context.Context, id int64, n int, actor string) error {
 	return s.writeScript(ctx, id, func(tx *sqlx.Tx, sc Script) error {

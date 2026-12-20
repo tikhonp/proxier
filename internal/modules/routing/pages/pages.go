@@ -378,19 +378,23 @@ func capDomains(ctx context.Context, suffix, exact []string, limit int) ([]domEn
 	return all, ""
 }
 func selectorError(ctx context.Context, raw string, err error) (string, bool) {
+	var ie *sources.IncludeError
+	if errors.As(err, &ie) {
+		return tr(ctx, "services.err.fetch", A{"error": ie.Error()}), true
+	}
 	if k := matchErrKey(err, errKey{selector.ErrEmpty, "services.err.empty"}, errKey{selector.ErrBadURL, "services.err.bad_url"}, errKey{selector.ErrBadName, "services.err.bad_name"}, errKey{selector.ErrBadTag, "services.err.bad_tag"}, errKey{sources.ErrTooBig, "services.err.too_big"}, errKey{context.DeadlineExceeded, "services.err.timeout"}); k != "" {
 		return tr(ctx, k), true
 	}
 	quoted := func() string {
-		if s := err.Error(); strings.IndexByte(s, '\'') >= 0 {
-			return s[strings.IndexByte(s, '\'')+1 : strings.LastIndexByte(s, '\'')]
+		s := err.Error()
+		if i, j := strings.IndexByte(s, '\''), strings.LastIndexByte(s, '\''); i >= 0 && j > i {
+			return s[i+1 : j]
 		}
 		return ""
 	}
 	var tt *services.SwitchTagError
 	var ue *sources.UnreachableError
 	var he *sources.HTTPError
-	var ie *sources.IncludeError
 	var ee *services.EmptyResolveError
 	switch {
 	case errors.Is(err, selector.ErrUnknownPortal):
@@ -408,7 +412,7 @@ func selectorError(ctx context.Context, raw string, err error) (string, bool) {
 		return pick(sel.Source == selector.V2fly, tr(ctx, "services.err.v2fly_missing", A{"name": sel.Name}), tr(ctx, "services.err.iplist_missing", A{"portals": cmp.Or(sel.Portal, strings.Join(selector.Portals, ", "))})), true
 	case errors.As(err, &he):
 		return tr(ctx, "services.err.http", A{"url": he.URL, "status": he.Status}), true
-	case ctx.Err() != nil && !errors.As(err, &ie):
+	case ctx.Err() != nil:
 		return "", false
 	}
 	return tr(ctx, "services.err.fetch", A{"error": err.Error()}), true

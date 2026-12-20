@@ -2,11 +2,13 @@ package aicheck_test
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -329,17 +331,33 @@ func TestInvalidationRetentionDailyAndRanking(t *testing.T) {
 	f4.check()
 	subID, _ := f4.sub.Subs.Create(t.Context(), 1, "Family", "", "", "member:1")
 	_ = f4.sub.Subs.AddServers(t.Context(), subID, access.All, []int64{f4.id}, "member:1")
-	_, _ = f4.sub.Subs.Update(t.Context(), subID, access.All, subs.Settings{Name: "Family", Formats: []string{"uri-plain"}, DefaultFormat: "uri-plain", UpdateHours: 12, ScoreNames: "claude"}, "member:1")
+	formats := []string{"uri-plain", "uri-base64"}
+	_, _ = f4.sub.Subs.Update(t.Context(), subID, access.All, subs.Settings{Name: "Family", Formats: formats, DefaultFormat: "uri-plain", UpdateHours: 12, ScoreNames: "claude"}, "member:1")
 	beforeAPI, beforeTrace := f4.apiCalls, f4.traceCalls
 	l := links.Link{State: "active", SubscriptionID: subID, Lang: "en"}
-	resp, err := f4.sub.Links.Serve(t.Context(), l, "uri-plain", false)
-	pv, _, err2 := f4.sub.Subs.Preview(t.Context(), subID, access.All, "uri-plain", true)
-	f4.ok(err == nil && strings.Contains(string(resp.Body), "Claude%2090") && strings.Contains(string(resp.Body), "Claude%2030") &&
-		err2 == nil && len(pv.Lines) == 2 && !strings.Contains(strings.Join(pv.Lines, "\n"), "credential") &&
-		f4.apiCalls == beforeAPI && f4.traceCalls == beforeTrace, "serve/preview")
+	for _, format := range formats {
+		resp, err := f4.sub.Links.Serve(t.Context(), l, format, false)
+		body := resp.Body
+		if format == "uri-base64" {
+			body, err = base64.StdEncoding.DecodeString(string(body))
+		}
+		f4.ok(err == nil && strings.Contains(string(body), "Claude%2090") && strings.Contains(string(body), "Claude%2030"), "serve %s: %v", format, err)
+		for _, line := range strings.Fields(string(body)) {
+			u, uerr := url.Parse(line)
+			f4.ok(uerr == nil && (strings.HasSuffix(u.Fragment, " · Claude 90") || strings.HasSuffix(u.Fragment, " · Claude 30")), "serve frag %q", line)
+		}
+		pv, _, err2 := f4.sub.Subs.Preview(t.Context(), subID, access.All, format, true)
+		f4.ok(err2 == nil && len(pv.Lines) == 2, "preview %s: %v", format, err2)
+		for _, line := range pv.Lines {
+			_, frag, _ := strings.Cut(line, "#")
+			name, uerr := url.PathUnescape(frag)
+			f4.ok(uerr == nil && (strings.HasSuffix(name, " · Claude 90") || strings.HasSuffix(name, " · Claude 30")) && !strings.Contains(line, "credential"), "preview %q", line)
+		}
+	}
+	f4.ok(f4.apiCalls == beforeAPI && f4.traceCalls == beforeTrace, "remote calls")
 
 	login, sid := f4.site.SignIn(""), strconv.FormatInt(f4.id, 10)
-	f4.ok(strings.Contains(login.MustGet("/servers/"+sid+"/health"), "AI services"), "health page")
+	f4.ok(strings.Contains(login.MustGet("/servers/"+sid+"/health"), "AI services") && strings.Contains(login.MustGet("/servers/ai?score=claude"), "90 / 100"), "health/claude page")
 	assertOrder := func(first, second string) {
 		body := login.MustGet("/servers/ai?score=ip")
 		a, b := strings.Index(body, ">"+first+" · Claude<"), strings.Index(body, ">"+second+" · Claude<")
@@ -359,7 +377,7 @@ func TestInvalidationRetentionDailyAndRanking(t *testing.T) {
 	body := login.MustGet("/servers/ai")
 	viewer := f4.site.Join("viewer", access.PresetViewer.Grant(), "")
 	f4.setting(conf.AIEnabled, "false")
-	resp, err = f4.sub.Links.Serve(t.Context(), l, "uri-plain", false)
+	resp, err := f4.sub.Links.Serve(t.Context(), l, "uri-plain", false)
 	f4.ok(!strings.Contains(body, "main-credential") && !strings.Contains(body, "secret-main") &&
 		viewer.Get("/servers/ai").Code == 403 && viewer.Get("/servers/"+sid+"/health").Code == 403 && viewer.Post("/servers/"+sid+"/ai/run", nil).Code == 403 &&
 		err == nil && !strings.Contains(string(resp.Body), "Claude"), "perms/disable")

@@ -152,25 +152,40 @@ func setPositions(w *store.Tx, listID int64, serviceIDs []int64) {
 		w.Exec(`UPDATE routing_list_services SET position = ? WHERE list_id = ? AND service_id = ?`, i+1, listID, id)
 	}
 }
+
+type memberRow struct {
+	Svc  store.Service  `db:"s"`
+	Snap store.Snapshot `db:"a"`
+}
+
+func prefixCols(alias, cols string, nonNull bool) string {
+	parts := strings.Split(cols, ", ")
+	for i, c := range parts {
+		expr := alias + "." + c
+		if nonNull && c != "skipped" && !strings.HasSuffix(c, "_at") {
+			expr = "coalesce(" + expr + ", 0)"
+		}
+		parts[i] = expr + ` AS "` + alias + "." + c + `"`
+	}
+	return strings.Join(parts, ", ")
+}
+
+var memberQuery = `SELECT ` + prefixCols("s", store.ServiceCols, false) + `, ` + prefixCols("a", store.SnapshotCols, true) +
+	` FROM routing_list_services m JOIN routing_services s ON s.id = m.service_id` +
+	` LEFT JOIN routing_snapshots a ON a.service_id = s.id AND a.status = 'accepted'` +
+	` WHERE m.list_id = ? ORDER BY m.position`
+
 func loadMembers(ctx context.Context, q sqlx.QueryerContext, listID int64) ([]Member, []own.Member, error) {
-	svcs, err := db.Select[store.Service](ctx, q, `SELECT s.`+strings.ReplaceAll(store.ServiceCols, ", ", ", s.")+` FROM routing_list_services m JOIN routing_services s ON s.id = m.service_id WHERE m.list_id = ? ORDER BY m.position`, listID)
-	snaps := store.Load(&err, func() ([]store.Snapshot, error) {
-		return db.Select[store.Snapshot](ctx, q, `SELECT a.`+strings.ReplaceAll(store.SnapshotCols, ", ", ", a.")+` FROM routing_list_services m JOIN routing_snapshots a ON a.service_id = m.service_id AND a.status = 'accepted' WHERE m.list_id = ? ORDER BY m.position`, listID)
-	})
+	rows, err := db.Select[memberRow](ctx, q, memberQuery, listID)
 	if err != nil {
 		return nil, nil, err
 	}
-	byID := make(map[int64]services.Snapshot, len(snaps))
-	for _, a := range snaps {
-		byID[a.ServiceID] = services.FromRow(a)
-	}
-	ms, oms := make([]Member, len(svcs)), make([]own.Member, len(svcs))
-	for i, s := range svcs {
-		snap, ok := byID[s.ID]
-		if !ok {
+	ms, oms := make([]Member, len(rows)), make([]own.Member, len(rows))
+	for i, r := range rows {
+		if r.Snap.ID == 0 {
 			return nil, nil, store.ErrNotFound
 		}
-		it := services.ItemOf(s)
+		it, snap := services.ItemOf(r.Svc), services.FromRow(r.Snap)
 		ms[i], oms[i] = Member{Position: i + 1, Service: it, Snapshot: snap}, own.Member{ServiceID: it.ID, Tag: it.Tag, Set: snap.Set}
 	}
 	return ms, oms, nil

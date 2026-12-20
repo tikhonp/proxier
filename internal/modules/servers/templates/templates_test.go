@@ -116,6 +116,8 @@ func TestCreateDraftsAndDiff(t *testing.T) {
 	}
 	_, err := e.Svc.Create(bg, "Again", "my-stack", "", "admin")
 	wantErr(t, err, templates.ErrSlugTaken, "taken slug")
+	_, err = e.Svc.Get(bg, 0)
+	wantErr(t, err, templates.ErrNotFound, "zero id")
 	e.events("template.created", 2)
 	for in, want := range map[string]string{
 		"VLESS XHTTP behind nginx": "vless-xhttp-behind-nginx", "  Hysteria 2!  ": "hysteria-2",

@@ -217,7 +217,9 @@ func TestGenerateFormGenerationPageAndFetchFlow(t *testing.T) {
 		"awaiting setup · Proxier tries Dacha every 10 min until 16 Oct.", `hx-trigger="every 10s"`, "No fetch URLs yet.")
 	lacks(gp, "s3cr3t-image", "proxier.test/s/", "/f/", "hx-swap-oob")
 	check(t, strings.Index(gp, ">lanNet<") <= strings.Index(gp, "<details") && strings.Count(gp, ">wanIface<") == 1, "changed before details")
-	ch := h2.Login.MustGet("/router-scripts/generations/1/changes")
+	chRec := h2.Login.Get("/router-scripts/generations/1/changes")
+	check(t, chRec.Code == 200 && chRec.Header().Get("Cache-Control") == "no-store", "changes headers")
+	ch := chRec.Body.String()
 	sitetest.AssertNoInline(t, "changes", ch)
 	has(html.UnescapeString(ch), `"10.40.1"`, `:local subUrl "•••"`, `:local image "•••"`, "secret values shown as •••")
 	lacks(ch, "s3cr3t-image", "proxier.test/s/", "files.example.com/subscription")
@@ -226,7 +228,11 @@ func TestGenerateFormGenerationPageAndFetchFlow(t *testing.T) {
 	check(t, unauth.Code == 303 && strings.HasPrefix(unauth.Header().Get("Location"), "/login") && dl.Code == 200 &&
 		dl.Body.String() == string(rscriptstest.Must(h2.Mod.Generations.Body(ctx, gid, access.All))(t)) &&
 		dl.Header().Get("Content-Disposition") == `attachment; filename="fresh-router-Dacha-v1.rsc"` && dl.Header().Get("Cache-Control") == "no-store" && len(h2.Events("")) == before, "download")
-	after := func() string { return h2.Login.MustGet("/router-scripts/generations/1/after") }
+	after := func() string {
+		r := h2.Login.Get("/router-scripts/generations/1/after")
+		check(t, r.Code == 200 && r.Header().Get("Cache-Control") == "no-store" && !strings.Contains(r.Body.String(), "<html"), "after headers")
+		return r.Body.String()
+	}
 	newFetch := func() {
 		h2.Login.MustRedirect("/router-scripts/generations/1/fetch-url", url.Values{}, "/router-scripts/generations/1#fetch-url")
 	}

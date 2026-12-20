@@ -276,7 +276,11 @@ func List(ctx context.Context, q sqlx.QueryerContext, f Filter) ([]Event, error)
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	return selectEvents(ctx, q, "list", query+" ORDER BY id DESC LIMIT ?", append(args, cmp.Or(f.Limit, 50))...)
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	return selectEvents(ctx, q, "list", query+" ORDER BY id DESC LIMIT ?", append(args, limit)...)
 }
 
 type Subscriber struct {

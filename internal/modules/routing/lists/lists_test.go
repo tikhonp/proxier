@@ -139,6 +139,9 @@ func TestMembersOwnershipAndMarks(t *testing.T) {
 	sitetest.Must(t, h.Mod.Lists.Remove(bg, p, access.All, anthropic, "admin"))
 	m := h.Marks.Changes()
 	h.Check(len(m) == before+1 && m[len(m)-1].Lists[0] == p && owner(t, h, p, "claude.ai", false) == "mine", "handover failed")
+	h.Exec(`DELETE FROM routing_snapshots WHERE service_id = ?`, mine)
+	_, err = h.Mod.Lists.View(bg, p, nil)
+	h.Check(errors.Is(err, store.ErrNotFound), "missing snapshot: %v", err)
 }
 
 func TestGuard(t *testing.T) {

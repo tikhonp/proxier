@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -116,21 +117,50 @@ func TestOpenSessionAndWiring(t *testing.T) {
 	raw, _ := json.Marshal(ev[0].Payload)
 	e.Check(len(ev) == 1 && ev[0].Actor == events.MemberActor(1) && ev[0].Subject == shadowrocket.Subject(e.ID) && !strings.Contains(string(raw), "pxa_"), "opened: %+v", ev)
 
-	sitetest.ExpectCode(t, e.do("GET", "/base", "", "", ""), http.StatusUnauthorized)
-	sitetest.ExpectCode(t, e.Do(sitetest.Req{Path: agent.APIPrefix + "/base", Cookies: []*http.Cookie{e.Login.Cookie}}), http.StatusUnauthorized)
 	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusOK)
+	second := e.open(agent.Open{For: 30 * time.Minute})
+	ended := e.do("GET", "/base", op.Token, "", "")
+	sitetest.ExpectCode(t, ended, http.StatusUnauthorized)
+	e.Check(strings.Contains(ended.Body.String(), "session ended"), "ended: %s", ended.Body.String())
+	closed := e.Events("routing.shadowrocket_agent_session_closed")
+	e.Check(len(closed) == 1 && closed[0].Payload["reason"] == "replaced", "replaced: %+v", closed)
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"unknown": e.do("GET", "/base", "pxa_"+strings.Repeat("A", 43), "", ""),
+		"none":    e.do("GET", "/base", "", "", ""),
+		"cookie":  e.Do(sitetest.Req{Path: agent.APIPrefix + "/base", Cookies: []*http.Cookie{e.Login.Cookie}}),
+	} {
+		e.Check(rec.Code == ended.Code && rec.Body.String() == ended.Body.String() && rec.Header().Get("WWW-Authenticate") == ended.Header().Get("WWW-Authenticate"), "%s differed from ended", name)
+	}
+
+	for range 60 {
+		sitetest.ExpectCode(t, e.do("GET", "/base", second.Token, "", ""), http.StatusOK)
+	}
+	lim := e.do("GET", "/base", second.Token, "", "")
+	ra, _ := strconv.Atoi(lim.Header().Get("Retry-After"))
+	e.Check(lim.Code == http.StatusTooManyRequests && ra >= 1 && ra <= 61, "rate limit: %d %q", lim.Code, lim.Header().Get("Retry-After"))
+	e.Advance(time.Minute)
+	sitetest.ExpectCode(t, e.do("GET", "/base", second.Token, "", ""), http.StatusOK)
+	e.Exec(`UPDATE routing_shadowrocket_agent_sessions SET requests = 600 WHERE id = ?`, second.SessionID)
+	sitetest.ExpectCode(t, e.do("GET", "/base", second.Token, "", ""), http.StatusTooManyRequests)
 
 	other := routingtest.Must(e.Mod.Shadowrocket.Create(bg, routingtest.Owner, shadowrocket.New{Name: "ipad", ListID: 1, Policy: "PROXY", Base: base}, "admin"))(t)
-	e.Check(errors.Is(ag.Revoke(bg, other, op.SessionID, "admin"), agent.ErrNotFound), "revoke other")
-	sitetest.Must(t, ag.Revoke(bg, e.ID, op.SessionID, events.MemberActor(1)))
-	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusUnauthorized)
+	e.Check(errors.Is(ag.Revoke(bg, other, second.SessionID, "admin"), agent.ErrNotFound), "revoke other")
+	sitetest.Must(t, ag.Revoke(bg, e.ID, second.SessionID, events.MemberActor(1)))
+	sitetest.ExpectCode(t, e.do("GET", "/base", second.Token, "", ""), http.StatusUnauthorized)
 
-	e.open(agent.Open{For: 30 * time.Minute})
+	third := e.open(agent.Open{For: 30 * time.Minute})
 	e.Advance(31 * time.Minute)
+	sitetest.ExpectCode(t, e.do("GET", "/base", third.Token, "", ""), http.StatusUnauthorized)
 	e.RunSched(agent.JobType)
-	closed := e.Events("routing.shadowrocket_agent_session_closed")
-	e.Check(len(closed) == 2 && closed[1].Payload["reason"] == "expired" && strings.HasPrefix(closed[1].Actor, "job:"), "closed: %+v", closed)
+	closed = e.Events("routing.shadowrocket_agent_session_closed")
+	n, err := ag.Expire(bg, "job:8")
+	e.Check(err == nil && n == 0 && len(closed) == 3 && closed[2].Payload["reason"] == "expired" && strings.HasPrefix(closed[2].Actor, "job:"), "expired: n=%d err=%v %+v", n, err, closed)
+	fourth := e.open(agent.Open{For: 30 * time.Minute})
+	e.Advance(time.Hour)
 	op = e.open(agent.Open{})
+	closed = e.Events("routing.shadowrocket_agent_session_closed")
+	last := closed[len(closed)-1]
+	e.Check(last.Payload["reason"] == "expired" && last.Payload["session"] == float64(fourth.SessionID), "unrecorded expiry: %+v", last)
 	sitetest.Must(t, e.Mod.Shadowrocket.Delete(bg, e.ID, access.All, "admin"))
 	sitetest.ExpectCode(t, e.do("GET", "/base", op.Token, "", ""), http.StatusUnauthorized)
 }

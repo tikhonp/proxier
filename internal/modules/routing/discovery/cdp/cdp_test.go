@@ -115,8 +115,29 @@ func TestRealChromium(t *testing.T) {
 	if v, err := b.Version(ctx); err != nil || !strings.Contains(v, "Chrome") {
 		t.Fatalf("version %q: %v", v, err)
 	}
-	res, err := b.Visit(ctx, discovery.Visit{URL: "http://" + net.JoinHostPort(pageHost, port) + "/", Path: "direct", Links: discovery.Links, MaxHosts: 300, Site: pageHost, PageTimeout: 30 * time.Second})
-	if err != nil || res.Title != "Test page" || len(res.Pages) != 3 || !bytes.HasPrefix(res.Pages[0].Screenshot, []byte{0xff, 0xd8}) {
+	page := "http://" + net.JoinHostPort(pageHost, port) + "/"
+	res, err := b.Visit(ctx, discovery.Visit{URL: page, Path: "direct", Links: discovery.Links, MaxHosts: 300, Site: pageHost, PageTimeout: 30 * time.Second})
+	if err != nil || res.Title != "Test page" || len(res.Pages) != 3 || res.Pages[1].URL != page+"a" || res.Pages[2].URL != page+"b" || !bytes.HasPrefix(res.Pages[0].Screenshot, []byte{0xff, 0xd8}) {
 		t.Fatalf("result: %+v %v", res, err)
+	}
+	for _, pg := range res.Pages {
+		if !pg.Loaded || pg.Status != 200 {
+			t.Errorf("page %s: loaded=%v status=%d", pg.URL, pg.Loaded, pg.Status)
+		}
+	}
+	var gif, moved, landed, failed bool
+	for _, q := range res.Requests {
+		for i, p := range []string{"", "a", "b"} {
+			if q.URL == page+p && q.Page != i {
+				t.Errorf("%s on page %d, want %d", q.URL, q.Page, i)
+			}
+		}
+		gif = gif || strings.HasSuffix(q.URL, "/pixel.gif") && q.Status == 200 && q.Host == pageHost
+		moved = moved || strings.HasSuffix(q.URL, "/moved.gif") && q.Status == 302
+		landed = landed || strings.HasSuffix(q.URL, "/pixel.gif?moved") && q.Status == 200
+		failed = failed || q.Host == "no-such-host.invalid" && strings.HasPrefix(q.Failed, "net::ERR_")
+	}
+	if !gif || !moved || !landed || !failed {
+		t.Errorf("requests: %+v", res.Requests)
 	}
 }

@@ -72,6 +72,9 @@ func TestQueryHelpersAndColumnTypes(t *testing.T) {
 	if ok, err := db.Exists(ctx, d.R, `SELECT count(*) FROM items WHERE name = ?`, "alpha"); err != nil || !ok {
 		t.Fatalf("Exists = %v, %v", ok, err)
 	}
+	if _, err := db.PruneBatches(ctx, d, 0, `DELETE FROM items LIMIT ?`); err == nil {
+		t.Fatal("PruneBatches accepted batchSize=0")
+	}
 	if n, err := db.PruneBatches(ctx, d, 1, `DELETE FROM items WHERE id IN (SELECT id FROM items ORDER BY id LIMIT ?)`); err != nil || n != 2 {
 		t.Fatalf("PruneBatches = %d, %v", n, err)
 	}

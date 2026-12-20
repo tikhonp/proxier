@@ -124,24 +124,28 @@ func (m *Module) Search(ctx context.Context, w access.Who, q string, limit int) 
 	return out, err
 }
 func (m *Module) NameSubjects(ctx context.Context, typ string, ids []string) (map[string]ui.SubjectRef, error) {
-	out := map[string]ui.SubjectRef{}
+	var parsed []int64
 	for _, id := range ids {
-		n, err := strconv.ParseInt(id, 10, 64)
-		if err != nil {
-			continue
-		}
-		switch typ {
-		case "router_script":
-			if s, err := m.Scripts.Get(ctx, n); err == nil {
-				out[id] = ui.SubjectRef{Label: s.Name, Href: pages.ScriptHref(n)}
-			}
-		case "generation":
-			if g, err := m.Generations.Get(ctx, n, access.All); err == nil {
-				out[id] = ui.SubjectRef{Label: g.RouterName + " · " + g.Script + " v" + strconv.Itoa(g.Version), Href: pages.GenerationHref(n)}
-			}
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+			parsed = append(parsed, n)
 		}
 	}
-	return out, nil
+	out := map[string]ui.SubjectRef{}
+	var names map[int64]string
+	var href func(int64) string
+	var err error
+	switch typ {
+	case "router_script":
+		names, err = m.Scripts.Names(ctx, parsed)
+		href = pages.ScriptHref
+	case "generation":
+		names, err = m.Generations.Names(ctx, parsed)
+		href = pages.GenerationHref
+	}
+	for id, label := range names {
+		out[strconv.FormatInt(id, 10)] = ui.SubjectRef{Label: label, Href: href(id)}
+	}
+	return out, err
 }
 
 var _ interface {

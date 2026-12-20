@@ -210,7 +210,10 @@ func (s *Service) Create(ctx context.Context, owner int64, name, title, descript
 		s.rec(ctx, tx, &err, "subscription.created", id, actor, map[string]any{"name": name})
 		return err
 	})
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Subscription, error) {
 	r, err := getSub(ctx, s.d.DB.R, id, scope)

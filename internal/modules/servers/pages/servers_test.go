@@ -639,6 +639,9 @@ func TestNewServerTemplateVersionRefresh(t *testing.T) {
 	has(t, h.Login.MustPost("/servers/new/summary", form, 200), `<option value="1" selected`, `name="params_for" value="`+tid+`:1"`)
 	form.Set("params_for", tid+":1")
 	lacks(t, h.Login.MustPost("/servers/new/summary", form, 200), `id="srv-ver"`, `id="params"`)
+	unpub, err := h.Mod.Templates.Create(bg, "Unpublished", "unpub", "", "admin")
+	must(t, err)
+	hRun(h, G("/servers/new?template="+sid(unpub), "Will be created"), P("/servers", newServerForm(h, "template", sid(unpub), "version", ""), 422, "has no published version"))
 	hRun(h, R("/servers", newServerForm(h, "version", "6", "param.letsencrypt_email", "me@example.com"), "/servers/*"))
 	srvs := listSrvs(h)
 	eq(t, len(srvs) == 1 && srvs[0].TemplateVersion == 6, "servers: %+v", srvs)
@@ -755,6 +758,8 @@ func TestStackTab(t *testing.T) {
 			check(t, page(h, base+"/stack/diff/"+sid(d.ID)), s("xray-config.json", "•••client_uuid (old)•••", "•••client_uuid (new)•••"), s(oldUUID))
 		}
 	}
+	_, _ = h.App.DB.W.Exec(`UPDATE servers_deployed_files SET content = ? WHERE deployment_id = ? AND path = 'site/index.html'`, []byte("corrupt"), cur.ID)
+	hRun(h, step{p: base + "/stack/files/" + sid(cur.ID) + "/xray-config.json", ns: true, has: s(secret["xhttp_path"], secret["client_uuid"])})
 }
 func TestRolloutPage(t *testing.T) {
 	h := newH(t)

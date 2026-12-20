@@ -184,6 +184,13 @@ func TestSignInLockoutSessionsAndPasswords(t *testing.T) {
 		e.must(e.st.Set(e.ctx, "admin", "security", map[string]string{"security.lockout_failures": "3"}))
 		e.failN("5.5.5.5", 3)
 		e.check(errors.As(e.signInErr("admin", goodPassword, "5.5.5.5"), &le), "custom lockout")
+		e.failN("6.6.6.6", 2)
+		failsBefore := e.events("auth.sign_in_failed")
+		e.db.W.MustExec(`CREATE TRIGGER fail_lock BEFORE INSERT ON events WHEN NEW.type = 'auth.locked' BEGIN SELECT RAISE(ABORT, 'audit'); END`)
+		err = e.signInErr("admin", "wrong password!!", "6.6.6.6")
+		e.db.W.MustExec(`DROP TRIGGER fail_lock`)
+		e.check(err != nil && !errors.Is(err, auth.ErrWrongCredentials) && e.events("auth.sign_in_failed") == failsBefore &&
+			e.count(`SELECT COUNT(*) FROM sign_in_attempts WHERE ip = '6.6.6.6'`) == 2, "lockout audit rollback: %v", err)
 
 		e.advance(10 * 24 * time.Hour)
 		e.check(!e.signIn("1.1.1.1").NewIP, "10d later is not new")
@@ -402,6 +409,7 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		e.wantErr(e.s.DisableTOTP(e.ctx, 1, "wrong password!!"), auth.ErrWrongCredentials)
 		e.must(e.s.DisableTOTP(e.ctx, 1, goodPassword))
 		e.wantErr(e.s.DisableTOTP(e.ctx, 1, goodPassword), auth.ErrTOTPOff)
+		e.check(e.events("auth.totp_disabled") == 1 && e.signIn("1.1.1.1").Session.Token != "", "disable totp")
 		setup2 := must1(e.s.BeginTOTP(e.ctx, s1, goodPassword))(t)
 		e.advance(auth.TOTPSetupTTL + time.Second)
 		e.wantErr(e.s.EnableTOTP(e.ctx, s1, setup2.Token, auth.CodeAt(setup2.Secret, e.now)), auth.ErrSetupExpired)
@@ -475,6 +483,7 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		e.wantErr(e.addPasskey(a, "Key"), auth.ErrPasskeyRejected)
 		a.Origin = origin
 		e.must(e.addPasskey(a, " MacBook "))
+		e.check(strings.Contains(e.lastPayload("auth.passkey_added"), `"name":"MacBook"`), "passkey added payload")
 		e.wantErr(e.addPasskey(a, "Dup"), auth.ErrPasskeyRejected)
 
 		e.enableTOTP()
@@ -503,24 +512,32 @@ func TestTOTPAndPasskeys(t *testing.T) {
 		opts, tok, _ = e.s.BeginPasskeySignIn()
 		e.advance(auth.CeremonyTTL)
 		e.wantErr(errOf(e.s.FinishPasskeySignIn(e.ctx, tok, a.Get(opts), "2.2.2.2", ua)), auth.ErrCeremonyExpired)
+		tmp := authtest.New(t, origin)
 		opts, tok, _ = e.s.BeginPasskey(e.ctx, s1, "X", goodPassword)
-		e.wantErr(e.s.FinishPasskey(e.ctx, auth.Session{ID: 2, MemberID: 1}, tok, a.Create(opts)), auth.ErrCeremonyExpired)
+		e.wantErr(e.s.FinishPasskey(e.ctx, auth.Session{ID: 2, MemberID: 1}, tok, tmp.Create(opts)), auth.ErrCeremonyExpired)
 		opts, tok, _ = e.s.BeginPasskey(e.ctx, s1, "X", goodPassword)
 		e.wantErr(errOf(e.s.FinishPasskeySignIn(e.ctx, tok, a.Get(opts), "2.2.2.2", ua)), auth.ErrCeremonyExpired)
 		opts, tok, _ = e.s.BeginPasskeySignIn()
-		e.wantErr(e.s.FinishPasskey(e.ctx, s1, tok, a.Create(opts)), auth.ErrCeremonyExpired)
+		e.wantErr(e.s.FinishPasskey(e.ctx, s1, tok, tmp.Create(opts)), auth.ErrCeremonyExpired)
 
 		stranger := authtest.New(t, origin)
 		stranger.User = a.User
+		failed := e.events("auth.sign_in_failed")
 		e.wantErr(errOf(e.passkeySignIn(stranger, "1.1.1.1")), auth.ErrPasskeyRejected)
+		e.check(e.events("auth.sign_in_failed") == failed+1 && strings.Contains(e.lastPayload("auth.sign_in_failed"), `"stage":"passkey"`), "unknown passkey audit")
 		e.failN("9.9.9.9", 5)
 		var locked *auth.LockedError
 		e.check(errors.As(errOf(e.passkeySignIn(a, "9.9.9.9")), &locked), "locked passkey")
+		a.Count = 12
+		e.must(errOf(e.passkeySignIn(a, "8.8.8.8")))
 
 		e.wantErr(e.s.RemovePasskey(e.ctx, 1, keys[0].ID, "wrong password!!"), auth.ErrWrongCredentials)
 		e.must(e.s.RemovePasskey(e.ctx, 1, keys[0].ID, goodPassword))
+		e.check(strings.Contains(e.lastPayload("auth.passkey_removed"), `"name":"MacBook"`), "passkey removed payload")
 		e.wantErr(e.s.RemovePasskey(e.ctx, 1, keys[0].ID, goodPassword), auth.ErrNoPasskey)
+		failed = e.events("auth.sign_in_failed")
 		e.wantErr(errOf(e.passkeySignIn(a, "2.2.2.2")), auth.ErrPasskeyRejected)
+		e.check(e.events("auth.sign_in_failed") == failed+1 && strings.Contains(e.lastPayload("auth.sign_in_failed"), `"stage":"passkey"`), "removed passkey audit")
 
 		anna := e.addMember("anna")
 		sess, b := auth.Session{ID: 2, MemberID: anna}, authtest.New(t, origin)

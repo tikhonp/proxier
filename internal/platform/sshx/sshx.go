@@ -665,7 +665,10 @@ func (c *Client) runBounded(ctx context.Context, timeout, defaultTimeout time.Du
 		}
 		done <- fn(func(abort func()) { abortCh <- abort })
 	}()
-	timer := time.NewTimer(cmp.Or(timeout, defaultTimeout))
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var ending error
 	select {
@@ -800,15 +803,17 @@ func (c *Client) writeSFTP(ctx context.Context, path string, data []byte, mode f
 		dst, ok := path, false
 		if atomic {
 			dst += ".proxier-tmp"
+		}
+		f, err := sc.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			return fmt.Errorf("sshx: create %s: %w", dst, err)
+		}
+		if atomic {
 			defer func() {
 				if !ok {
 					_ = sc.Remove(dst)
 				}
 			}()
-		}
-		f, err := sc.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-		if err != nil {
-			return fmt.Errorf("sshx: create %s: %w", dst, err)
 		}
 		if _, err := f.Write(data); err != nil {
 			_ = f.Close()

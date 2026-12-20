@@ -272,7 +272,7 @@ func TestNewConfigPage(t *testing.T) {
 	cs, _ := h.Mod.Shadowrocket.List(bg(), access.All)
 	assert(t, len(cs) == 2, "import saved: %d", len(cs))
 	h.Up.Fail("/files/base.conf", 404)
-	p.post("/routing/shadowrocket/import-base", vals("config", "0", "import_url", u), 422, "Couldn&#39;t read it: HTTP 404")
+	p.post("/routing/shadowrocket/import-base", vals("config", "0", "base", "# keep-draft\n", "import_url", u), 422, "Couldn&#39;t read it: HTTP 404", "# keep-draft")
 	p.postCode("/routing/shadowrocket/import-base", vals("config", "0", "import_url", "file:///etc/passwd"), 422)
 	body := p.get("/routing/shadowrocket/1/base", "Edit base config of iphone", `data-code="shadowrocket"`, "js/editor.bundle.js", "RULE-SET,https://example.com/ads.list", `id="sr-form"`, `class="sr-form code-fill"`, `<section class="code-frame"`, `data-code-wrap`, `data-code-full`, `data-action="code.full"`, ">Wrap lines<", ">Full screen<", "In a code editor", "Leave the code, then full screen")
 	assert(t, regexp.MustCompile(`(?s)<div class="actions"><button type="submit" form="sr-form" class="pc-btn pc-pri" data-action="shadowrocket.save" data-code-save>Save</button>`).MatchString(body), "Save not in title block")

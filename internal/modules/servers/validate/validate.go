@@ -91,20 +91,22 @@ func Validate(ctx context.Context, in Input) finding.Report {
 			fs = append(fs, lintFile(mf.Validate, f, files, cp)...)
 		}
 	}
+	epLine := make(map[string]int, len(m.Endpoints))
+	for _, me := range m.Endpoints {
+		if _, dup := epLine[me.Key]; !dup {
+			epLine[me.Key] = me.Line
+		}
+	}
 	if EndpointFields != nil {
 		for _, e := range rendered.Endpoints {
-			line := 0
-			if i := slices.IndexFunc(m.Endpoints, func(me manifest.Endpoint) bool { return me.Key == e.Key }); i >= 0 {
-				line = m.Endpoints[i].Line
-			}
 			for _, msg := range EndpointFields(e) {
-				fs = append(fs, finding.Errorf("endpoints", manifest.Name, line, "endpoint %q: %s", e.Key, msg))
+				fs = append(fs, finding.Errorf("endpoints", manifest.Name, epLine[e.Key], "endpoint %q: %s", e.Key, msg))
 			}
 		}
 	}
 	if in.Previous != nil {
 		for _, e := range in.Previous.Endpoints {
-			if !slices.ContainsFunc(m.Endpoints, func(cur manifest.Endpoint) bool { return cur.Key == e.Key }) {
+			if _, ok := epLine[e.Key]; !ok {
 				fs = append(fs, finding.Warnf("endpoints", manifest.Name, 0, "endpoint %q of the previous version is gone: servers upgrading will lose it from their subscriptions", e.Key))
 			}
 		}

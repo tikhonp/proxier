@@ -580,11 +580,14 @@ func (h *handler) linkList(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	v, active, expiring := linksView{Empty: len(all) == 0, Alerted: map[int64]bool{}, Now: now, ClearHref: pick(name != "" || subID != 0 || state != "live" || expiringOn || alertsOn, "/links", "")}, 0, 0
+	v, active, expiring, liveAlerts := linksView{Empty: len(all) == 0, Alerted: map[int64]bool{}, Now: now, ClearHref: pick(name != "" || subID != 0 || state != "live" || expiringOn || alertsOn, "/links", "")}, 0, 0, 0
 	for _, r := range all {
-		alert := r.State != "deleted" && h.Links.HasAlert(r.Link, now)
+		alert := h.Links.HasAlert(r.Link, now)
 		if alert {
 			v.Alerted[r.ID] = true
+			if r.State != "deleted" {
+				liveAlerts++
+			}
 		}
 		if st := r.Status(now); st == "active" {
 			active++
@@ -598,7 +601,7 @@ func (h *handler) linkList(c *echo.Context) error {
 			v.Rows = append(v.Rows, r)
 		}
 	}
-	v.Line = loc.N("links.line.active", int64(active)) + " · " + loc.N("links.line.expiring", int64(expiring)) + pick(len(v.Alerted) > 0, " · "+loc.N("links.line.alerts", int64(len(v.Alerted))), "")
+	v.Line = loc.N("links.line.active", int64(active)) + " · " + loc.N("links.line.expiring", int64(expiring)) + pick(liveAlerts > 0, " · "+loc.N("links.line.alerts", int64(liveAlerts)), "")
 	q, hidden := web.NewQuery("name", name, "subscription", pick(subParam != "0", subParam, ""), "state", pick(state != "live", state, ""), "expiring", pick(expiringOn, "1", ""), "alerts", pick(alertsOn, "1", "")), map[string]string{}
 	if expiringOn {
 		hidden["expiring"] = "1"

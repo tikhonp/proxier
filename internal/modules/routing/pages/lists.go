@@ -325,9 +325,11 @@ func (h *handler) renderServiceLists(c *echo.Context, status int, it services.It
 	if err != nil {
 		return err
 	}
-	avail := slices.DeleteFunc(all, func(l lists.List) bool {
-		return slices.ContainsFunc(ms, func(m lists.Membership) bool { return m.List.ID == l.ID })
-	})
+	in := make(map[int64]bool, len(ms))
+	for _, m := range ms {
+		in[m.List.ID] = true
+	}
+	avail := slices.DeleteFunc(all, func(l lists.List) bool { return in[l.ID] })
 	return web.Render(c, status, serviceListsPage(h.sh(c, listPath, "lists.to_lists.title", A{"tag": it.Tag}), it, inLists(ctx, membershipNames(ms)), errMsg, avail))
 }
 func (h *handler) serviceLists(c *echo.Context, it services.Item) error {

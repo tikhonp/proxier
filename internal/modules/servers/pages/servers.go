@@ -839,7 +839,9 @@ func (h *handler) planGet(c ec, s srv, kind string) error {
 	case "redeploy":
 		t.Force = c.QueryParam("force") == "1"
 	case "upgrade":
-		t.Version = cmp.Or(web.QueryInt(c, "version"), ok1(h.Templates.Get(x, s.TemplateID)).DefaultVersion)
+		if t.Version = web.QueryInt(c, "version"); t.Version == 0 {
+			t.Version = ok1(h.Templates.Get(x, s.TemplateID)).DefaultVersion
+		}
 	case "rollback":
 		var err error
 		if t, err = h.Deploy.RollBack(x, s.ID); errors.Is(err, deploy.ErrNoRollBack) {
@@ -1002,11 +1004,9 @@ func (h *handler) renderRolloutPlan(c ec, status int, refused deploy.FieldErrors
 	byID, pDefs := h.serverMap(x), map[string]manifest.Parameter{}
 	if len(items) > 0 {
 		v.To = items[0].To
-		if ver, err := h.Templates.Version(x, byID[items[0].ServerID].TemplateID, items[0].To); err == nil {
-			if man, _ := manifest.Parse(ver.Files[manifest.Name]); man != nil {
-				for _, p := range man.Parameters {
-					pDefs[p.Key] = p
-				}
+		if man := h.loadManifest(x, byID[items[0].ServerID].TemplateID, items[0].To); man != nil {
+			for _, p := range man.Parameters {
+				pDefs[p.Key] = p
 			}
 		}
 	}
@@ -1141,13 +1141,14 @@ func (h *handler) stackTab(c ec, s srv) error {
 	return web.Render(c, 200, stackPage(h.sShell(c, T(x, "servers.stack.title", A{"name": s.Name})), v))
 }
 func (h *handler) stackFile(c ec, s srv) error {
-	p := strings.TrimPrefix(c.Param("*"), "/")
-	b, ok := h.openDeployedFiles(c.Request().Context(), h.loadDeployment(c, s).ID, nil)[p]
-	if !ok {
-		return echo.ErrNotFound
+	x, dep, p := c.Request().Context(), h.loadDeployment(c, s), strings.TrimPrefix(c.Param("*"), "/")
+	for _, f := range ok1(store.DeployedFiles(x, h.Store.DB.R, dep.ID)) {
+		if f.Path == p {
+			web.NoStore(c)
+			return web.Render(c, 200, stackCode(p, ui.Highlight(p, ok1(sealed.OpenFile(h.Vault, dep.ID, f.Path, f.Content))), ""))
+		}
 	}
-	web.NoStore(c)
-	return web.Render(c, 200, stackCode(p, ui.Highlight(p, b), ""))
+	return echo.ErrNotFound
 }
 func (h *handler) stackDiff(c ec, s srv) error {
 	x, dep := c.Request().Context(), h.loadDeployment(c, s)

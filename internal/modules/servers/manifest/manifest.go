@@ -128,9 +128,17 @@ func Parse(b []byte) (*Manifest, []finding.Finding) {
 		Name, Description, Dir string
 		Requires               *Requires
 		Ports                  []yaml.Node
-		Parameters             []Parameter
-		Generated              []Generated
-		Files                  []struct {
+		Parameters             []struct {
+			Key, Label, Type, Help string
+			Required, Secret       yaml.Node
+			Default, Sample        *string
+			Options                []string
+		}
+		Generated []struct {
+			Key, Kind, Prefix     string
+			Length, Bytes, Rotate yaml.Node
+		}
+		Files []struct {
 			Path, Validate string
 			Mode           yaml.Node
 		}
@@ -150,7 +158,7 @@ func Parse(b []byte) (*Manifest, []finding.Finding) {
 	}
 	m := &Manifest{
 		Name: raw.Name, Description: raw.Description, Dir: raw.Dir,
-		HasRequires: raw.Requires != nil, Parameters: raw.Parameters, Generated: raw.Generated, ProxyTest: raw.ProxyTest,
+		HasRequires: raw.Requires != nil, ProxyTest: raw.ProxyTest,
 	}
 	if raw.Requires != nil {
 		m.Requires = *raw.Requires
@@ -177,11 +185,45 @@ func Parse(b []byte) (*Manifest, []finding.Finding) {
 		}
 		return 0
 	}
-	for i := range m.Parameters {
-		m.Parameters[i].Line = lineAt("parameters", i)
+	parseBool := func(n yaml.Node, what string) bool {
+		if n.Kind == 0 {
+			return false
+		}
+		if n.Kind != yaml.ScalarNode {
+			addErr(n.Line, "%s must be a single value", what)
+		} else if n.Value == "true" || n.Value == "false" {
+			return n.Value == "true"
+		} else {
+			addErr(n.Line, "%s must be true or false", what)
+		}
+		return false
 	}
-	for i := range m.Generated {
-		m.Generated[i].Line = lineAt("generated", i)
+	parseInt := func(n yaml.Node, what string) int {
+		if n.Kind == 0 {
+			return 0
+		}
+		if n.Kind != yaml.ScalarNode {
+			addErr(n.Line, "%s must be a single value", what)
+		} else if v, err := strconv.Atoi(n.Value); err == nil {
+			return v
+		} else {
+			addErr(n.Line, "%s must be a whole number", what)
+		}
+		return 0
+	}
+	for i, rp := range raw.Parameters {
+		m.Parameters = append(m.Parameters, Parameter{
+			rp.Key, rp.Label, rp.Type, rp.Help,
+			parseBool(rp.Required, "required"), parseBool(rp.Secret, "secret"),
+			rp.Default, rp.Sample, rp.Options, lineAt("parameters", i),
+		})
+	}
+	for i, rg := range raw.Generated {
+		m.Generated = append(m.Generated, Generated{
+			rg.Key, rg.Kind, rg.Prefix,
+			parseInt(rg.Length, "length"), parseInt(rg.Bytes, "bytes"),
+			lineAt("generated", i), parseBool(rg.Rotate, "rotate"),
+		})
 	}
 	for _, c := range raw.Ports {
 		if num, proto, ok := strings.Cut(c.Value, "/"); c.Kind != yaml.ScalarNode {
@@ -230,9 +272,15 @@ func parseSteps(nodes []yaml.Node, what string, addErr func(int, string, ...any)
 	for i, c := range nodes {
 		pos := fmt.Sprintf("%s[%d]", what, i)
 		s := Step{Pos: pos, Line: c.Line, Args: map[string]any{}}
-		readArgs := func(node *yaml.Node) {
+		readArgs := func(node *yaml.Node, scope string) {
+			seen := map[string]bool{}
 			for j := 0; j+1 < len(node.Content); j += 2 {
 				k, vv := node.Content[j], node.Content[j+1]
+				if seen[k.Value] {
+					addErr(k.Line, "%s: %q is given twice", scope, k.Value)
+					continue
+				}
+				seen[k.Value] = true
 				if vv.Kind != yaml.ScalarNode {
 					addErr(vv.Line, "%s %s must be a single value", pos, k.Value)
 					continue
@@ -257,14 +305,14 @@ func parseSteps(nodes []yaml.Node, what string, addErr func(int, string, ...any)
 				continue
 			}
 			if s.Kind = c.Content[0].Value; s.Kind == "run" {
-				readArgs(&c)
+				readArgs(&c, pos)
 				break
 			}
 			if len(c.Content) > 2 {
 				addErr(c.Content[2].Line, "%s: %q is a step of its own; put its fields in a mapping under %q", pos, c.Content[2].Value, s.Kind)
 			}
 			if val := c.Content[1]; val.Kind == yaml.MappingNode {
-				readArgs(val)
+				readArgs(val, pos+" "+s.Kind)
 			} else if val.Kind != yaml.ScalarNode || val.Tag != "!!null" {
 				addErr(val.Line, "%s: %q takes fields in a mapping", pos, s.Kind)
 			}

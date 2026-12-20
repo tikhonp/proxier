@@ -102,7 +102,9 @@ func TestParseV2flyPortalsAndURL(t *testing.T) {
 	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	t.Cleanup(hang.Close)
 	f := &sources.Fetcher{Timeout: 50 * time.Millisecond}
+	start := time.Now()
 	_, _, errTO := f.Get(ctx, hang.URL, 100)
+	took := time.Since(start)
 	_, _, errFTP := f.Get(ctx, "ftp://example.com/x", 100)
-	chk(errTO != nil && errFTP != nil, "timeout=%v ftp=%v", errTO, errFTP)
+	chk(errTO != nil && took <= 2*time.Second && errFTP != nil, "timeout=%v (%v) ftp=%v", errTO, took, errFTP)
 }

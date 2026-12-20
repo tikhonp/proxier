@@ -111,7 +111,11 @@ func TestDeltasGapsTrafficAndRollup(t *testing.T) {
 		rr.Load1 = float64(i)
 		e.put(hour.Add(time.Duration(i)*5*time.Minute), rr)
 	}
-	e.put(e.Now.Add(-time.Hour), reading(20))
+	rRecent1, rRecent2 := reading(20), reading(21)
+	rRecent1.MemUsed, rRecent1.MemTotal, rRecent1.DiskUsed, rRecent1.DiskTotal = 50, 100, 50, 100
+	rRecent2.MemUsed, rRecent2.MemTotal, rRecent2.DiskUsed, rRecent2.DiskTotal = 50, 200, 50, 200
+	e.put(e.Now.Add(-time.Hour), rRecent1)
+	e.put(e.Now.Add(-55*time.Minute), rRecent2)
 	for _, at := range []time.Time{e.Now.Add(-31 * 24 * time.Hour), e.Now.Add(-time.Hour)} {
 		e.ok(e.DB.Write(bg, func(tx *sqlx.Tx) error {
 			return store.InsertCheckResult(bg, tx, store.CheckResult{ServerID: e.Server, Kind: "self", Vantage: "home", At: db.At(at), OK: true})
@@ -122,8 +126,10 @@ func TestDeltasGapsTrafficAndRollup(t *testing.T) {
 	left, _ := store.Samples(bg, e.DB.R, e.Server, db.At(hour.Add(-time.Hour)), db.At(e.Now))
 	s30, err30 := e.Svc.Series(bg, e.Server, stats.Range30d)
 	e.ok(err == nil && len(rows) == 1 && rows[0].Samples == 12 && rows[0].Load1 == 5.5 && rows[0].RXBytes == 11*500_000 && rows[0].TXBytes == 11*100_000 &&
-		rows[0].CPUPct.Valid && rows[0].CPUPct.Float64 == 10 && len(left) == 1 && dbtest.Count(t, e.DB, `SELECT count(*) FROM servers_check_results`) == 1 &&
-		err30 == nil && len(s30.Points) == 2 && s30.Hourly && e.Svc.Rollup(bg) == nil, "rollup: %+v", rows)
+		rows[0].CPUPct.Valid && rows[0].CPUPct.Float64 == 10 && len(left) == 2 && dbtest.Count(t, e.DB, `SELECT count(*) FROM servers_check_results`) == 1 &&
+		err30 == nil && len(s30.Points) == 2 && s30.Hourly &&
+		s30.Points[1].MemPct == 37.5 && s30.Points[1].DiskPct == 37.5 && s30.Points[1].MemTotal == 200 && s30.Points[1].DiskTotal == 200 &&
+		e.Svc.Rollup(bg) == nil, "rollup: %+v %+v", rows, s30.Points)
 	rows2, _ := store.HourlyRows(bg, e.DB.R, e.Server, db.At(hour.Add(-time.Hour)), db.At(hour.Add(time.Hour)))
 	e.ok(len(rows2) == 1 && rows2[0].Samples == 12, "idempotent rollup")
 }

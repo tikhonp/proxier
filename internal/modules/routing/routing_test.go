@@ -264,8 +264,11 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	handOver()
 	handOver()
 	r, err := h.Mod.Routers.Get(ctx, rtID, access.Owner(1))
+	ev := h.Events("routing.handed_over")
 	h.Check(h.Count(`SELECT (SELECT count(*) FROM routing_lists WHERE owner_id=2)+(SELECT count(*) FROM routing_routers WHERE owner_id=2)+(SELECT count(*) FROM routing_services WHERE owner_id=2)`) == 0 &&
-		len(h.Events("routing.handed_over")) == 1 && err == nil && r.ListID == list, "handover: %+v %v", r, err)
+		err == nil && r.ListID == list && len(ev) == 1 && ev[0].Subject.String() == "member:2" && ev[0].Actor == events.ActorSystem &&
+		ev[0].Payload["from"] == "anna" && ev[0].Payload["to"] == "admin" && ev[0].Payload["lists"] == float64(1) &&
+		ev[0].Payload["routers"] == float64(1) && ev[0].Payload["services"] == float64(1), "handover: %+v %v %+v", r, err, ev)
 
 	h2 := routingtest.New(t)
 	port, errRB, reg := h2.Mod.RouterRegistrar(), errors.New("rollback"), routing.RouterRegistration{Name: "Parents", Host: "10.20.3.1"}
@@ -361,8 +364,9 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 		refresh(a)
 	}
 	hp.RefreshCatalog()
-	hp.Exec(`INSERT INTO routing_catalog_entries (source, generation, kind, name) VALUES ('v2fly', 0, 'list', 'old')`)
+	hp.Exec(`INSERT INTO routing_catalog_entries (source, generation, kind, name) VALUES ('v2fly', 0, 'list', 'old'), ('iplist:main', 7, 'site', 'cut')`)
 	hp.Exec(`INSERT INTO routing_catalog_domains (source, generation, name, domain, exact) VALUES ('v2fly', 0, 'old', 'old.com', 0)`)
+	hp.Exec(`INSERT INTO routing_catalog_includes (generation, list, included) VALUES (0, 'old', 'c')`)
 	srID, _ := hp.Mod.Shadowrocket.Create(ctx, routingtest.Owner, shadowrocket.New{Name: "iphone", ListID: 1, Policy: "PROXY", Base: "[Rule]\n"}, "admin")
 	at := func(d time.Duration) string { return hp.Clock().Add(d).UTC().Format(db.TimeLayout) }
 	hp.Exec(`INSERT INTO routing_shadowrocket_fetches (config_id, at, ip) VALUES (?, ?, '192.0.2.9'), (?, ?, '192.0.2.9')`, srID, at(-91*24*time.Hour), srID, at(-89*24*time.Hour))
@@ -378,8 +382,14 @@ func TestOwnershipRegistrarPruneAndServersGuard(t *testing.T) {
 	st, e := hp.Job(hp.RunSched("routing.prune"))
 	var kept []string
 	sitetest.Must(t, hp.App.DB.R.Select(&kept, `SELECT service_id||':'||status||':'||suffix_count FROM routing_snapshots ORDER BY id`))
+	wb, wbOK, _ := hp.Mod.Refresh.Waiting(ctx, b)
 	hp.Check(st == "succeeded" && strings.Join(kept, " ") == fmt.Sprintf("%d:accepted:100 %d:rejected:5 %d:superseded:111 %d:accepted:112", b, b, a, a) &&
-		hp.Count(`SELECT count(*) FROM routing_catalog_domains WHERE name='old'`) == 0 && hp.Count(`SELECT count(*) FROM routing_shadowrocket_fetches`) == 1 &&
+		wbOK && wb.Count() == 5 &&
+		hp.Count(`SELECT count(*) FROM routing_catalog_entries e JOIN routing_catalog_sources s ON s.source=e.source WHERE e.generation<>s.generation`) == 0 &&
+		hp.Count(`SELECT count(*) FROM routing_catalog_domains WHERE name='old'`) == 0 &&
+		hp.Count(`SELECT count(*) FROM routing_catalog_includes WHERE generation=0`) == 0 &&
+		hp.Count(`SELECT count(*) FROM routing_catalog_entries WHERE name='c'`) == 1 &&
+		hp.Count(`SELECT count(*) FROM routing_shadowrocket_fetches`) == 1 &&
 		hp.Count(`SELECT count(*) FROM routing_imports`) == 2 && hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, ra) == 20 &&
 		hp.Count(`SELECT count(*) FROM routing_syncs WHERE router_id=?`, rb) == 3 && hp.Count(`SELECT count(*) FROM routing_tests`) == 1, "prune: st=%s %s kept=%v", st, e, kept)
 

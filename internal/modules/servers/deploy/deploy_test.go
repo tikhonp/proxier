@@ -488,14 +488,16 @@ func TestRotateChangesCredentialsAndLifecycle(t *testing.T) {
 	jv := must(hv.Mod.Deploy.Rotate(bg, idv, "admin"))
 	<-reached
 	_, pending := hv.Generated(idv)
-	ok(t, len(pending) == 2 && creds(t, hv, idv).Credential == oldV.Credential, "premature visibility")
+	duringV := creds(t, hv, idv)
+	ok(t, len(pending) == 2 && duringV.Credential == oldV.Credential && duringV.Params["path"] == oldV.Params["path"], "premature visibility")
 	release()
 	hv.Drain()
 	hv.MustJobState(jv, jobs.Succeeded)
 	afterG, leftG := hv.Generated(idv)
 	envAfter, _ := vpsFile(hv, ".env")
 	keys, _ := hv.Events("server.credentials_rotated")[0].Payload["keys"].([]any)
-	ok(t, creds(t, hv, idv).Credential == pending["client_uuid"] && len(leftG) == 0 && afterG["container_postfix"] == beforeG["container_postfix"] &&
+	afterV := creds(t, hv, idv)
+	ok(t, afterV.Credential == pending["client_uuid"] && afterV.Params["path"] == pending["xhttp_path"] && len(leftG) == 0 && afterG["container_postfix"] == beforeG["container_postfix"] &&
 		strings.Contains(envAfter, "CONTAINER_POSTFIX="+beforeG["container_postfix"]) && len(keys) == 2, "commit")
 	rows, _ := store.GeneratedValues(bg, hv.App.DB.R, idv)
 	for _, r := range rows {
@@ -538,7 +540,8 @@ func TestRotateChangesCredentialsAndLifecycle(t *testing.T) {
 		jr := runJob(h, j, err, jobs.Failed)
 		afterX, _ := vpsFile(h, "xray-config.json")
 		v, pend := h.Generated(id)
-		ok(t, jr.ErrorStep == c.step && creds(t, h, id).Credential == old.Credential && len(pend) == 0 && v["client_uuid"] == old.Credential &&
+		nowC := creds(t, h, id)
+		ok(t, jr.ErrorStep == c.step && nowC.Credential == old.Credential && nowC.Params["path"] == old.Params["path"] && len(pend) == 0 && v["client_uuid"] == old.Credential &&
 			strings.Contains(h.Log(j), c.wantLog) && (!c.restored || afterX == beforeX), "%s", c.name)
 		wantEvent(t, h, "server.redeploy_failed", 1, map[string]any{"kind": "rotate", "step": c.step, "restored": c.restored})
 		wantEvent(t, h, "server.credentials_rotated", 0, nil)
@@ -563,17 +566,27 @@ func TestRotateChangesCredentialsAndLifecycle(t *testing.T) {
 	hi.StopJobs()
 	hi.MustJobState(j1, jobs.Interrupted)
 	_, pend1 := hi.Generated(idi)
+	ok(t, len(pend1) == 2, "pending count")
 	up, relUp := hi.VPS.Hold(remote.OpComposeUp)
 	defer relUp()
 	hi.StartJobs()
-	<-up
+	hi.WaitFor("queued rotation", func() bool {
+		select {
+		case <-up:
+			return true
+		default:
+			j, _ := hi.App.Jobs.Job(bg, j2)
+			return j.State == jobs.Failed
+		}
+	})
 	hi.MustJobState(j1, jobs.Succeeded)
 	vals1, _ := hi.Generated(idi)
-	ok(t, vals1["client_uuid"] == pend1["client_uuid"], "pending replaced")
+	ok(t, vals1["client_uuid"] == pend1["client_uuid"] && vals1["xhttp_path"] == pend1["xhttp_path"], "pending replaced")
 	relUp()
 	hi.Drain()
 	hi.MustJobState(j2, jobs.Succeeded)
-	ok(t, len(hi.Events("server.credentials_rotated")) == 2, "2nd rotate")
+	_, leftI := hi.Generated(idi)
+	ok(t, len(leftI) == 0 && len(hi.Events("server.credentials_rotated")) == 2, "2nd rotate")
 
 	hc, idc := serverstest.NewActive(t)
 	oldC := creds(t, hc, idc)
@@ -589,7 +602,8 @@ func TestRotateChangesCredentialsAndLifecycle(t *testing.T) {
 	hc.MustJobState(rest, jobs.Succeeded)
 	afterC, _ := vpsFile(hc, "xray-config.json")
 	_, pendC := hc.Generated(idc)
-	ok(t, rest != 0 && strings.Contains(hc.Log(jc), fmt.Sprintf("restore queued as job #%d", rest)) && afterC == beforeC && len(pendC) == 0 && creds(t, hc, idc).Credential == oldC.Credential, "cancel restore")
+	nowC := creds(t, hc, idc)
+	ok(t, rest != 0 && strings.Contains(hc.Log(jc), fmt.Sprintf("restore queued as job #%d", rest)) && afterC == beforeC && len(pendC) == 0 && nowC.Credential == oldC.Credential && nowC.Params["path"] == oldC.Params["path"], "cancel restore")
 	wantEvent(t, hc, "server.redeployed", 1, map[string]any{"kind": "restore"})
 }
 

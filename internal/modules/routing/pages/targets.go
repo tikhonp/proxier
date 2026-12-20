@@ -155,7 +155,7 @@ func (h *handler) registerTargets(rt web.AreaRoutes) {
 	rt.Manage.POST(routersPath, h.routerCreate)
 	rt.View.GET(routersPath+"/:id", withID(loadR, h.routerPage))
 	rt.Manage.POST(routersPath+"/:id/sync", routerJob(h.Routers.SyncNow, "?synced=1", routers.ErrNotActive))
-	rt.Manage.POST(routersPath+"/:id/preview", routerJob(h.Routers.Preview, "#preview"))
+	rt.Manage.POST(routersPath+"/:id/preview", routerJob(h.Routers.Preview, "#preview", routers.ErrNotActive))
 	rt.View.GET(routersPath+"/:id/preview", withID(loadR, h.routerPreviewArea))
 	rt.View.GET(routersPath+"/:id/syncs/:sync", withSubID("sync", loadR, getSync, routers.ErrNotFound, func(c *echo.Context, r routers.Router, sy routers.Sync) error {
 		ctx := c.Request().Context()
@@ -853,7 +853,9 @@ func (h *handler) srImportBase(c *echo.Context) error {
 			return err
 		}
 	}
-	if v.Base, err = h.Shadowrocket.ImportBase(ctx, v.ImportURL); err == nil {
+	imported, err := h.Shadowrocket.ImportBase(ctx, v.ImportURL)
+	if err == nil {
+		v.Base = imported
 		return h.renderSRForm(c, http.StatusOK, v)
 	}
 	if ctx.Err() != nil {

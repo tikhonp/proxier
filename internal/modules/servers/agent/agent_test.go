@@ -220,6 +220,7 @@ func TestSessionLifecycleWritesAndContext(t *testing.T) {
 	cxRec := e.do("GET", "/context", op.Token, nil)
 	e.status(cxRec, 200)
 	var cx struct {
+		Problem  string                `json:"problem"`
 		Previews []string              `json:"previews"`
 		Report   *struct{ Errors int } `json:"report"`
 		Job      *struct {
@@ -229,11 +230,14 @@ func TestSessionLifecycleWritesAndContext(t *testing.T) {
 		Diff  []map[string]any  `json:"diff"`
 		Links map[string]string `json:"links"`
 	}
-	e.ok(json.Unmarshal(cxRec.Body.Bytes(), &cx) == nil && cx.Job != nil && cx.Job.ID == job.ID && len(cx.Job.Log) > 0 && cx.Report != nil &&
+	e.ok(json.Unmarshal(cxRec.Body.Bytes(), &cx) == nil && cx.Problem != "" && cx.Job != nil && cx.Job.ID == job.ID && len(cx.Job.Log) > 0 && cx.Report != nil &&
 		cx.Diff != nil && len(cx.Previews) == 1 && cx.Previews[0] == sv.Name && cx.Links["draft"] != "" && cx.Links["docs_manifest"] != "", "context")
+	jobSec := e.H.JobSecrets(job.ID)
 	gen, _ := e.H.Generated(sid)
+	e.ok(strings.TrimSpace(stored) != "" && len(jobSec)+len(gen) > 0 && len(gen) > 0, "no secrets to check")
 	combined := pv.Body.String() + cxRec.Body.String()
-	for _, m := range []map[string]string{e.H.JobSecrets(job.ID), gen} {
+	e.ok(!strings.Contains(combined, serverstest.DefaultRootPassword), "leaked root password")
+	for _, m := range []map[string]string{jobSec, gen} {
 		for k, v := range m {
 			e.ok(len(v) < 6 || !strings.Contains(combined, v), "leaked %s", k)
 		}

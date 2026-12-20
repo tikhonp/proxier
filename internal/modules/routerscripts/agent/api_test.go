@@ -136,6 +136,9 @@ func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	sitetest.ExpectCode(t, r, 200)
 	sitetest.MustNotContain(t, r.Body.String(), leaks...)
 	sitetest.MustContain(t, r.Body.String(), "Duplicate parameter lanNet.", "MASKED-BY-PROXIER!", "proxierKey")
+	uh := e.do("POST", "/draft/check", op.Token, "", strings.Replace(edited, "# router admin password\n# @secret\n", "# router admin password\n", 1))
+	sitetest.ExpectCode(t, uh, 422)
+	sitetest.MustNotContain(t, uh.Body.String(), leaks...)
 	check(t, e.draftBody() == stored, "draft unchanged")
 	d := rscriptstest.Must(sc.Draft(bg, e.ID))(t)
 	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, strings.Replace(d.Body, "pass word 1", "pass word 2", 1), "admin"))(t)
@@ -184,6 +187,18 @@ func TestAgentCRLFLifecycleAndDocs(t *testing.T) {
 		sitetest.Must(t, c.close(o))
 		checkClosed(c.reason, o.Token)
 	}
+	first := e.open(agent.Open{For: 30 * time.Minute})
+	second := e.open(agent.Open{For: 30 * time.Minute})
+	checkClosed("replaced", first.Token)
+	e.H.Advance(time.Hour)
+	exp401 := e.do("GET", "/draft", second.Token, "", "")
+	for _, r := range []*httptest.ResponseRecorder{e.do("GET", "/draft", "pxa_"+strings.Repeat("A", 43), "", ""), e.do("GET", "/draft", "", "", "")} {
+		check(t, exp401.Code == 401 && r.Code == 401 && r.Body.String() == exp401.Body.String() && r.Header().Get("WWW-Authenticate") == exp401.Header().Get("WWW-Authenticate"), "identical 401")
+	}
+	check(t, rscriptstest.Must(ag.Expire(bg, "job:7"))(t) == 1 && rscriptstest.Must(ag.Expire(bg, "job:8"))(t) == 0, "expire")
+	checkClosed("expired", second.Token)
+	ev := e.H.Events("routerscript.agent_session_closed")
+	check(t, ev[len(ev)-1].Actor == "job:7", "expire actor")
 	other := e.H.Script("other", paramstest.WithEnd(paramstest.Today()))
 	rscriptstest.Must(sc.EditDraft(bg, other, "admin"))(t)
 	o := e.open(agent.Open{ScriptID: other})

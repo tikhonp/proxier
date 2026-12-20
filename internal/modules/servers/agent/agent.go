@@ -534,7 +534,9 @@ func (s *Service) previewDraft(c *echo.Context) error {
 	for _, f := range pv.Files {
 		item := map[string]any{"path": f.Path, "mode": strconv.FormatUint(uint64(f.Mode.Perm()), 8), "size": len(f.Content)}
 		if utf8.Valid(f.Content) {
-			item["content"] = string(f.Content)
+			if len(f.Content) > 0 {
+				item["content"] = string(f.Content)
+			}
 		} else {
 			item["binary"] = true
 		}

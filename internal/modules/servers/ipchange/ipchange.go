@@ -84,8 +84,8 @@ type (
 		ServerID int64  `json:"server_id"`
 		From     string `json:"from"`
 		To       string `json:"to"`
-		Keep     bool   `json:"keep,omitempty"`
-		Force    bool   `json:"force,omitempty"`
+		Keep     bool   `json:"keep"`
+		Force    bool   `json:"force"`
 	}
 )
 

@@ -69,8 +69,18 @@ func PlainArgs(m map[string]any) Args {
 	return out
 }
 func Truncate(s string, maxRunes int, suffix string) string {
-	if r := []rune(s); len(r) > maxRunes {
-		return string(r[:maxRunes]) + suffix
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i] + suffix
+		}
+		n++
 	}
 	return s
 }
