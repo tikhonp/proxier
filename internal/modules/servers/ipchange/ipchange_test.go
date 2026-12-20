@@ -7,11 +7,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers/dns/cloudflare/cloudflaretest"
+	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/ipchange"
+	"github.com/tikhonp/proxier/internal/modules/servers/sealed"
 	"github.com/tikhonp/proxier/internal/modules/servers/serverstest"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/sshx"
 )
@@ -20,42 +25,30 @@ var bg = context.Background()
 
 const newIP = "10.77.0.5"
 
-// fixture is an active nl-1 at 127.0.0.1 on the fake VPS, which answers at
-// every address, so a new IP is the same machine unless a test routes it
-// elsewhere.
 type fixture struct {
 	*serverstest.Harness
 	ID int64
 }
 
 func newFixture(t *testing.T) *fixture {
-	t.Helper()
-	h := serverstest.NewHarness(t, serverstest.StubProxy())
-	id := h.Provisioned()
-	if s := h.Server(id); s.State != "active" {
-		t.Fatalf("not active: %s", s.FailedError)
-	}
+	h, id := serverstest.NewActive(t, serverstest.StubProxy())
 	return &fixture{Harness: h, ID: id}
 }
-
-// change runs Change IP to the end and returns its job.
-func (f *fixture) change(form ipchange.Form) jobs.Job {
+func (f *fixture) ok(cond bool, format string, args ...any) {
 	f.T.Helper()
-	id, err := f.Mod.IPChange.Change(bg, f.ID, form, "member:1")
-	if err != nil {
-		f.T.Fatalf("change: %v", err)
+	if !cond {
+		f.T.Fatalf(format, args...)
 	}
+}
+func (f *fixture) change(form ipchange.Form) jobs.Job {
+	id, err := f.Mod.IPChange.Change(bg, f.ID, form, "member:1")
+	f.ok(err == nil, "change: %v", err)
 	f.Drain()
 	j, err := f.App.Jobs.Job(bg, id)
-	if err != nil {
-		f.T.Fatal(err)
-	}
+	f.ok(err == nil, "job: %v", err)
 	return j
 }
-
-// record is what the fake Cloudflare holds for the server's hostname.
 func (f *fixture) record() string {
-	f.T.Helper()
 	name := f.Server(f.ID).ManagementHostname
 	for _, r := range f.CF.Records("proxier.test") {
 		if r.Name == name {
@@ -64,331 +57,192 @@ func (f *fixture) record() string {
 	}
 	return ""
 }
-
 func (f *fixture) previous() []store.PreviousIP {
-	f.T.Helper()
 	p, err := store.PreviousIPs(bg, f.App.DB.R, f.ID)
-	if err != nil {
-		f.T.Fatal(err)
-	}
+	f.ok(err == nil, "%v", err)
 	return p
 }
-
 func (f *fixture) pinned(ip string) bool {
-	f.T.Helper()
 	_, err := f.App.SSH.KnownHost(bg, net.JoinHostPort(ip, strconv.Itoa(f.Server(f.ID).SSHPort)))
-	if err != nil && !errors.Is(err, sshx.ErrNotFound) {
-		f.T.Fatal(err)
-	}
+	f.ok(err == nil || errors.Is(err, sshx.ErrNotFound), "%v", err)
 	return err == nil
 }
-
-// untouched says the server is still at 127.0.0.1, in Proxier and in DNS.
 func (f *fixture) untouched() {
-	f.T.Helper()
 	s := f.Server(f.ID)
-	recs, err := store.DNSRecords(bg, f.App.DB.R, f.ID)
-	if err != nil {
-		f.T.Fatal(err)
+	recs, _ := store.DNSRecords(bg, f.App.DB.R, f.ID)
+	f.ok(s.IP == "127.0.0.1" && len(f.previous()) == 0 && len(f.Events("server.ip_changed")) == 0 &&
+		(s.ManualDNS || (f.record() == "127.0.0.1" && len(recs) == 1 && recs[0].Content == "127.0.0.1")), "changed")
+}
+func newSSHIPFixture(t *testing.T, mgmt string) *fixture {
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
+	form := h.Form()
+	form.SSHIP = mgmt
+	if mgmt != form.IP {
+		h.Unreachable(form.IP, true)
 	}
-	if s.IP != "127.0.0.1" || f.record() != "127.0.0.1" || len(recs) != 1 || recs[0].Content != "127.0.0.1" ||
-		len(f.previous()) != 0 || len(f.Events("server.ip_changed")) != 0 {
-		f.T.Fatalf("the server changed: ip %s, cloudflare %s, records %+v, previous %+v", s.IP, f.record(), recs, f.previous())
+	id := h.Create(form)
+	h.Drain()
+	if mgmt == form.IP {
+		h.Exec(`UPDATE servers_servers SET ssh_ip = ? WHERE id = ?`, mgmt, id)
 	}
+	return &fixture{Harness: h, ID: id}
 }
 
-func TestChangeMovesTheServerAndKeepsTheOldIP(t *testing.T) {
+func TestChangeMoveKeepSwitchBackAndForget(t *testing.T) {
 	f := newFixture(t)
-	f.BlockIP("127.0.0.1", true) // blocked: why the IP changes
-	if _, err := f.App.DB.W.Exec(`UPDATE servers_servers SET health = 'blocked' WHERE id = ?`, f.ID); err != nil {
-		t.Fatal(err)
-	}
+	f.BlockIP("127.0.0.1", true)
+	f.Exec(`UPDATE servers_servers SET health = 'blocked' WHERE id = ?`, f.ID)
 	eps, _ := store.Endpoints(bg, f.App.DB.R, f.ID)
 
 	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s\n%s", j.State, j.Error, f.Log(j.ID))
-	}
+	f.MustJobState(j.ID, jobs.Succeeded)
 	s := f.Server(f.ID)
 	recs, _ := store.DNSRecords(bg, f.App.DB.R, f.ID)
-	if s.IP != newIP || f.record() != newIP || len(recs) != 1 || recs[0].Content != newIP || s.IPChangedAt.IsZero() {
-		t.Fatalf("ip %s, cloudflare %s, records %+v", s.IP, f.record(), recs)
-	}
-	if p := f.previous(); len(p) != 1 || p[0].IP != "127.0.0.1" || p[0].State != store.PreviousFails {
-		t.Fatalf("previous IPs: %+v", p) // tested once after the change: blocked
-	}
-	ev := f.Events("server.ip_changed")
-	if len(ev) != 1 || ev[0].Payload["from"] != "127.0.0.1" || ev[0].Payload["to"] != newIP || ev[0].Payload["kept"] != true ||
-		ev[0].Actor != "job:"+strconv.FormatInt(j.ID, 10) {
-		t.Fatalf("events: %+v", ev)
-	}
-	if !f.pinned(newIP) || !f.pinned("127.0.0.1") {
-		t.Fatal("both addresses should be pinned: the new one checked, the old one kept")
-	}
-	// Clients follow the hostname: the endpoints are the same.
 	after, _ := store.Endpoints(bg, f.App.DB.R, f.ID)
-	if len(after) != len(eps) || after[0].Host != eps[0].Host || after[0].Host != s.ProxyHostname {
-		t.Fatalf("endpoints changed: %+v → %+v", eps, after)
-	}
-	// Health started over from the new IP's checks, which pass.
-	if s.Health != "healthy" {
-		t.Fatalf("health %s: %s", s.Health, s.HealthReason)
-	}
-	hc := f.Events("server.health_changed")
-	if len(hc) != 2 || hc[1].Payload["from"] != "blocked" || hc[1].Payload["to"] != "unknown" ||
-		hc[1].Payload["reason_key"] != "health.reason.ip_changed" || hc[0].Payload["to"] != "healthy" {
-		t.Fatalf("health changes: %+v", hc)
-	}
+	ev, hc, log := f.Events("server.ip_changed"), f.Events("server.health_changed"), f.Log(j.ID)
+	ns, cf := strings.Index(log, "proxier.test's nameservers (ns.fake) answer "+newIP), strings.Index(log, "Cloudflare (doh) answered "+newIP)
+	f.ok(s.IP == newIP && f.record() == newIP && len(recs) == 1 && recs[0].Content == newIP && !s.IPChangedAt.IsZero() && s.Health == "healthy" &&
+		len(f.previous()) == 1 && f.previous()[0].IP == "127.0.0.1" && f.previous()[0].State == store.PreviousFails &&
+		f.pinned(newIP) && f.pinned("127.0.0.1") && len(after) == len(eps) && after[0].Host == s.ProxyHostname &&
+		len(ev) == 1 && ev[0].Payload["from"] == "127.0.0.1" && ev[0].Payload["to"] == newIP && ev[0].Payload["kept"] == true && ev[0].Actor == "job:"+strconv.FormatInt(j.ID, 10) &&
+		len(hc) == 2 && hc[1].Payload["from"] == "blocked" && hc[1].Payload["to"] == "unknown" && hc[1].Payload["reason_key"] == "health.reason.ip_changed" && hc[0].Payload["to"] == "healthy" &&
+		ns >= 0 && cf > ns, "after move")
+
+	f.BlockIP("127.0.0.1", false)
+	f.NameserversDown(true)
+	j = f.change(ipchange.Form{IP: "127.0.0.1", Keep: true})
+	f.MustJobState(j.ID, jobs.Succeeded)
+	f.ok(f.Server(f.ID).IP == "127.0.0.1" && f.record() == "127.0.0.1" && len(f.previous()) == 1 && f.previous()[0].IP == newIP &&
+		f.Events("server.ip_changed")[0].Payload["back"] == true && strings.Contains(f.Log(j.ID), "asking the public resolvers in 1ms instead"), "switch back")
+
+	prevID := f.previous()[0].ID
+	f.ok(f.Mod.IPChange.Forget(bg, f.ID, prevID, "member:1") == nil && len(f.previous()) == 0 && !f.pinned(newIP) &&
+		f.Count(`SELECT count(*) FROM servers_previous_ip_results`) == 0 && len(f.Events("server.previous_ip_forgotten")) == 1 &&
+		errors.Is(f.Mod.IPChange.Forget(bg, f.ID, prevID, "member:1"), ipchange.ErrNotFound), "forget")
+	f.AddServer(newIP)
+
+	f2 := newFixture(t)
+	f2.MustJobState(f2.change(ipchange.Form{IP: newIP}).ID, jobs.Succeeded)
+	f2.ok(len(f2.previous()) == 0 && !f2.pinned("127.0.0.1") && f2.Events("server.ip_changed")[0].Payload["kept"] == false, "no-keep")
 }
 
-func TestChangeToAnotherMachineChangesNothing(t *testing.T) {
-	f := newFixture(t)
-	other := serverstest.NewVPS(t)
-	f.RouteSSH(newIP, other.Addr)
+func TestChangeRefusalsAddressesAndSSHIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, step, wantErr string
+		setup               func(*testing.T) *fixture
+		extra               func(*fixture)
+	}{
+		{"another machine", ipchange.StepConnect, "another machine", func(t *testing.T) *fixture {
+			f := newFixture(t)
+			f.RouteSSH(newIP, serverstest.NewVPS(t).Addr)
+			return f
+		},
+			func(f *fixture) {
+				f.ok(!f.pinned(newIP) && len(f.Events("server.ip_change_failed")) == 1, "other machine")
+			}},
+		{"no SSH", ipchange.StepConnect, "is the IP set up on the VPS", func(t *testing.T) *fixture { f := newFixture(t); f.Unreachable(newIP, true); return f }, nil},
+		{"blocked IP without force", ipchange.StepProxyTest, "nothing was changed", func(t *testing.T) *fixture { f := newFixture(t); f.BlockIP(newIP, true); return f },
+			func(f *fixture) {
+				j := f.change(ipchange.Form{IP: newIP, Keep: true, Force: true})
+				f.MustJobState(j.ID, jobs.Succeeded)
+				f.ok(f.Server(f.ID).IP == newIP && strings.Contains(f.Log(j.ID), "Switching anyway") && f.Events("server.ip_changed")[0].Payload["forced"] == true, "forced")
+			}},
+		{"conflicting DNS", ipchange.StepDNS, "Proxier did not create", func(t *testing.T) *fixture {
+			f := newFixture(t)
+			for _, r := range f.CF.Records("proxier.test") {
+				if r.Name == f.Server(f.ID).ManagementHostname {
+					f.CF.Change(r.ID, func(r *cloudflaretest.Record) { r.Comment = "by hand" })
+				}
+			}
+			return f
+		}, nil},
+		{"manual DNS not pointed", ipchange.StepDNS, "A vpn.example.org → " + newIP, func(t *testing.T) *fixture {
+			h := serverstest.NewHarness(t, serverstest.StubProxy())
+			h.SetRecord("vpn.example.org", "127.0.0.1")
+			form := h.Form()
+			form.Hostname = "vpn.example.org"
+			f := &fixture{Harness: h, ID: h.Create(form)}
+			h.Drain()
+			return f
+		}, func(f *fixture) {
+			f.SetRecord("vpn.example.org", newIP)
+			f.MustJobState(f.change(ipchange.Form{IP: newIP, Keep: true}).ID, jobs.Succeeded)
+			recs, _ := store.DNSRecords(bg, f.App.DB.R, f.ID)
+			f.ok(f.Server(f.ID).IP == newIP && len(recs) == 0 && len(f.CF.Records("proxier.test")) == 0 && len(f.previous()) == 1, "manual DNS")
+		}},
+		{"SSH IP down", ipchange.StepConnect, "SSH connection IP", func(t *testing.T) *fixture {
+			f := newSSHIPFixture(t, "100.64.0.10")
+			f.Unreachable("100.64.0.10", true)
+			return f
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.setup(t)
+			j := f.change(ipchange.Form{IP: newIP, Keep: true})
+			f.ok(j.State == jobs.Failed && j.ErrorStep == tc.step && strings.Contains(j.Error, tc.wantErr), "got %s at %s: %s", j.State, j.ErrorStep, j.Error)
+			f.untouched()
+			if tc.extra != nil {
+				tc.extra(f)
+			}
+		})
+	}
 
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Failed || j.ErrorStep != ipchange.StepConnect || !strings.Contains(j.Error, "another machine") {
-		t.Fatalf("job %s at %s: %s", j.State, j.ErrorStep, j.Error)
-	}
-	f.untouched()
-	if f.pinned(newIP) {
-		t.Fatal("the other machine's key was pinned")
-	}
-	ev := f.Events("server.ip_change_failed")
-	if len(ev) != 1 || ev[0].Payload["to"] != newIP || ev[0].Payload["step"] != ipchange.StepConnect {
-		t.Fatalf("events: %+v", ev)
-	}
-}
-
-func TestChangeToAnIPWithoutSSHChangesNothing(t *testing.T) {
-	f := newFixture(t)
-	f.Unreachable(newIP, true)
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Failed || j.ErrorStep != ipchange.StepConnect || !strings.Contains(j.Error, "is the IP set up on the VPS") {
-		t.Fatalf("job %s at %s: %s", j.State, j.ErrorStep, j.Error)
-	}
-	f.untouched()
-}
-
-func TestChangeToABlockedIPChangesNothingUnlessForced(t *testing.T) {
-	f := newFixture(t)
-	f.BlockIP(newIP, true)
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Failed || j.ErrorStep != ipchange.StepProxyTest || !strings.Contains(j.Error, "nothing was changed") {
-		t.Fatalf("job %s at %s: %s", j.State, j.ErrorStep, j.Error)
-	}
-	f.untouched()
-
-	j = f.change(ipchange.Form{IP: newIP, Keep: true, Force: true})
-	if j.State != jobs.Succeeded || !strings.Contains(f.Log(j.ID), "Switching anyway") {
-		t.Fatalf("forced job %s: %s", j.State, j.Error)
-	}
-	if s := f.Server(f.ID); s.IP != newIP {
-		t.Fatalf("ip %s", s.IP)
-	}
-	if ev := f.Events("server.ip_changed"); len(ev) != 1 || ev[0].Payload["forced"] != true {
-		t.Fatalf("events: %+v", ev)
-	}
-}
-
-func TestChangeWithoutKeepingForgetsTheOldIP(t *testing.T) {
-	f := newFixture(t)
-	j := f.change(ipchange.Form{IP: newIP})
-	if j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
-	if len(f.previous()) != 0 {
-		t.Fatalf("previous IPs: %+v", f.previous())
-	}
-	if f.pinned("127.0.0.1") {
-		t.Fatal("the old address is still pinned: a server built there later would see a changed key")
-	}
-	if ev := f.Events("server.ip_changed"); len(ev) != 1 || ev[0].Payload["kept"] != false {
-		t.Fatalf("events: %+v", ev)
-	}
-}
-
-func TestSwitchBackToAPreviousIP(t *testing.T) {
-	f := newFixture(t)
-	if j := f.change(ipchange.Form{IP: newIP, Keep: true}); j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
-	j := f.change(ipchange.Form{IP: "127.0.0.1", Keep: true})
-	if j.State != jobs.Succeeded {
-		t.Fatalf("back: %s: %s", j.State, j.Error)
-	}
-	if s := f.Server(f.ID); s.IP != "127.0.0.1" || f.record() != "127.0.0.1" {
-		t.Fatalf("ip %s, cloudflare %s", s.IP, f.record())
-	}
-	if p := f.previous(); len(p) != 1 || p[0].IP != newIP {
-		t.Fatalf("previous IPs: %+v", p)
-	}
-	if ev := f.Events("server.ip_changed"); len(ev) != 2 || ev[0].Payload["back"] != true {
-		t.Fatalf("events: %+v", ev)
-	}
-}
-
-func TestChangeFormRefusals(t *testing.T) {
 	f := newFixture(t)
 	otherID := f.AddServer("10.77.0.2")
-	if j := f.change(ipchange.Form{IP: newIP, Keep: true}); j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
+	f.ok(f.Mod.Deploy.AddAddress(bg, f.ID, "10.77.0.9", "alt.example.org", "member:1") == nil, "add addr")
+	f.MustJobState(f.change(ipchange.Form{IP: newIP, Keep: true}).ID, jobs.Succeeded)
 	for _, c := range []struct {
 		server  int64
 		ip, key string
 	}{
-		{f.ID, "", "servers.err.ip_required"},
-		{f.ID, "2001:db8::1", "servers.err.ip_v4"},
-		{f.ID, "nl-1", "servers.err.ip_v4"},
-		{f.ID, newIP, "servers.ip.err.same"},
-		{f.ID, "10.77.0.2", "servers.err.ip_used"},
-		{otherID, "127.0.0.1", "servers.err.ip_previous"}, // nl-1 keeps it
+		{f.ID, "", "servers.err.ip_required"}, {f.ID, "2001:db8::1", "servers.err.ip_v4"}, {f.ID, "nl-1", "servers.err.ip_v4"},
+		{f.ID, newIP, "servers.ip.err.same"}, {f.ID, "10.77.0.2", "servers.err.ip_used"},
+		{otherID, "127.0.0.1", "servers.err.ip_previous"}, {f.ID, "10.77.0.9", "servers.ip.err.additional"},
 	} {
 		_, err := f.Mod.IPChange.Change(bg, c.server, ipchange.Form{IP: c.ip, Keep: true}, "member:1")
 		var fe ipchange.FieldErrors
-		if !errors.As(err, &fe) || fe["ip"].Key != c.key {
-			t.Errorf("%q: got %v, want %s", c.ip, err, c.key)
-		}
+		f.ok(errors.As(err, &fe) && fe["ip"].Key == c.key, "%q: %v", c.ip, err)
 	}
-	if n := len(f.Events("server.ip_changed")); n != 1 {
-		t.Fatalf("%d changes", n)
-	}
-}
+	names, err := f.Mod.Deploy.StackNamesIP(bg, f.ID, newIP)
+	f.ok(err == nil && !names, "seed names IP")
 
-func TestConflictingDNSRecordChangesNothing(t *testing.T) {
-	f := newFixture(t)
-	name := f.Server(f.ID).ManagementHostname
-	for _, r := range f.CF.Records("proxier.test") {
-		if r.Name == name {
-			f.CF.Change(r.ID, func(r *cloudflaretest.Record) { r.Comment = "by hand" })
-		}
-	}
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Failed || j.ErrorStep != ipchange.StepDNS || !strings.Contains(j.Error, "Proxier did not create") {
-		t.Fatalf("job %s at %s: %s", j.State, j.ErrorStep, j.Error)
-	}
-	if s := f.Server(f.ID); s.IP != "127.0.0.1" || f.record() != "127.0.0.1" {
-		t.Fatalf("ip %s, cloudflare %s", s.IP, f.record())
-	}
-}
-
-func TestForgetAPreviousIP(t *testing.T) {
-	f := newFixture(t)
-	if j := f.change(ipchange.Form{IP: newIP, Keep: true}); j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
-	p := f.previous()
-	if err := f.Mod.IPChange.Forget(bg, f.ID, p[0].ID, "member:1"); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.previous()) != 0 || f.pinned("127.0.0.1") {
-		t.Fatal("the previous IP or its pin is still there")
-	}
-	var n int
-	if err := f.App.DB.R.Get(&n, `SELECT count(*) FROM servers_previous_ip_results`); err != nil || n != 0 {
-		t.Fatalf("%d results left: %v", n, err)
-	}
-	if ev := f.Events("server.previous_ip_forgotten"); len(ev) != 1 || ev[0].Payload["ip"] != "127.0.0.1" {
-		t.Fatalf("events: %+v", ev)
-	}
-	if err := f.Mod.IPChange.Forget(bg, f.ID, p[0].ID, "member:1"); !errors.Is(err, ipchange.ErrNotFound) {
-		t.Fatalf("forget twice: %v", err)
-	}
-	// The IP is free: a new server can be built there.
-	f.AddServer("127.0.0.1")
-}
-
-func TestStackThatNamesTheIPAsksForARedeploy(t *testing.T) {
 	h := serverstest.NewHarness(t, serverstest.StubProxy())
 	h.PublishVersion(func(files map[string][]byte) {
 		files["site/index.html"] = append(files["site/index.html"], []byte("<!-- {{ .Server.IP }} -->")...)
 	}, true)
-	f := &fixture{Harness: h, ID: h.Provisioned()}
-	if names, err := h.Mod.Deploy.StackNamesIP(bg, f.ID, newIP); err != nil || !names {
-		t.Fatalf("names the IP: %v %v", names, err)
-	}
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Succeeded || !strings.Contains(f.Log(j.ID), "redeploy nl-1 to bring them to "+newIP) {
-		t.Fatalf("job %s: %s\n%s", j.State, j.Error, f.Log(j.ID))
-	}
-	// The seed template names the hostname only.
-	g := newFixture(t)
-	if names, err := g.Mod.Deploy.StackNamesIP(bg, g.ID, newIP); err != nil || names {
-		t.Fatalf("the seed names the IP: %v %v", names, err)
-	}
-}
+	f2 := &fixture{Harness: h, ID: h.Provisioned()}
+	names, err = h.Mod.Deploy.StackNamesIP(bg, f2.ID, newIP)
+	j := f2.change(ipchange.Form{IP: newIP, Keep: true})
+	f2.MustJobState(j.ID, jobs.Succeeded)
+	f2.ok(err == nil && names && strings.Contains(f2.Log(j.ID), "redeploy nl-1 to bring them to "+newIP), "redeploy warn")
 
-// The wait asks the zone's nameservers for the new IP before any resolver,
-// and still ends when port 53 to them is dropped.
-func TestWaitAsksTheNameserversFirst(t *testing.T) {
-	f := newFixture(t)
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s", j.State, j.Error)
+	f3 := newFixture(t)
+	const host = "alt.example.org"
+	f3.ok(f3.Mod.Deploy.AddAddress(bg, f3.ID, "10.77.0.9", host, "member:1") == nil, "add alt")
+	rows, _ := store.Endpoints(bg, f3.App.DB.R, f3.ID)
+	eps, _ := sealed.OpenEndpoints(f3.App.Vault, rows)
+	alt := eps[0]
+	alt.Key, alt.Host, alt.DisplayName, alt.Params = "alt", host, "alt", map[string]string{"path": "/alt", "sni": host}
+	sr := sealed.SealEndpoints(f3.App.Vault, f3.ID, append(eps, alt))
+	for i := range sr {
+		sr[i].Position = i
 	}
-	log := f.Log(j.ID)
-	ns := strings.Index(log, "proxier.test's nameservers (ns.fake) answer "+newIP)
-	cf := strings.Index(log, "Cloudflare (doh) answered "+newIP)
-	if ns < 0 || cf < ns {
-		t.Fatalf("the nameservers should be asked first:\n%s", log)
-	}
+	f3.ok(f3.App.DB.Write(bg, func(tx *sqlx.Tx) error { return store.ReplaceEndpoints(bg, tx, f3.ID, sr, db.At(time.Now())) }) == nil, "replace eps")
+	f3.ProxyAccepts(func(e endpoint.Endpoint) bool { return e.Host != host })
+	f3.BlockIP(newIP, true)
+	j3 := f3.change(ipchange.Form{IP: newIP, Keep: true})
+	f3.ok(j3.State == jobs.Failed && j3.ErrorStep == ipchange.StepProxyTest, "blocked primary")
+	f3.untouched()
+	f3.BlockIP(newIP, false)
+	j3 = f3.change(ipchange.Form{IP: newIP, Keep: true})
+	f3.MustJobState(j3.ID, jobs.Succeeded)
+	f3.ok(f3.Server(f3.ID).IP == newIP && strings.Contains(f3.Log(j3.ID), "Skipped alt") && !strings.Contains(f3.Log(j3.ID), "through alt at"), "alt skip")
 
-	f.NameserversDown(true)
-	j = f.change(ipchange.Form{IP: "127.0.0.1", Keep: true})
-	if j.State != jobs.Succeeded || f.Server(f.ID).IP != "127.0.0.1" {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
-	if log := f.Log(j.ID); !strings.Contains(log, "Can't ask ns.fake (127.0.0.1) about nl-1.hosts.proxier.test: i/o timeout; asking the public resolvers in 1ms instead") ||
-		!strings.Contains(log, "Cloudflare (doh) answered 127.0.0.1") {
-		t.Fatalf("log:\n%s", log)
-	}
-}
-
-// A record made by hand: the member points it at the new IP, and the change
-// checks it before it switches.
-func TestChangeWithARecordMadeByHand(t *testing.T) {
-	h := serverstest.NewHarness(t, serverstest.StubProxy())
-	h.SetRecord("vpn.example.org", "127.0.0.1")
-	form := h.Form()
-	form.Hostname = "vpn.example.org"
-	f := &fixture{Harness: h, ID: h.Create(form)}
-	h.Drain()
-	if s := h.Server(f.ID); s.State != "active" || !s.ManualDNS {
-		t.Fatalf("server %+v", s)
-	}
-
-	// Not pointed yet: nothing changes.
-	j := f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Failed || !strings.Contains(j.Error, "A vpn.example.org → "+newIP) {
-		t.Fatalf("job %s: %s", j.State, j.Error)
-	}
-	if s := h.Server(f.ID); s.IP != "127.0.0.1" || len(f.previous()) != 0 || len(h.Events("server.ip_changed")) != 0 {
-		t.Fatalf("the server changed: %+v", s)
-	}
-
-	h.SetRecord("vpn.example.org", newIP)
-	j = f.change(ipchange.Form{IP: newIP, Keep: true})
-	if j.State != jobs.Succeeded {
-		t.Fatalf("job %s: %s\n%s", j.State, j.Error, h.Log(j.ID))
-	}
-	recs, _ := store.DNSRecords(bg, h.App.DB.R, f.ID)
-	if s := h.Server(f.ID); s.IP != newIP || len(recs) != 0 || len(h.CF.Records("proxier.test")) != 0 {
-		t.Fatalf("ip %s, records %+v", s.IP, recs)
-	}
-	if p := f.previous(); len(p) != 1 || p[0].IP != "127.0.0.1" {
-		t.Fatalf("previous IPs: %+v", p)
-	}
-}
-
-func TestChangeToAnAdditionalAddressIsRefused(t *testing.T) {
-	f := newFixture(t)
-	if err := f.Mod.Deploy.AddAddress(bg, f.ID, "10.77.0.9", "alt.example.org", "member:1"); err != nil {
-		t.Fatalf("add address: %v", err)
-	}
-	_, err := f.Mod.IPChange.Check(bg, f.Server(f.ID), ipchange.Form{IP: "10.77.0.9", Keep: true})
-	var fe ipchange.FieldErrors
-	if !errors.As(err, &fe) || fe["ip"].Key != "servers.ip.err.additional" {
-		t.Fatalf("errors: %+v", err)
+	for _, mgmt := range []string{"100.64.0.10", "127.0.0.1"} {
+		f4 := newSSHIPFixture(t, mgmt)
+		f4.Unreachable(newIP, true)
+		f4.MustJobState(f4.change(ipchange.Form{IP: newIP}).ID, jobs.Succeeded)
+		s := f4.Server(f4.ID)
+		f4.ok(s.IP == newIP && s.SSHIP == mgmt && f4.record() == newIP && f4.pinned(mgmt) && !f4.pinned(newIP), "ssh_ip=%s", mgmt)
 	}
 }

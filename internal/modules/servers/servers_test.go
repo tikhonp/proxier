@@ -4,367 +4,235 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/servers"
+	"github.com/tikhonp/proxier/internal/modules/servers/finding"
 	"github.com/tikhonp/proxier/internal/modules/servers/seed"
+	"github.com/tikhonp/proxier/internal/modules/servers/serverstest"
 	"github.com/tikhonp/proxier/internal/modules/servers/validate"
 	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/db/dbtest"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/module"
 	"github.com/tikhonp/proxier/internal/platform/settings"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
-func site(t *testing.T) *sitetest.Site {
+func ok(t *testing.T, cond bool, what string) {
 	t.Helper()
-	return sitetest.New(t, sitetest.Options{Modules: []module.Module{servers.New()}})
+	if !cond {
+		t.Error(what)
+	}
 }
 
-func TestModuleIsWired(t *testing.T) {
-	s := site(t)
-	ctx := context.Background()
-	app := s.App
-
-	if _, ok := app.Module("servers"); !ok {
-		t.Fatal("the module is not registered")
+func TestModuleWiringEventsSettingsAndKeys(t *testing.T) {
+	s := sitetest.New(t, sitetest.Options{Modules: []module.Module{servers.New()}})
+	ctx, app := context.Background(), s.App
+	m, found := app.Module("servers")
+	if !found {
+		t.Fatal("module not registered")
 	}
-	// events: declared, with their sentence; the notifying ones with a text
-	n := 0
+	mod := m.(*servers.Module)
+
+	n, notifying := 0, map[string]bool{}
 	for _, e := range app.Events.Types() {
 		if e.Module != "servers" {
 			continue
 		}
 		n++
-		if !app.I18n.Has("event." + e.Name) {
-			t.Errorf("%s has no event.%s", e.Name, e.Name)
-		}
-		if (e.Notify || e.NotifyIf != nil) && !app.I18n.Has("notify."+e.Name) {
-			t.Errorf("%s notifies but has no notify.%s", e.Name, e.Name)
-		}
-	}
-	if n != len(servers.Events) || n < 30 {
-		t.Errorf("%d events declared, module has %d", n, len(servers.Events))
-	}
-	// the notification rules the docs fix
-	notifying := map[string]bool{}
-	for _, e := range servers.Events {
+		ok(t, app.I18n.Has("event."+e.Name), "missing event."+e.Name)
+		ok(t, (!e.Notify && e.NotifyIf == nil) || app.I18n.Has("notify."+e.Name), "missing notify."+e.Name)
 		if e.Notify {
 			notifying[e.Name] = true
 		}
 	}
+	ok(t, n == len(servers.Events) && n >= 30, "event count")
 	for _, name := range []string{"template.agent_session_opened", "server.provisioning_failed", "server.activated", "server.redeploy_failed",
 		"server.credentials_rotated", "server.health_changed", "server.still_unhealthy", "server.cert_expiring", "server.disk_low",
 		"health.foreign_unreachable", "health.home_recovered", "server.retire_failed", "server.ip_change_failed", "server.previous_ip_changed"} {
-		if !notifying[name] {
-			t.Errorf("%s must notify by default", name)
-		}
+		ok(t, notifying[name], name+" must notify")
 		delete(notifying, name)
 	}
-	if len(notifying) != 0 {
-		t.Errorf("notifying by default and not in events.md: %v", notifying)
-	}
-
-	// the health rule: recovery notifies only from blocked or down
-	rule := map[string]bool{}
+	ok(t, len(notifying) == 0, "unexpected default-notify events")
 	for _, e := range servers.Events {
-		if e.Name == "server.health_changed" {
-			for _, c := range []struct{ from, to string }{
-				{"healthy", "blocked"}, {"healthy", "down"}, {"blocked", "healthy"}, {"down", "healthy"},
-				{"healthy", "degraded"}, {"degraded", "healthy"}, {"healthy", "unknown"}, {"unknown", "healthy"}, {"down", "degraded"},
+		switch e.Name {
+		case "server.health_changed":
+			for _, tc := range []struct {
+				from, to string
+				want     bool
+			}{
+				{"healthy", "blocked", true}, {"healthy", "down", true}, {"blocked", "healthy", true}, {"down", "healthy", true},
+				{"healthy", "degraded", false}, {"degraded", "healthy", false}, {"healthy", "unknown", false}, {"unknown", "healthy", false}, {"down", "degraded", false},
 			} {
-				rule[c.from+">"+c.to] = e.NotifyIf(map[string]any{"from": c.from, "to": c.to})
+				ok(t, e.NotifyIf(map[string]any{"from": tc.from, "to": tc.to}) == tc.want, tc.from+"->"+tc.to)
 			}
-		}
-	}
-	for k, want := range map[string]bool{"healthy>blocked": true, "healthy>down": true, "blocked>healthy": true, "down>healthy": true,
-		"healthy>degraded": false, "degraded>healthy": false, "healthy>unknown": false, "unknown>healthy": false, "down>degraded": false} {
-		if rule[k] != want {
-			t.Errorf("health change %s notifies=%v, want %v", k, rule[k], want)
-		}
-	}
-	// failures notify unless the job was cancelled
-	for _, e := range servers.Events {
-		if e.Name == "server.provisioning_failed" || e.Name == "server.redeploy_failed" {
-			if !e.NotifyIf(map[string]any{"step": "x"}) || e.NotifyIf(map[string]any{"cancelled": true}) {
-				t.Errorf("%s: a cancelled one must not notify", e.Name)
-			}
+		case "server.provisioning_failed", "server.redeploy_failed":
+			ok(t, e.NotifyIf(map[string]any{"step": "x"}) && !e.NotifyIf(map[string]any{"cancelled": true}), e.Name+" cancelled rule")
 		}
 	}
 
-	// settings: the section, its default (none: the zone is the install's own),
-	// and the validation of the pattern
 	v, err := app.Settings.Lookup(ctx, "servers.hostname_pattern")
-	if err != nil || v.Value != "" || !v.IsDefault {
-		t.Fatalf("setting: %+v %v", v, err)
-	}
+	ok(t, err == nil && v.Value == "" && v.IsDefault, "default pattern")
 	for _, bad := range []string{"{country}.hosts.example.com", "x-{number}.example.com", "{country}-{number}", "{country}_{number}.example.com"} {
-		err := app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": bad})
-		if _, ok := err.(settings.FieldErrors); !ok {
-			t.Errorf("pattern %q must be refused, got %v", bad, err)
-		}
+		_, isFE := app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": bad}).(settings.FieldErrors)
+		ok(t, isFE, "bad pattern "+bad)
 	}
-	if err := app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": "{country}{number}.px.example.org"}); err != nil {
-		t.Errorf("a valid pattern: %v", err)
+	for _, good := range []string{"{country}{number}.px.example.org", "{location}-{number}.px.example.org", ""} {
+		sitetest.Must(t, app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": good}))
 	}
-	// a pattern saved before servers had a country still names them
-	if err := app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": "{location}-{number}.px.example.org"}); err != nil {
-		t.Errorf("a pattern with {location}: %v", err)
-	}
-	// and emptied again: not set
-	if err := app.Settings.Set(ctx, "admin", "servers", map[string]string{"servers.hostname_pattern": ""}); err != nil {
-		t.Errorf("an empty pattern: %v", err)
-	}
-	if !app.I18n.Has("settings.field.servers.hostname_pattern") || !app.I18n.Has("settings.servers") {
-		t.Error("settings texts are missing")
-	}
-
-	// servers have a country, not a location: no Locations in the nav or behind it
+	ok(t, app.I18n.Has("settings.field.servers.hostname_pattern") && app.I18n.Has("settings.servers") &&
+		app.I18n.Has("event.location.created") && app.I18n.Has("event.location.changed") && app.I18n.Has("event.location.deleted"), "required i18n keys")
 	l := s.SignIn("")
-	if body := l.Get("/").Body.String(); strings.Contains(body, `href="/locations"`) {
-		t.Error("the nav still has Locations")
+	sitetest.MustNotContain(t, l.Get("/").Body.String(), `href="/locations"`)
+	sitetest.ExpectCode(t, l.Get("/locations"), 404)
+
+	sitetest.AssertJobStepTitles(t, app.I18n, mod.JobTypes())
+	skip := func(k string) bool {
+		return strings.HasPrefix(k, "servers.hostname") || strings.HasSuffix(k, ".") || strings.HasSuffix(k, "_")
 	}
-	if rec := l.Get("/locations"); rec.Code != 404 {
-		t.Errorf("/locations: %d", rec.Code)
+	sitetest.AssertUsedMessageKeys(t, app.I18n, "pages", regexp.MustCompile(`"((?:servers|templates|locations|health|stats|agent)\.[a-z0-9_.]*[a-z0-9_])"`), skip)
+	if b, err := os.ReadFile("servers.go"); err == nil {
+		for _, m := range regexp.MustCompile(`"((?:servers|templates|locations|health|stats|agent)\.[a-z0-9_.]*[a-z0-9_])"(\s*\+)?`).FindAllStringSubmatch(string(b), -1) {
+			ok(t, m[2] != "" || skip(m[1]) || app.I18n.Has(m[1]) || app.I18n.Has("event."+m[1]), "servers.go unknown key "+m[1])
+		}
 	}
 }
 
-func TestSubjectsAreNamedAndSearched(t *testing.T) {
-	s := site(t)
-	ctx := context.Background()
+func TestSubjectsSearchAndViewerPermissions(t *testing.T) {
+	s := sitetest.New(t, sitetest.Options{Modules: []module.Module{servers.New()}})
+	ctx := i18n.WithLocalizer(context.Background(), s.App.I18n.Localizer(i18n.EN, time.UTC))
 	m, _ := s.App.Module("servers")
-	mod := m.(*servers.Module)
-	// a location's events from before servers had a country: the event that
-	// added it names it
-	if _, err := s.App.DB.W.ExecContext(ctx, `INSERT INTO events (time, module, type, subject_type, subject_id, actor, payload)
-		VALUES ('2026-10-01T00:00:00.000Z', 'servers', 'location.created', 'location', '3', 'admin', '{"code":"nl","name":"Netherlands","country":"NL"}')`); err != nil {
-		t.Fatal(err)
-	}
-	const id = int64(3)
+	mod, owner := m.(*servers.Module), access.Who{Member: 1, Grant: access.PresetOwner.Grant()}
+
+	dbtest.MustExec(t, s.App.DB, `INSERT INTO events (time, module, type, subject_type, subject_id, actor, payload) VALUES ('2026-10-01T00:00:00.000Z', 'servers', 'location.created', 'location', '3', 'admin', '{"code":"nl","name":"Netherlands","country":"NL"}')`)
 	tpl, _ := mod.Templates.Create(ctx, "My stack", "my-stack", "", "admin")
-	idStr := func(n int64) string { return strings.TrimSpace(strings.Repeat(" ", 0) + itoa(n)) }
-
-	got, err := mod.NameSubjects(ctx, "location", []string{idStr(id), "999", "x"})
-	if err != nil || len(got) != 1 || got[idStr(id)].Label != "nl · Netherlands" || got[idStr(id)].Href != "" {
-		t.Errorf("location: %+v %v", got, err)
+	tplID := strconv.FormatInt(tpl, 10)
+	for _, r := range []struct {
+		id, num            int
+		cc, name, st, hlth string
+	}{
+		{7, 1, "NL", "nl-1", "active", "blocked"}, {8, 1, "DE", "de-1", "provisioning", ""},
+		{9, 10, "FI", "fi-10", "retired", ""}, {6, 0, "NL", "nl-0", "retired", ""},
+	} {
+		dbtest.MustExec(t, s.App.DB, `INSERT INTO servers_servers (id, country, number, name, ip, management_hostname, proxy_hostname, state, health, template_id, template_version, created_at) VALUES (?, ?, ?, ?, ?, 'h', 'h', ?, NULLIF(?, ''), ?, 1, '2026-10-07T00:00:00.000Z')`,
+			r.id, r.cc, r.num, r.name, "203.0.113."+strconv.Itoa(r.id), r.st, r.hlth, tpl)
 	}
-	got, _ = mod.NameSubjects(ctx, "template", []string{idStr(tpl)})
-	if got[idStr(tpl)].Label != "My stack" || got[idStr(tpl)].Href != "/templates/"+idStr(tpl) {
-		t.Errorf("template: %+v", got)
+	for _, tc := range []struct {
+		typ        string
+		ids        []string
+		k, l, href string
+	}{
+		{"location", []string{"3", "999", "x"}, "3", "nl · Netherlands", ""},
+		{"template", []string{tplID}, tplID, "My stack", "/templates/" + tplID},
+		{"home", []string{"1"}, "1", "Home internet", "/"},
+		{"server", []string{"7"}, "7", "🇳🇱 nl-1", "/servers/7"},
+	} {
+		got, _ := mod.NameSubjects(ctx, tc.typ, tc.ids)
+		ok(t, len(got) == 1 && got[tc.k].Label == tc.l && got[tc.k].Href == tc.href, "subject "+tc.typ)
 	}
-	ctx = i18n.WithLocalizer(ctx, s.App.I18n.Localizer(i18n.EN, time.UTC))
-	got, _ = mod.NameSubjects(ctx, "home", []string{"1"})
-	if got["1"].Label != "Home internet" || got["1"].Href != "/" {
-		t.Errorf("home: %+v", got)
-	}
-	// a server: flag, name, link
-	if _, err := s.App.DB.W.ExecContext(ctx, `INSERT INTO servers_servers (id, country, number, name, ip, management_hostname, proxy_hostname, state, template_id, template_version, created_at)
-		VALUES (7, 'NL', 1, 'nl-1', '203.0.113.7', 'h', 'h', 'provisioning', ?, 1, '2026-10-07T00:00:00.000Z')`, tpl); err != nil {
-		t.Fatal(err)
-	}
-	got, _ = mod.NameSubjects(ctx, "server", []string{"7"})
-	if got["7"].Label != "🇳🇱 nl-1" || got["7"].Href != "/servers/7" {
-		t.Errorf("server: %+v", got)
-	}
-
-	// a server is found by its country's name, in English or Russian
 	for _, q := range []string{"neth", "нидерл"} {
-		hits, err := mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, q, 5)
-		if err != nil || len(hits) != 1 || hits[0].Href != "/servers/7" || !strings.Contains(hits[0].Label, "nl-1") {
-			t.Errorf("search %s: %+v %v", q, hits, err)
-		}
+		hits, err := mod.Search(ctx, owner, q, 5)
+		ok(t, err == nil && len(hits) == 2 && hits[0].Href == "/servers/7" && strings.Contains(hits[0].Label, "nl-1"), "search "+q)
 	}
-	// a match in the name comes before one in the country ("Finland" holds
-	// "nl"), and a retired server after the others
-	if _, err := s.App.DB.W.ExecContext(ctx, `INSERT INTO servers_servers (id, country, number, name, ip, management_hostname, proxy_hostname, state, template_id, template_version, created_at)
-		VALUES (9, 'FI', 10, 'fi-10', '203.0.113.9', 'h9', 'h9', 'retired', ?, 1, '2026-10-09T00:00:00.000Z'),
-		(6, 'NL', 0, 'nl-0', '203.0.113.6', 'h6', 'h6', 'retired', ?, 1, '2026-10-06T00:00:00.000Z')`, tpl, tpl); err != nil {
-		t.Fatal(err)
+	hits, _ := mod.Search(ctx, owner, "nl", 5)
+	ok(t, len(hits) == 3 && hits[0].Href == "/servers/7" && hits[1].Href == "/servers/6" && hits[2].Href == "/servers/9", "search nl")
+	h, _ := mod.Search(ctx, owner, "zzz", 5)
+	ok(t, len(h) == 0, "empty search")
+	h, _ = mod.Search(ctx, owner, "my-stack", 5)
+	ok(t, len(h) == 1 && h[0].Href == "/templates/"+tplID && strings.Contains(h[0].Label, "My stack") && h[0].Meta == "Template", "template slug search")
+	h, _ = mod.Search(ctx, owner, "stack", 5)
+	ok(t, len(h) == 1, "template name search")
+
+	viewer := s.Join("viewer", access.Grant{}.With(access.Servers, access.LevelView), "")
+	list := viewer.Get("/servers").Body.String()
+	sitetest.MustContain(t, list, ">🇳🇱 nl-1<", ">Netherlands<", "Blocked")
+	sitetest.MustNotContain(t, list, "203.0.113.7", "de-1", `href="/servers/7"`, `href="/servers/new"`, `href="/templates"`)
+	for _, p := range []string{"/servers/7", "/servers/7/health", "/servers/7/stats", "/templates"} {
+		sitetest.ExpectCode(t, viewer.Get(p), 403)
 	}
-	hits, err := mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "nl", 5)
-	var order []string
-	for _, h := range hits {
-		order = append(order, h.Href)
-	}
-	if err != nil || strings.Join(order, " ") != "/servers/7 /servers/6 /servers/9" {
-		t.Errorf("search nl: %v %v", order, err)
-	}
-	if hits, _ := mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "zzz", 5); len(hits) != 0 {
-		t.Errorf("search for nothing: %+v", hits)
-	}
-	// templates are found by name or slug, and link to their page
-	hits, err = mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "my-stack", 5)
-	if err != nil || len(hits) != 1 || hits[0].Href != "/templates/"+idStr(tpl) || !strings.Contains(hits[0].Label, "My stack") || hits[0].Meta != "Template" {
-		t.Errorf("template search: %+v %v", hits, err)
-	}
-	if hits, _ = mod.Search(ctx, access.Who{Member: 1, Grant: access.PresetOwner.Grant()}, "stack", 5); len(hits) != 1 {
-		t.Errorf("template search by name: %+v", hits)
+	view := access.Who{Member: 2, Grant: access.Grant{}.With(access.Servers, access.LevelView)}
+	h, _ = mod.Search(ctx, view, "nl", 5)
+	ok(t, len(h) == 1 && h[0].Href == "/servers" && !strings.Contains(h[0].Label, "203.0.113.7"), "viewer search nl")
+	for _, q := range []string{"de-1", "my-stack"} {
+		h, _ = mod.Search(ctx, view, q, 5)
+		ok(t, len(h) == 0, "viewer search "+q)
 	}
 }
 
-func itoa(n int64) string {
-	b := []byte{}
-	if n == 0 {
-		return "0"
-	}
-	for ; n > 0; n /= 10 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-	}
-	return string(b)
-}
-
-var keyLiteral = regexp.MustCompile(`"((?:servers|templates|locations|health|stats|agent)\.[a-z0-9_.]*[a-z0-9_])"(\s*\+)?`)
-
-// TestEveryUsedMessageKeyExists scans the module's Go and templ files for
-// literal keys, as the platform's test does for its own.
-func TestEveryUsedMessageKeyExists(t *testing.T) {
-	s := site(t)
-	var files []string
-	_ = filepath.WalkDir(".", func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && (strings.HasSuffix(p, ".go") || strings.HasSuffix(p, ".templ")) &&
-			!strings.HasSuffix(p, "_templ.go") && !strings.HasSuffix(p, "_test.go") && !strings.Contains(p, "testdata") &&
-			(p == "servers.go" || strings.HasPrefix(p, "pages/")) { // events.go holds event type names, which look like keys
-			files = append(files, p)
-		}
-		return nil
-	})
-	used := 0
-	for _, f := range files {
-		b, _ := os.ReadFile(f)
-		for i, line := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "//") {
-				continue
-			}
-			for _, m := range keyLiteral.FindAllStringSubmatch(line, -1) {
-				if m[2] != "" || strings.HasPrefix(m[1], "servers.hostname") { // "prefix." + variable, a setting
-					continue
-				}
-				used++
-				if !s.App.I18n.Has(m[1]) {
-					t.Errorf("%s:%d: message key %q is not in the catalog", f, i+1, m[1])
-				}
-			}
-		}
-	}
-	if used < 20 {
-		t.Errorf("only %d keys found; the scan is broken", used)
-	}
-	// the location events recorded before servers had a country still read
-	for _, k := range []string{"created", "changed", "deleted"} {
-		if !s.App.I18n.Has("event.location." + k) {
-			t.Errorf("event.location.%s is missing", k)
-		}
-	}
-}
-
-// Init wires the validators that need the embedded xray and the endpoint types:
-// without them a template with a config xray refuses would publish.
-func TestModuleWiresValidators(t *testing.T) {
+func TestValidatorsPortsAndNotifications(t *testing.T) {
+	ctx := context.Background()
 	validate.XrayConfig, validate.EndpointFields = nil, nil
-	site(t)
-	if validate.XrayConfig == nil || validate.EndpointFields == nil {
-		t.Fatal("the validators are not wired")
-	}
+	h := serverstest.NewHarness(t, serverstest.StubProxy())
+	ok(t, validate.XrayConfig != nil && validate.EndpointFields != nil, "validators wired")
 	files := seed.Files()
 	files["xray-config.json"] = bytes.Replace(files["xray-config.json"], []byte(`"network": "xhttp"`), []byte(`"network": "nope"`), 1)
-	rep := validate.Validate(t.Context(), validate.Input{Slug: seed.Slug, Files: files})
-	var xray bool
-	for _, f := range rep.Findings {
-		xray = xray || f.Check == "xray"
-	}
-	if !xray || rep.OK() {
-		t.Errorf("a config xray refuses must be an error: %v", rep.Findings)
-	}
-}
-
-// Validations and proxy tests build xray instances at the same time (two
-// editors, a health round's proxy tests), and building one sets a
-// process-wide dialer.
-func TestConcurrentValidationsDoNotRace(t *testing.T) {
-	site(t)
+	rep := validate.Validate(ctx, validate.Input{Slug: seed.Slug, Files: files})
+	ok(t, !rep.OK() && slices.ContainsFunc(rep.Findings, func(f finding.Finding) bool { return f.Check == "xray" }), "invalid xray fails")
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
-			if rep := validate.Validate(t.Context(), validate.Input{Slug: seed.Slug, Files: seed.Files()}); !rep.OK() {
-				t.Errorf("the seed template: %v", rep.Findings)
-			}
+			ok(t, validate.Validate(ctx, validate.Input{Slug: seed.Slug, Files: seed.Files()}).OK(), "concurrent seed")
 		})
 	}
 	wg.Wait()
-}
 
-// Every job type of the module has a title, and so has each of its steps: the
-// job pages, the server page's progress and the plan screen show them.
-func TestEveryJobStepHasATitle(t *testing.T) {
-	s := site(t)
-	n := 0
-	for _, name := range s.App.Jobs.Types() {
-		if !strings.HasPrefix(name, "servers.") {
-			continue
-		}
-		typ, _ := s.App.Jobs.TypeInfo(name)
-		if !s.App.I18n.Has("job." + name) {
-			t.Errorf("%s has no job.%s", name, name)
-		}
-		for _, st := range typ.Steps {
-			n++
-			if key := "job." + name + ".step." + st.Name; !s.App.I18n.Has(key) {
-				t.Errorf("%s is missing", key)
-			}
-		}
-	}
-	if n < 30 {
-		t.Errorf("only %d steps found", n)
-	}
-}
+	active := h.Provisioned()
+	ev := h.Events("server.activated")[0]
+	msg, got, err := h.Mod.RenderNotification(ctx, ev, h.App.I18n.Localizer(i18n.EN, nil))
+	ok(t, err == nil && got && msg.Title == "🇳🇱 nl-1 is ready (Netherlands 1)", "ready EN")
+	ru, _, _ := h.Mod.RenderNotification(ctx, ev, h.App.I18n.Localizer(i18n.RU, nil))
+	ok(t, ru.Title == "🇳🇱 nl-1 готов (Netherlands 1)", "ready RU")
+	_, got, _ = h.Mod.RenderNotification(ctx, h.Events("server.created")[0], h.App.I18n.Localizer(i18n.EN, nil))
+	ok(t, !got, "server.created no custom notify")
 
-// A member at servers: view sees the servers in service with their country
-// and health state, finds them by name, and nothing more of servers.
-func TestAViewerOfServersSeesOnlyTheServersInService(t *testing.T) {
-	s := site(t)
-	ctx := context.Background()
-	m, _ := s.App.Module("servers")
-	mod := m.(*servers.Module)
-	tpl, _ := mod.Templates.Create(ctx, "My stack", "my-stack", "", "admin")
-	for _, q := range []string{
-		`INSERT INTO servers_servers (id, country, number, name, ip, management_hostname, proxy_hostname, state, health, template_id, template_version, created_at) VALUES (7, 'NL', 1, 'nl-1', '203.0.113.7', 'h', 'h', 'active', 'blocked', ?, 1, '2026-10-07T00:00:00.000Z')`,
-		`INSERT INTO servers_servers (id, country, number, name, ip, management_hostname, proxy_hostname, state, template_id, template_version, created_at) VALUES (8, 'DE', 1, 'de-1', '203.0.113.8', 'h', 'h', 'provisioning', ?, 1, '2026-10-07T00:00:00.000Z')`,
-	} {
-		if _, err := s.App.DB.W.ExecContext(ctx, q, tpl); err != nil {
-			t.Fatal(err)
-		}
+	dial, closer, err := h.Mod.ProxyDialer().Dial(ctx, active)
+	ok(t, err == nil && dial != nil && closer != nil && reflect.TypeOf(dial) == reflect.TypeFor[servers.DialFunc](), "dial")
+	sitetest.Must(t, closer.Close())
+	_, _, err = h.Mod.ProxyDialer().Dial(ctx, 4242)
+	ok(t, err != nil, "missing server dial")
+
+	sitetest.Must(t, h.Mod.Deploy.AddAddress(ctx, active, "10.77.0.9", "alt.proxier.test", "member:1"))
+	h.StopJobs()
+	f := h.Form()
+	f.IP = "127.0.0.2"
+	pending := h.Create(f)
+
+	cat := h.Mod.EndpointCatalog()
+	list, err := cat.Active(ctx)
+	ok(t, err == nil && len(list) == 1 && list[0].ServerID == active && list[0].Name == "nl-1" && list[0].Flag == "🇳🇱" && list[0].Health == "unknown" && !list[0].HealthSince.IsZero() &&
+		len(list[0].Endpoints) == 1 && list[0].Endpoints[0].Key == "main" && list[0].Endpoints[0].Host == "nl-1.hosts.proxier.test" && list[0].Endpoints[0].Port == 443 &&
+		list[0].Endpoints[0].Credential != "" && list[0].Endpoints[0].Params["path"] != "" && list[0].Endpoints[0].DisplayName == "🇳🇱 Netherlands 1", "Active")
+	one, got, err := cat.Server(ctx, active)
+	ok(t, err == nil && got && one.Name == "nl-1" && len(one.Endpoints) == 1, "Server active")
+	for _, id := range []int64{pending, 4242} {
+		_, got, err = cat.Server(ctx, id)
+		ok(t, !got && err == nil, "Server inactive")
 	}
-	viewer := s.Join("viewer", access.Grant{}.With(access.Servers, access.LevelView), "")
-	list := viewer.Get("/servers").Body.String()
-	for _, want := range []string{">🇳🇱 nl-1<", ">Netherlands<", "Blocked"} {
-		if !strings.Contains(list, want) {
-			t.Errorf("the list lacks %s", want)
-		}
-	}
-	for _, hidden := range []string{"203.0.113.7", "de-1", `href="/servers/7"`, `href="/servers/new"`, `href="/templates"`} {
-		if strings.Contains(list, hidden) {
-			t.Errorf("the list shows %s", hidden)
-		}
-	}
-	for _, p := range []string{"/servers/7", "/servers/7/health", "/servers/7/stats", "/templates"} {
-		if rec := viewer.Get(p); rec.Code != 403 {
-			t.Errorf("%s: %d, want 403", p, rec.Code)
-		}
-	}
-	view := access.Who{Member: 2, Grant: access.Grant{}.With(access.Servers, access.LevelView)}
-	hits, _ := mod.Search(ctx, view, "nl", 5)
-	if len(hits) != 1 || hits[0].Href != "/servers" || strings.Contains(hits[0].Label, "203.0.113.7") {
-		t.Errorf("search at view: %+v", hits)
-	}
-	if hits, _ := mod.Search(ctx, view, "de-1", 5); len(hits) != 0 {
-		t.Errorf("search at view finds a server not in service: %+v", hits)
-	}
-	if hits, _ := mod.Search(ctx, view, "my-stack", 5); len(hits) != 0 {
-		t.Errorf("search at view finds templates: %+v", hits)
-	}
+
+	hosts, err := h.Mod.ServerHostnames().Servers(ctx)
+	ok(t, err == nil && len(hosts) == 2 && hosts[0].ServerID == active && hosts[0].IP == "127.0.0.1" &&
+		strings.Join(hosts[0].Hostnames, " ") == "nl-1.hosts.proxier.test alt.proxier.test" &&
+		hosts[1].ServerID == pending && strings.Join(hosts[1].Hostnames, " ") == "nl-2.hosts.proxier.test", "hostnames")
+	dbtest.MustExec(t, h.App.DB, `UPDATE servers_servers SET state = 'retired' WHERE id = ?`, pending)
+	hosts, _ = h.Mod.ServerHostnames().Servers(ctx)
+	ok(t, len(hosts) == 1 && hosts[0].Name == "nl-1", "retire pending")
+	dbtest.MustExec(t, h.App.DB, `UPDATE servers_servers SET state = 'retired', health = NULL WHERE id = ?`, active)
+	hosts, _ = h.Mod.ServerHostnames().Servers(ctx)
+	ok(t, len(hosts) == 0, "retire all")
+
+	h2 := serverstest.NewHarness(t, serverstest.StubProxy())
+	h2.StallSmoke(true)
+	id := h2.Create(h2.Form())
+	h2.Drain()
+	sitetest.Must(t, h2.Mod.Provision.ActivateAnyway(ctx, id, "admin"))
+	msg, got, err = h2.Mod.RenderNotification(ctx, h2.Events("server.activated")[0], h2.App.I18n.Localizer(i18n.EN, nil))
+	ok(t, err == nil && got && msg.Title == "🇳🇱 nl-1 is active without a passing proxy test", "forced notify")
 }

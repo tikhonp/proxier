@@ -7,160 +7,66 @@ import (
 	"testing"
 )
 
-var validKey = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", MasterKeySize)))
+func TestConfigLoadAndValidation(t *testing.T) {
+	validKey := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", MasterKeySize)))
+	load := func(m map[string]string) (*Config, error) { return Load(func(k string) string { return m[k] }) }
+	with := func(k, v string) (*Config, error) {
+		m := map[string]string{"PROXIER_MASTER_KEY": validKey, "PROXIER_BASE_URL": "https://proxier.example.com"}
+		if k != "" {
+			m[k] = v
+		}
+		return load(m)
+	}
+	check := func(ok bool, msg string, args ...any) {
+		t.Helper()
+		if !ok {
+			t.Fatalf(msg, args...)
+		}
+	}
 
-func env(m map[string]string) func(string) string {
-	return func(k string) string { return m[k] }
-}
+	c, err := with("", "")
+	check(err == nil && c.DataDir == "/data" && c.Listen == ":8080" && c.TSHostname == "proxier" &&
+		c.TSControlURL == "https://controlplane.tailscale.com" && c.TelegramAPIURL == "https://api.telegram.org" &&
+		c.TZ.String() == "Europe/Moscow" && c.LogLevel == slog.LevelInfo && len(c.MasterKey) == MasterKeySize &&
+		c.DatabasePath() == "/data/proxier.db" && !c.TailnetEnabled() && c.BaseURL.String() == "https://proxier.example.com", "defaults: %+v %v", c, err)
 
-func minimal() map[string]string {
-	return map[string]string{
-		"PROXIER_MASTER_KEY": validKey,
-		"PROXIER_BASE_URL":   "https://proxier.example.com",
-	}
-}
-
-func TestDefaults(t *testing.T) {
-	c, err := Load(env(minimal()))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if c.DataDir != "/data" || c.Listen != ":8080" || c.TSHostname != "proxier" ||
-		c.TSControlURL != "https://controlplane.tailscale.com" || c.TelegramAPIURL != "https://api.telegram.org" {
-		t.Errorf("unexpected defaults: %+v", c)
-	}
-	if c.TZ.String() != "Europe/Moscow" {
-		t.Errorf("TZ = %s", c.TZ)
-	}
-	if c.LogLevel != slog.LevelInfo {
-		t.Errorf("LogLevel = %v", c.LogLevel)
-	}
-	if len(c.MasterKey) != MasterKeySize {
-		t.Errorf("MasterKey length %d", len(c.MasterKey))
-	}
-	if c.DatabasePath() != "/data/proxier.db" {
-		t.Errorf("DatabasePath = %s", c.DatabasePath())
-	}
-	if c.TailnetEnabled() {
-		t.Error("tailnet enabled without an auth key")
-	}
-	if c.BaseURL.String() != "https://proxier.example.com" {
-		t.Errorf("BaseURL = %s", c.BaseURL)
-	}
-}
-
-func TestAllErrorsAtOnce(t *testing.T) {
-	_, err := Load(env(map[string]string{
-		"PROXIER_TZ":              "Mars/Olympus",
-		"PROXIER_LOG_LEVEL":       "loud",
-		"PROXIER_TRUSTED_PROXIES": "10.0.0.1, not-an-ip",
-	}))
-	if err == nil {
-		t.Fatal("expected an error")
-	}
+	_, err = load(map[string]string{"PROXIER_TZ": "Mars/Olympus", "PROXIER_LOG_LEVEL": "loud", "PROXIER_TRUSTED_PROXIES": "10.0.0.1, not-an-ip"})
+	check(err != nil, "expected error")
 	for _, want := range []string{"PROXIER_MASTER_KEY", "PROXIER_BASE_URL", "PROXIER_TZ", "PROXIER_LOG_LEVEL", "not-an-ip"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error does not mention %s:\n%v", want, err)
-		}
+		check(strings.Contains(err.Error(), want), "missing %s in %v", want, err)
 	}
-}
 
-func TestMasterKey(t *testing.T) {
-	for name, key := range map[string]string{
-		"not base64": "%%%",
-		"too short":  base64.StdEncoding.EncodeToString(make([]byte, 16)),
-		"too long":   base64.StdEncoding.EncodeToString(make([]byte, 33)),
-	} {
-		t.Run(name, func(t *testing.T) {
-			m := minimal()
-			m["PROXIER_MASTER_KEY"] = key
-			_, err := Load(env(m))
-			if err == nil || !strings.Contains(err.Error(), "PROXIER_MASTER_KEY") {
-				t.Fatalf("err = %v", err)
-			}
-			if strings.Contains(err.Error(), key) && len(key) > 3 {
-				t.Error("the error echoes the key")
-			}
-		})
+	for _, key := range []string{"%%%", base64.StdEncoding.EncodeToString(make([]byte, 16)), base64.StdEncoding.EncodeToString(make([]byte, 33))} {
+		_, err := with("PROXIER_MASTER_KEY", key)
+		check(err != nil && strings.Contains(err.Error(), "PROXIER_MASTER_KEY") && (len(key) <= 3 || !strings.Contains(err.Error(), key)), "key %q: %v", key, err)
 	}
-}
-
-func TestBaseURL(t *testing.T) {
 	for raw, ok := range map[string]bool{
-		"https://proxier.example.com":       true,
-		"https://proxier.example.com/":      true,
-		"http://localhost:8080":             true,
-		"proxier.example.com":               false,
-		"ftp://proxier.example.com":         false,
-		"https://proxier.example.com/admin": false,
-		"https://u:p@proxier.example.com":   false,
-		"https://proxier.example.com/?a=b":  false,
+		"https://proxier.example.com": true, "https://proxier.example.com/": true, "http://localhost:8080": true,
+		"proxier.example.com": false, "ftp://proxier.example.com": false, "https://proxier.example.com/admin": false,
+		"https://u:p@proxier.example.com": false, "https://proxier.example.com/?a=b": false,
 	} {
-		m := minimal()
-		m["PROXIER_BASE_URL"] = raw
-		c, err := Load(env(m))
-		if ok != (err == nil) {
-			t.Errorf("%s: err = %v", raw, err)
-		}
-		if ok && strings.HasSuffix(c.BaseURL.String(), "/") {
-			t.Errorf("%s: BaseURL keeps a trailing slash: %s", raw, c.BaseURL)
-		}
+		c, err := with("PROXIER_BASE_URL", raw)
+		check(ok == (err == nil) && (!ok || !strings.HasSuffix(c.BaseURL.String(), "/")), "BaseURL %s: %v", raw, err)
 	}
-}
-
-func TestTelegramAPIURL(t *testing.T) {
 	for raw, ok := range map[string]bool{
-		"https://tg.example.com":             true,
-		"http://telegram-bot-api:8081":       true,
-		"https://relay.example.com/tg/":      true,
-		"tg.example.com":                     false,
-		"ftp://tg.example.com":               false,
-		"https://u:secret@tg.example.com":    false,
-		"https://tg.example.com/?key=secret": false,
-		"https://tg.example.com/#x":          false,
+		"https://tg.example.com": true, "http://telegram-bot-api:8081": true, "https://relay.example.com/tg/": true,
+		"tg.example.com": false, "ftp://tg.example.com": false, "https://u:secret@tg.example.com": false,
+		"https://tg.example.com/?key=secret": false, "https://tg.example.com/#x": false,
 	} {
-		m := minimal()
-		m["PROXIER_TELEGRAM_API_URL"] = raw
-		c, err := Load(env(m))
-		if ok != (err == nil) {
-			t.Errorf("%s: err = %v", raw, err)
-		}
-		if err != nil && strings.Contains(err.Error(), "secret") {
-			t.Errorf("%s: the error echoes the value: %v", raw, err)
-		}
-		if ok && c.TelegramAPIURL != raw {
-			t.Errorf("%s: TelegramAPIURL = %s", raw, c.TelegramAPIURL)
-		}
+		c, err := with("PROXIER_TELEGRAM_API_URL", raw)
+		check(ok == (err == nil) && (err == nil || !strings.Contains(err.Error(), "secret")) && (!ok || c.TelegramAPIURL == raw), "TelegramAPIURL %s: %v", raw, err)
 	}
-}
 
-func TestTrustedProxies(t *testing.T) {
-	m := minimal()
-	m["PROXIER_TRUSTED_PROXIES"] = "172.18.0.5, 10.0.0.0/8 ,::1,"
-	c, err := Load(env(m))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	c, err = load(map[string]string{"PROXIER_MASTER_KEY": validKey, "PROXIER_BASE_URL": "http://localhost:8080", "PROXIER_TRUSTED_PROXIES": "172.18.0.5, 10.0.0.0/8 ,::1,"})
+	check(err == nil, "%v", err)
 	var got []string
 	for _, p := range c.TrustedProxies {
 		got = append(got, p.String())
 	}
-	if strings.Join(got, " ") != "172.18.0.5/32 10.0.0.0/8 ::1/128" {
-		t.Errorf("TrustedProxies = %v", got)
-	}
-}
-
-func TestWarnings(t *testing.T) {
-	m := minimal()
-	m["PROXIER_BASE_URL"] = "http://localhost:8080"
-	c, err := Load(env(m))
-	if err != nil {
-		t.Fatal(err)
-	}
+	check(strings.Join(got, " ") == "172.18.0.5/32 10.0.0.0/8 ::1/128", "proxies=%v", got)
+	c, _ = with("PROXIER_BASE_URL", "http://localhost:8080")
 	w := strings.Join(c.Warnings(), "\n")
 	for _, want := range []string{"not https", "PROXIER_TRUSTED_PROXIES", "PROXIER_TS_AUTHKEY", "PROXIER_CHROMIUM_URL"} {
-		if !strings.Contains(w, want) {
-			t.Errorf("warnings miss %s:\n%s", want, w)
-		}
+		check(strings.Contains(w, want), "warnings miss %s", want)
 	}
 }

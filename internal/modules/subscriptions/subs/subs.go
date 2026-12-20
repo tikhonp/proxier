@@ -1,15 +1,13 @@
-// Package subs is the subscriptions themselves: create, settings, their
-// servers and order, the preview, delete, the reactions to the servers
-// module's events and the usage port it reads
-// (docs/processes/subscriptions/subscription-management.md).
+// Package subs manages subscriptions: settings, servers, preview, lifecycle reactions, and usage.
 package subs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,7 +15,6 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions/output"
-	"github.com/tikhonp/proxier/internal/modules/subscriptions/store"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
@@ -32,120 +29,116 @@ var (
 	ErrStaleOrder = errors.New("subs: the servers changed meanwhile")
 )
 
-// Bounds of the settings form.
 const (
-	MaxName        = 60
-	MaxTitle       = 60
-	MaxDescription = 1000
-	MinUpdateHours = 1
-	MaxUpdateHours = 168
-	MaxGraceMin    = 10080
+	MaxName, MaxTitle, MaxDescription = 60, 60, 1000
+	MinUpdateHours, MaxUpdateHours    = 1, 168
+	MaxGraceMin                       = 10080
+	subCols                           = `s.id, s.owner_id AS ownerid, s.name, s.title, s.description, s.formats, s.default_format AS defaultformat, s.score_names AS scorenames, s.update_hours AS updatehours, s.hide_unhealthy AS hideunhealthy, s.hide_states AS hidestates, s.hide_grace_min AS hidegracemin, s.auto_add AS autoadd, s.auto_add_since AS autoaddsince, s.created_at AS createdat`
+	memberCols                        = `subscription_id AS subscriptionid, server_id AS serverid, server_name AS servername, position`
 )
 
-// Subscription is a subscription's settings.
-type Subscription struct {
-	ID                       int64
-	OwnerID                  int64 // a member
-	Name, Title, Description string
-	Formats                  []string
-	DefaultFormat            string
-	ScoreNames               string
-	UpdateHours              int
-	Hide                     output.Hide
-	AutoAdd                  bool
-	AutoAddSince             time.Time // zero when off
-	CreatedAt                time.Time
+type (
+	Subscription struct {
+		ID, OwnerID                                         int64
+		Name, Title, Description, DefaultFormat, ScoreNames string
+		Formats                                             []string
+		UpdateHours                                         int
+		Hide                                                output.Hide
+		AutoAdd                                             bool
+		AutoAddSince, CreatedAt                             time.Time
+	}
+	Settings struct {
+		Name, Title, Description, DefaultFormat, ScoreNames string
+		Formats, HideStates                                 []string
+		UpdateHours, GraceMinutes                           int
+		HideOn, AutoAdd                                     bool
+	}
+	Member struct {
+		ServerID   int64
+		Name, Flag string
+		Position   int
+		InService  bool
+		Server     output.Server
+	}
+	Row struct {
+		Subscription
+		Members []Member
+		Links   int
+	}
+	Holder struct{ Name, State string }
+	Deps   struct {
+		DB       *db.DB
+		Events   *events.Catalog
+		Settings *settings.Store
+		I18n     *i18n.Catalog
+		Catalog  servers.EndpointCatalog
+		Now      func() time.Time
+		Log      *slog.Logger
+	}
+	Service struct{ d Deps }
+	subRow  struct {
+		Subscription
+		Formats, HideStates     db.CSV
+		HideUnhealthy           bool
+		HideGraceMin            int
+		AutoAddSince, CreatedAt db.Time
+	}
+	listSubRow struct {
+		subRow
+		Links int
+	}
+	memberRow struct {
+		SubscriptionID, ServerID int64
+		ServerName               string
+		Position                 int
+	}
+)
+
+func grab[T any](ep *error, fn func() (T, error)) (v T) {
+	if *ep == nil {
+		v, *ep = fn()
+	}
+	return v
 }
-
-// Settings is the settings form.
-type Settings struct {
-	Name, Title, Description string
-	Formats                  []string
-	DefaultFormat            string
-	ScoreNames               string
-	UpdateHours              int
-	HideOn                   bool
-	HideStates               []string
-	GraceMinutes             int
-	AutoAdd                  bool
+func exec(ctx context.Context, tx *sqlx.Tx, ep *error, q string, args ...any) {
+	if *ep == nil {
+		*ep = db.Exec(ctx, tx, q, args...)
+	}
 }
-
-// Member is a server of a subscription, in service or not.
-type Member struct {
-	ServerID  int64
-	Name      string // the copy stored when it was added
-	Flag      string // "" when not in service
-	Position  int
-	InService bool
-	Server    output.Server // when InService
+func changed(kv ...any) string {
+	var out []string
+	for i := 0; i < len(kv); i += 2 {
+		if kv[i+1].(bool) {
+			out = append(out, kv[i].(string))
+		}
+	}
+	return strings.Join(out, ", ")
 }
-
-// Row is a subscription on the list page.
-type Row struct {
-	Subscription
-	Members []Member
-	Links   int // not deleted
-}
-
-// Deps are what the service uses.
-type Deps struct {
-	DB       *db.DB
-	Events   *events.Catalog
-	Settings *settings.Store
-	I18n     *i18n.Catalog
-	Catalog  servers.EndpointCatalog // may be nil: no server is in service
-	Now      func() time.Time
-	Log      *slog.Logger
-}
-
-// Service runs subscriptions.
-type Service struct{ d Deps }
-
-// New returns the service.
 func New(d Deps) *Service {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
 	return &Service{d: d}
 }
-
-// HasCatalog reports whether servers can be added at all.
-func (s *Service) HasCatalog() bool { return s.d.Catalog != nil }
-
-// Subject is a subscription's event subject.
-func Subject(id int64) events.Subject {
-	return events.Subject{Type: "subscription", ID: strconv.FormatInt(id, 10)}
+func (s *Service) HasCatalog() bool   { return s.d.Catalog != nil }
+func Subject(id int64) events.Subject { return events.IntSubject("subscription", id) }
+func (r subRow) sub() Subscription {
+	s := r.Subscription
+	s.Formats, s.AutoAddSince, s.CreatedAt = []string(r.Formats), r.AutoAddSince.Time, r.CreatedAt.Time
+	s.Hide = output.Hide{On: r.HideUnhealthy, States: []string(r.HideStates), Grace: time.Duration(r.HideGraceMin) * time.Minute}
+	return s
 }
-
-func (s *Service) now() db.Time { return db.At(s.d.Now()) }
-
-func (s *Service) record(ctx context.Context, tx *sqlx.Tx, typ string, id int64, actor string, payload map[string]any) error {
-	_, err := s.d.Events.Record(ctx, tx, events.Event{Time: s.now(), Type: typ, Subject: Subject(id), Actor: actor, Payload: payload})
-	return err
-}
-
-func fromRow(r store.Subscription) Subscription {
-	return Subscription{
-		ID: r.ID, OwnerID: r.OwnerID, Name: r.Name, Title: r.Title, Description: r.Description,
-		Formats: split(r.Formats), DefaultFormat: r.DefaultFormat, ScoreNames: r.ScoreNames, UpdateHours: r.UpdateHours,
-		Hide:    output.Hide{On: r.HideUnhealthy, States: split(r.HideStates), Grace: time.Duration(r.HideGraceMin) * time.Minute},
-		AutoAdd: r.AutoAdd, AutoAddSince: r.AutoAddSince.Time, CreatedAt: r.CreatedAt.Time,
+func getSub(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (subRow, error) {
+	r, err := db.Get[subRow](ctx, q, `SELECT `+subCols+` FROM subs_subscriptions s WHERE s.id = ? AND ? IN (0, s.owner_id)`, id, scope)
+	if errors.Is(err, db.ErrNotFound) {
+		return subRow{}, ErrNotFound
 	}
+	return r, err
 }
-
-func split(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+func getMembers(ctx context.Context, q sqlx.QueryerContext, subID int64) ([]memberRow, error) {
+	return db.Select[memberRow](ctx, q, `SELECT `+memberCols+` FROM subs_subscription_servers WHERE subscription_id = ? ORDER BY position`, subID)
 }
-
-// inOrder keeps the values of picked that are in order, in order's order.
-func inOrder(order, picked []string) []string {
-	var out []string
+func inOrder(order, picked []string) (out []string) {
 	for _, o := range order {
 		if slices.Contains(picked, o) {
 			out = append(out, o)
@@ -153,95 +146,91 @@ func inOrder(order, picked []string) []string {
 	}
 	return out
 }
-
-func checkNames(fe store.FieldErrors, name, title, description string) {
-	switch n := utf8.RuneCountInString(name); {
-	case n == 0:
+func prepNames(fe db.FieldErrors, name, title, desc string) (string, string, string) {
+	name, title, desc = strings.TrimSpace(name), strings.TrimSpace(title), strings.TrimSpace(desc)
+	if title == "" {
+		title = name
+	}
+	if n := utf8.RuneCountInString(name); n == 0 {
 		fe["name"] = "subs.err.name_required"
-	case n > MaxName:
+	} else if n > MaxName {
 		fe["name"] = "subs.err.name_long"
 	}
 	if utf8.RuneCountInString(title) > MaxTitle {
 		fe["title"] = "subs.err.title_long"
 	}
-	if utf8.RuneCountInString(description) > MaxDescription {
+	if utf8.RuneCountInString(desc) > MaxDescription {
 		fe["description"] = "subs.err.description_long"
 	}
+	return name, title, desc
 }
-
-// Create adds a subscription of owner with the default settings. An empty
-// title is the name.
-func (s *Service) Create(ctx context.Context, owner int64, name, title, description, actor string) (int64, error) {
-	name, title, description = strings.TrimSpace(name), strings.TrimSpace(title), strings.TrimSpace(description)
-	if title == "" {
-		title = name
+func checkFields(ctx context.Context, tx *sqlx.Tx, fe db.FieldErrors, name string, except int64) error {
+	if fe["name"] == "" {
+		if taken, err := db.Exists(ctx, tx, `SELECT count(*) FROM subs_subscriptions WHERE name = ? AND id <> ?`, name, except); err != nil {
+			return err
+		} else if taken {
+			fe["name"] = "subs.err.name_taken"
+		}
 	}
-	fe := store.FieldErrors{}
-	checkNames(fe, name, title, description)
-	var id int64
-	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if fe["name"] == "" {
-			if taken, err := store.NameTaken(ctx, tx, name, 0); err != nil {
-				return err
-			} else if taken {
-				fe["name"] = "subs.err.name_taken"
-			}
-		}
-		if len(fe) > 0 {
-			return fe
-		}
-		var err error
-		if id, err = store.InsertSubscription(ctx, tx, owner, name, title, description, s.now()); err != nil {
+	if len(fe) > 0 {
+		return fe
+	}
+	return nil
+}
+func toChange(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (subRow, error) {
+	r, err := getSub(ctx, q, id, scope)
+	if err == nil && !scope.Writes(r.OwnerID) {
+		err = access.Forbidden(access.Subscriptions)
+	}
+	return r, err
+}
+func (s *Service) write(ctx context.Context, id int64, scope access.Scope, fn func(*sqlx.Tx, subRow) error) error {
+	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		old, err := toChange(ctx, tx, id, scope)
+		if err != nil {
 			return err
 		}
-		return s.record(ctx, tx, "subscription.created", id, actor, map[string]any{"name": name})
+		return fn(tx, old)
 	})
-	return id, err
+}
+func (s *Service) rec(ctx context.Context, tx *sqlx.Tx, ep *error, typ string, id int64, actor string, p map[string]any) {
+	if *ep == nil {
+		_, *ep = s.d.Events.Record(ctx, tx, events.Event{Time: db.At(s.d.Now()), Type: typ, Subject: Subject(id), Actor: actor, Payload: p})
+	}
 }
 
-// Get reads one subscription within scope.
-func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Subscription, error) {
-	r, err := store.GetSubscription(ctx, s.d.DB.R, id, scope)
-	if errors.Is(err, store.ErrNotFound) {
-		return Subscription{}, ErrNotFound
-	}
-	return fromRow(r), err
-}
-
-// toChange loads a subscription to change it: ErrNotFound outside what
-// scope reads, so IDs don't tell what exists, and Forbidden for one it reads
-// but may not change.
-func toChange(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (store.Subscription, error) {
-	r, err := store.GetSubscription(ctx, q, id, scope)
-	if errors.Is(err, store.ErrNotFound) {
-		return r, ErrNotFound
-	}
+func (s *Service) Create(ctx context.Context, owner int64, name, title, description, actor string) (id int64, err error) {
+	fe := db.FieldErrors{}
+	name, title, description = prepNames(fe, name, title, description)
+	err = s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		err := checkFields(ctx, tx, fe, name, 0)
+		id = grab(&err, func() (int64, error) {
+			return db.Insert(ctx, tx, `INSERT INTO subs_subscriptions (owner_id, name, title, description, created_at) VALUES (?, ?, ?, ?, ?)`, owner, name, title, description, db.At(s.d.Now()))
+		})
+		s.rec(ctx, tx, &err, "subscription.created", id, actor, map[string]any{"name": name})
+		return err
+	})
 	if err != nil {
-		return r, err
+		return 0, err
 	}
-	if !scope.Writes(r.OwnerID) {
-		return r, access.Forbidden(access.Subscriptions)
-	}
-	return r, nil
+	return id, nil
 }
-
-// inService is what the catalog serves now, by server id.
+func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (Subscription, error) {
+	r, err := getSub(ctx, s.d.DB.R, id, scope)
+	return r.sub(), err
+}
 func (s *Service) inService(ctx context.Context) (map[int64]servers.ServerEndpoints, error) {
 	out := map[int64]servers.ServerEndpoints{}
 	if s.d.Catalog == nil {
 		return out, nil
 	}
 	list, err := s.d.Catalog.Active(ctx)
-	if err != nil {
-		return nil, err
-	}
 	for _, se := range list {
 		out[se.ServerID] = se
 	}
-	return out, nil
+	return out, err
 }
-
-func member(m store.Member, active map[int64]servers.ServerEndpoints) Member {
+func toMember(m memberRow, active map[int64]servers.ServerEndpoints) Member {
 	out := Member{ServerID: m.ServerID, Name: m.ServerName, Position: m.Position}
 	if se, ok := active[m.ServerID]; ok {
 		out.InService, out.Flag = true, se.Flag
@@ -250,217 +239,301 @@ func member(m store.Member, active map[int64]servers.ServerEndpoints) Member {
 	return out
 }
 
-// List is every subscription within scope with its members and live links,
-// by name.
 func (s *Service) List(ctx context.Context, scope access.Scope) ([]Row, error) {
-	all, err := store.ListSubscriptions(ctx, s.d.DB.R, scope)
+	all, err := db.Select[listSubRow](ctx, s.d.DB.R, `SELECT `+subCols+`, (SELECT count(*) FROM subs_links l WHERE l.subscription_id = s.id AND l.state <> 'deleted') AS links FROM subs_subscriptions s WHERE ? IN (0, s.owner_id) ORDER BY s.name, s.id`, scope)
+	members := grab(&err, func() ([]memberRow, error) {
+		return db.Select[memberRow](ctx, s.d.DB.R, `SELECT `+memberCols+` FROM subs_subscription_servers ORDER BY subscription_id, position`)
+	})
+	active := grab(&err, func() (map[int64]servers.ServerEndpoints, error) { return s.inService(ctx) })
 	if err != nil {
 		return nil, err
 	}
-	members, err := store.AllMembers(ctx, s.d.DB.R)
-	if err != nil {
-		return nil, err
-	}
-	links, err := store.LinkCounts(ctx, s.d.DB.R)
-	if err != nil {
-		return nil, err
-	}
-	active, err := s.inService(ctx)
-	if err != nil {
-		return nil, err
-	}
-	bySub := map[int64][]Member{}
+	bySub, out := map[int64][]Member{}, make([]Row, len(all))
 	for _, m := range members {
-		bySub[m.SubscriptionID] = append(bySub[m.SubscriptionID], member(m, active))
+		bySub[m.SubscriptionID] = append(bySub[m.SubscriptionID], toMember(m, active))
 	}
-	out := make([]Row, len(all))
 	for i, r := range all {
-		out[i] = Row{Subscription: fromRow(r), Members: bySub[r.ID], Links: links[r.ID]}
+		out[i] = Row{r.sub(), bySub[r.ID], r.Links}
 	}
 	return out, nil
 }
-
-// Members of a subscription, in order, with what the catalog serves now.
-func (s *Service) Members(ctx context.Context, id int64, scope access.Scope) ([]Member, error) {
-	if _, err := s.Get(ctx, id, scope); err != nil {
-		return nil, err
-	}
-	rows, err := store.Members(ctx, s.d.DB.R, id)
-	if err != nil {
-		return nil, err
-	}
-	active, err := s.inService(ctx)
-	if err != nil {
-		return nil, err
-	}
+func (s *Service) loadMembers(ctx context.Context, id int64) ([]Member, error) {
+	rows, err := getMembers(ctx, s.d.DB.R, id)
+	active := grab(&err, func() (map[int64]servers.ServerEndpoints, error) { return s.inService(ctx) })
 	out := make([]Member, len(rows))
 	for i, m := range rows {
-		out[i] = member(m, active)
+		out[i] = toMember(m, active)
 	}
-	return out, nil
+	return out, err
+}
+func (s *Service) Members(ctx context.Context, id int64, scope access.Scope) ([]Member, error) {
+	_, err := s.Get(ctx, id, scope)
+	ms := grab(&err, func() ([]Member, error) { return s.loadMembers(ctx, id) })
+	return ms, err
 }
 
-// Update saves the settings form. changed is false when nothing differed;
-// then nothing is recorded.
 func (s *Service) Update(ctx context.Context, id int64, scope access.Scope, st Settings, actor string) (bool, error) {
-	st.Name, st.Title, st.Description = strings.TrimSpace(st.Name), strings.TrimSpace(st.Title), strings.TrimSpace(st.Description)
-	if st.Title == "" {
-		st.Title = st.Name
+	fe := db.FieldErrors{}
+	st.Name, st.Title, st.Description = prepNames(fe, st.Name, st.Title, st.Description)
+	formats, states := inOrder(output.Names(), st.Formats), inOrder(output.HideStates, st.HideStates)
+	bad := func(cond bool, field, key string) {
+		if cond {
+			fe[field] = key
+		}
 	}
-	fe := store.FieldErrors{}
-	checkNames(fe, st.Name, st.Title, st.Description)
-	if !slices.Contains(output.ScoreModes, st.ScoreNames) {
-		fe["score_names"] = "subs.err.score_names"
-	}
-	formats := inOrder(output.Names(), st.Formats)
-	switch {
-	case len(formats) == 0:
-		fe["formats"] = "subs.err.no_format"
-	case !slices.Contains(formats, st.DefaultFormat):
-		fe["default_format"] = "subs.err.default_not_allowed"
-	}
-	if st.UpdateHours < MinUpdateHours || st.UpdateHours > MaxUpdateHours {
-		fe["update_hours"] = "subs.err.update_hours"
-	}
-	states := inOrder(output.HideStates, st.HideStates)
-	if st.HideOn && len(states) == 0 {
-		fe["hide_states"] = "subs.err.hide_states"
-	}
-	if st.GraceMinutes < 0 || st.GraceMinutes > MaxGraceMin {
-		fe["grace"] = "subs.err.grace"
-	}
-	changed := false
-	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		old, err := toChange(ctx, tx, id, scope)
-		if err != nil {
+	bad(!slices.Contains(output.ScoreModes, st.ScoreNames), "score_names", "subs.err.score_names")
+	bad(len(formats) == 0, "formats", "subs.err.no_format")
+	bad(len(formats) > 0 && !slices.Contains(formats, st.DefaultFormat), "default_format", "subs.err.default_not_allowed")
+	bad(st.UpdateHours < MinUpdateHours || st.UpdateHours > MaxUpdateHours, "update_hours", "subs.err.update_hours")
+	bad(st.HideOn && len(states) == 0, "hide_states", "subs.err.hide_states")
+	bad(st.GraceMinutes < 0 || st.GraceMinutes > MaxGraceMin, "grace", "subs.err.grace")
+	ch := false
+	err := s.write(ctx, id, scope, func(tx *sqlx.Tx, old subRow) error {
+		if err := checkFields(ctx, tx, fe, st.Name, id); err != nil {
 			return err
 		}
-		if fe["name"] == "" {
-			if taken, err := store.NameTaken(ctx, tx, st.Name, id); err != nil {
-				return err
-			} else if taken {
-				fe["name"] = "subs.err.name_taken"
-			}
+		hideStates, autoSince := old.HideStates, old.AutoAddSince
+		if len(states) > 0 {
+			hideStates = db.CSV(states)
 		}
-		if len(fe) > 0 {
-			return fe
+		if st.AutoAdd && !old.AutoAdd {
+			autoSince = db.At(s.d.Now())
+		} else if !st.AutoAdd {
+			autoSince = db.Time{}
 		}
-		next := old
-		next.Name, next.Title, next.Description = st.Name, st.Title, st.Description
-		next.ScoreNames = st.ScoreNames
-		next.Formats, next.DefaultFormat, next.UpdateHours = strings.Join(formats, ","), st.DefaultFormat, st.UpdateHours
-		next.HideUnhealthy, next.HideGraceMin = st.HideOn, st.GraceMinutes
-		if len(states) > 0 { // turned off with nothing ticked keeps the states for next time
-			next.HideStates = strings.Join(states, ",")
-		}
-		next.AutoAdd = st.AutoAdd
-		switch {
-		case st.AutoAdd && !old.AutoAdd:
-			next.AutoAddSince = s.now()
-		case !st.AutoAdd:
-			next.AutoAddSince = db.Time{}
-		}
-		var changes []string
-		for _, c := range []struct {
-			what string
-			diff bool
-		}{
-			{"name", old.Name != next.Name},
-			{"title", old.Title != next.Title},
-			{"description", old.Description != next.Description},
-			{"formats", old.Formats != next.Formats},
-			{"default format", old.DefaultFormat != next.DefaultFormat},
-			{"score in endpoint names", old.ScoreNames != next.ScoreNames},
-			{"update interval", old.UpdateHours != next.UpdateHours},
-			{"hide unhealthy", old.HideUnhealthy != next.HideUnhealthy},
-			{"hidden states", old.HideStates != next.HideStates},
-			{"grace", old.HideGraceMin != next.HideGraceMin},
-			{"auto add", old.AutoAdd != next.AutoAdd},
-		} {
-			if c.diff {
-				changes = append(changes, c.what)
-			}
-		}
-		if len(changes) == 0 {
+		changes := changed(
+			"name", old.Name != st.Name, "title", old.Title != st.Title, "description", old.Description != st.Description,
+			"formats", !slices.Equal(old.Formats, db.CSV(formats)), "default format", old.DefaultFormat != st.DefaultFormat,
+			"score in endpoint names", old.ScoreNames != st.ScoreNames, "update interval", old.UpdateHours != st.UpdateHours,
+			"hide unhealthy", old.HideUnhealthy != st.HideOn, "hidden states", !slices.Equal(old.HideStates, hideStates),
+			"grace", old.HideGraceMin != st.GraceMinutes, "auto add", old.AutoAdd != st.AutoAdd,
+		)
+		if changes == "" {
 			return nil
 		}
-		if err := store.UpdateSubscription(ctx, tx, next); err != nil {
-			if store.Unique(err, "subs_subscriptions.name") {
-				return store.FieldErrors{"name": "subs.err.name_taken"}
-			}
-			return err
+		err := db.Exec(ctx, tx, `UPDATE subs_subscriptions SET name = ?, title = ?, description = ?, formats = ?, default_format = ?, update_hours = ?, hide_unhealthy = ?, hide_states = ?, hide_grace_min = ?, auto_add = ?, auto_add_since = ?, score_names = ? WHERE id = ?`,
+			st.Name, st.Title, st.Description, db.CSV(formats), st.DefaultFormat, st.UpdateHours, st.HideOn, hideStates, st.GraceMinutes, st.AutoAdd, autoSince, st.ScoreNames, id)
+		if db.Unique(err, "subs_subscriptions.name") {
+			return db.FieldErrors{"name": "subs.err.name_taken"}
 		}
-		changed = true
-		return s.record(ctx, tx, "subscription.updated", id, actor, map[string]any{"changes": strings.Join(changes, ", ")})
+		if s.rec(ctx, tx, &err, "subscription.updated", id, actor, map[string]any{"changes": changes}); err == nil {
+			ch = true
+		}
+		return err
 	})
-	return changed, err
+	return ch && err == nil, err
 }
-
-// Holder is a non-deleted link that keeps a subscription from being deleted.
-type Holder struct {
-	Name  string
-	State string // active, disabled
-}
-
-func (s *Service) holders(ctx context.Context, q sqlx.QueryerContext, id int64) ([]Holder, error) {
-	links, err := store.LinksOf(ctx, q, id)
-	if err != nil {
-		return nil, err
-	}
-	var out []Holder
-	for _, l := range links {
-		if l.State != "deleted" {
-			out = append(out, Holder{Name: l.Name, State: l.State})
-		}
-	}
-	return out, nil
-}
-
-// Holders are the links that keep the subscription from being deleted now.
 func (s *Service) Holders(ctx context.Context, id int64, scope access.Scope) ([]Holder, error) {
-	if _, err := s.Get(ctx, id, scope); err != nil {
-		return nil, err
-	}
-	return s.holders(ctx, s.d.DB.R, id)
+	_, err := s.Get(ctx, id, scope)
+	hs := grab(&err, func() ([]Holder, error) {
+		return db.Select[Holder](ctx, s.d.DB.R, `SELECT name, state FROM subs_links WHERE subscription_id = ? AND state <> 'deleted' ORDER BY name, id`, id)
+	})
+	return hs, err
 }
-
-// Delete removes a subscription no link holds; ErrHasLinks otherwise.
 func (s *Service) Delete(ctx context.Context, id int64, scope access.Scope, actor string) error {
-	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		sub, err := toChange(ctx, tx, id, scope)
-		if err != nil {
+	return s.write(ctx, id, scope, func(tx *sqlx.Tx, sub subRow) (err error) {
+		if has, err := db.Exists(ctx, tx, `SELECT count(*) FROM subs_links WHERE subscription_id = ? AND state <> 'deleted'`, id); err != nil {
 			return err
-		}
-		h, err := s.holders(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if len(h) > 0 {
+		} else if has {
 			return ErrHasLinks
 		}
-		if err := store.DeleteSubscription(ctx, tx, id); err != nil {
+		exec(ctx, tx, &err, `DELETE FROM subs_subscriptions WHERE id = ?`, id)
+		s.rec(ctx, tx, &err, "subscription.deleted", id, actor, map[string]any{"name": sub.Name})
+		return
+	})
+}
+func (s *Service) Usage(ctx context.Context, serverID int64) ([]string, int, error) {
+	names, err := db.Select[string](ctx, s.d.DB.R, `SELECT s.name FROM subs_subscriptions s JOIN subs_subscription_servers m ON m.subscription_id = s.id WHERE m.server_id = ? ORDER BY s.name, s.id`, serverID)
+	if err != nil || len(names) == 0 {
+		return names, 0, err
+	}
+	n, err := db.Count(ctx, s.d.DB.R, `SELECT count(*) FROM subs_links WHERE subscription_id IN (SELECT subscription_id FROM subs_subscription_servers WHERE server_id = ?) AND state = 'active' AND (expires_at IS NULL OR expires_at > ?)`, serverID, db.At(s.d.Now()))
+	return names, n, err
+}
+
+func InService(members []Member) (out []output.Server) {
+	for _, m := range members {
+		if m.InService {
+			out = append(out, m.Server)
+		}
+	}
+	return out
+}
+func (s *Service) BuildOutput(ctx context.Context, loc *i18n.Localizer, sub Subscription, members []Member, link output.Link, query, override string, masked bool) (output.Response, string, string, error) {
+	f, err := output.PickFormat(query, sub.Formats, sub.DefaultFormat, override)
+	contact := grab(&err, func() (string, error) { return s.d.Settings.Get(ctx, "general.admin_contact") })
+	resp := grab(&err, func() (output.Response, error) {
+		return output.Build(loc, output.Request{Link: link, Title: sub.Title, UpdateHours: sub.UpdateHours, Format: f, Servers: InService(members), Hide: sub.Hide, Contact: contact, Now: s.d.Now(), Masked: masked, ScoreNames: sub.ScoreNames})
+	})
+	return resp, f, contact, err
+}
+func (s *Service) Preview(ctx context.Context, id int64, scope access.Scope, format string, masked bool) (output.Response, []Member, error) {
+	sub, err := s.Get(ctx, id, scope)
+	members := grab(&err, func() ([]Member, error) { return s.loadMembers(ctx, id) })
+	if err != nil {
+		return output.Response{}, nil, err
+	}
+	resp, _, _, err := s.BuildOutput(ctx, i18n.From(ctx), sub, members, output.Link{State: "active"}, format, "", masked)
+	return resp, members, err
+}
+
+func (s *Service) Addable(ctx context.Context, id int64, scope access.Scope) ([]servers.ServerEndpoints, error) {
+	members, err := s.Members(ctx, id, scope)
+	if err != nil || s.d.Catalog == nil {
+		return nil, err
+	}
+	list, err := s.d.Catalog.Active(ctx)
+	var out []servers.ServerEndpoints
+	for _, se := range list {
+		if !slices.ContainsFunc(members, func(m Member) bool { return m.ServerID == se.ServerID }) {
+			out = append(out, se)
+		}
+	}
+	slices.SortFunc(out, func(a, b servers.ServerEndpoints) int { return cmp.Compare(a.Name, b.Name) })
+	return out, err
+}
+func (s *Service) AddServers(ctx context.Context, id int64, scope access.Scope, serverIDs []int64, actor string) error {
+	if _, err := toChange(ctx, s.d.DB.R, id, scope); err != nil {
+		return err
+	}
+	if s.d.Catalog == nil {
+		return ErrNotServed
+	}
+	var add []servers.ServerEndpoints
+	for _, sid := range serverIDs {
+		if slices.ContainsFunc(add, func(se servers.ServerEndpoints) bool { return se.ServerID == sid }) {
+			continue
+		}
+		if se, ok, err := s.d.Catalog.Server(ctx, sid); err != nil {
+			return err
+		} else if !ok {
+			return ErrNotServed
+		} else {
+			add = append(add, se)
+		}
+	}
+	slices.SortFunc(add, func(a, b servers.ServerEndpoints) int { return cmp.Compare(a.Name, b.Name) })
+	return s.write(ctx, id, scope, func(tx *sqlx.Tx, _ subRow) error { return s.append(ctx, tx, id, add, actor, nil) })
+}
+func (s *Service) recServers(ctx context.Context, tx *sqlx.Tx, ep *error, id int64, actor, added, removed string, reordered bool, extra map[string]any) {
+	p := map[string]any{"added": added, "removed": removed, "reordered": reordered}
+	maps.Copy(p, extra)
+	s.rec(ctx, tx, ep, "subscription.servers_changed", id, actor, p)
+}
+func (s *Service) append(ctx context.Context, tx *sqlx.Tx, id int64, add []servers.ServerEndpoints, actor string, extra map[string]any) error {
+	members, err := getMembers(ctx, tx, id)
+	var names []string
+	now := db.At(s.d.Now())
+	for _, se := range add {
+		if err == nil && !slices.ContainsFunc(members, func(m memberRow) bool { return m.ServerID == se.ServerID }) {
+			members, names = append(members, memberRow{ServerID: se.ServerID}), append(names, se.Name)
+			exec(ctx, tx, &err, `INSERT INTO subs_subscription_servers (subscription_id, server_id, server_name, position, added_at) VALUES (?, ?, ?, ?, ?)`, id, se.ServerID, se.Name, len(members), now)
+		}
+	}
+	if len(names) > 0 {
+		s.recServers(ctx, tx, &err, id, actor, strings.Join(names, ", "), "", false, extra)
+	}
+	return err
+}
+func (s *Service) RemoveServer(ctx context.Context, id int64, scope access.Scope, serverID int64, actor string) error {
+	return s.write(ctx, id, scope, func(tx *sqlx.Tx, _ subRow) error {
+		if removed, err := s.remove(ctx, tx, id, serverID, actor, nil); err != nil || removed {
 			return err
 		}
-		return s.record(ctx, tx, "subscription.deleted", id, actor, map[string]any{"name": sub.Name})
+		return ErrNotFound
+	})
+}
+func (s *Service) remove(ctx context.Context, tx *sqlx.Tx, id, serverID int64, actor string, extra map[string]any) (bool, error) {
+	members, err := getMembers(ctx, tx, id)
+	i := slices.IndexFunc(members, func(m memberRow) bool { return m.ServerID == serverID })
+	if err != nil || i < 0 {
+		return false, err
+	}
+	name := members[i].ServerName
+	exec(ctx, tx, &err, `DELETE FROM subs_subscription_servers WHERE subscription_id = ? AND server_id = ?`, id, serverID)
+	for j, m := range slices.Delete(members, i, i+1) {
+		exec(ctx, tx, &err, `UPDATE subs_subscription_servers SET position = ? WHERE subscription_id = ? AND server_id = ?`, j+1, id, m.ServerID)
+	}
+	s.recServers(ctx, tx, &err, id, actor, "", name, false, extra)
+	return err == nil, err
+}
+func (s *Service) Move(ctx context.Context, id int64, scope access.Scope, serverID int64, down bool, actor string) error {
+	return s.reorder(ctx, id, scope, actor, func(cur []int64) ([]int64, error) {
+		i := slices.Index(cur, serverID)
+		if i < 0 {
+			return nil, ErrStaleOrder
+		}
+		j, next := i-1, slices.Clone(cur)
+		if down {
+			j = i + 1
+		}
+		if j >= 0 && j < len(next) {
+			next[i], next[j] = next[j], next[i]
+		}
+		return next, nil
+	})
+}
+func (s *Service) SetOrder(ctx context.Context, id int64, scope access.Scope, serverIDs []int64, actor string) error {
+	return s.reorder(ctx, id, scope, actor, func(cur []int64) ([]int64, error) {
+		a, b := slices.Clone(cur), slices.Clone(serverIDs)
+		slices.Sort(a)
+		slices.Sort(b)
+		if !slices.Equal(a, b) {
+			return nil, ErrStaleOrder
+		}
+		return serverIDs, nil
+	})
+}
+func (s *Service) reorder(ctx context.Context, id int64, scope access.Scope, actor string, next func([]int64) ([]int64, error)) error {
+	return s.write(ctx, id, scope, func(tx *sqlx.Tx, _ subRow) error {
+		members, err := getMembers(ctx, tx, id)
+		cur := make([]int64, len(members))
+		for i, m := range members {
+			cur[i] = m.ServerID
+		}
+		order := grab(&err, func() ([]int64, error) { return next(cur) })
+		if err != nil || slices.Equal(order, cur) {
+			return err
+		}
+		for i, sid := range order {
+			exec(ctx, tx, &err, `UPDATE subs_subscription_servers SET position = ? WHERE subscription_id = ? AND server_id = ?`, i+1, id, sid)
+		}
+		s.recServers(ctx, tx, &err, id, actor, "", "", true, nil)
+		return err
 	})
 }
 
-// Usage names the subscriptions (sorted) holding the server and counts their
-// active, unexpired links.
-func (s *Service) Usage(ctx context.Context, serverID int64) ([]string, int, error) {
-	ids, err := store.SubscriptionsOfServer(ctx, s.d.DB.R, serverID)
-	if err != nil {
-		return nil, 0, err
+func (s *Service) Subscriber() events.Subscriber {
+	return events.Subscriber{
+		Name: "subscriptions.servers", Types: []string{"server.activated", "server.retired"},
+		Handle: func(ctx context.Context, tx *sqlx.Tx, e events.Event) error {
+			id, ok := e.Subject.Int64()
+			if e.Subject.Type != "server" || !ok {
+				return nil
+			}
+			if e.Type == "server.retired" {
+				ids, err := db.Select[int64](ctx, tx, `SELECT subscription_id FROM subs_subscription_servers WHERE server_id = ? ORDER BY subscription_id`, id)
+				for _, sid := range ids {
+					if err == nil {
+						_, err = s.remove(ctx, tx, sid, id, events.ActorSystem, map[string]any{"reason": "retired"})
+					}
+				}
+				return err
+			}
+			if s.d.Catalog == nil {
+				return nil
+			}
+			ids, err := db.Select[int64](ctx, tx, `SELECT id FROM subs_subscriptions WHERE auto_add = 1 AND auto_add_since <= ? ORDER BY id`, e.Time)
+			if err != nil || len(ids) == 0 {
+				return err
+			}
+			se, ok, err := s.d.Catalog.Server(ctx, id)
+			for _, sid := range ids {
+				if err == nil && ok {
+					err = s.append(ctx, tx, sid, []servers.ServerEndpoints{se}, events.ActorSystem, map[string]any{"auto": true})
+				}
+			}
+			return err
+		},
 	}
-	var names []string
-	for _, id := range ids {
-		sub, err := store.GetSubscription(ctx, s.d.DB.R, id, access.All)
-		if err != nil {
-			return nil, 0, err
-		}
-		names = append(names, sub.Name)
-	}
-	slices.Sort(names)
-	n, err := store.ActiveLinks(ctx, s.d.DB.R, ids, s.now())
-	return names, n, err
 }

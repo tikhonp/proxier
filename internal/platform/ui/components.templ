@@ -112,6 +112,279 @@ templ Dialog(id, title string) {
 	</dialog>
 }
 
+// AutoDialog is a Dialog that opens immediately when swapped into the page.
+templ AutoDialog(id, title string) {
+	<dialog id={ id } class="pc-dialog" data-autoopen="true" aria-labelledby={ id + "-h" }>
+		<div class="dlg-title">
+			<h2 id={ id + "-h" }>{ title }</h2>
+			<button type="button" class="pc-seg pc-close" data-dialog-close aria-label={ i18n.T(ctx, "ui.close") }>×</button>
+		</div>
+		{ children... }
+	</dialog>
+}
+
+// Crumbs draws a breadcrumb navigation trail.
+templ Crumbs(items ...Crumb) {
+	<nav class="crumbs" aria-label="Breadcrumb">
+		for i, c := range items {
+			if i > 0 {
+				<span aria-hidden="true">/</span>
+			}
+			if c.Href != "" {
+				<a href={ templ.SafeURL(c.Href) }>{ c.Label }</a>
+			} else {
+				<span>{ c.Label }</span>
+			}
+		}
+	</nav>
+}
+
+// PageHead draws a standard .titleblock with .head (optional crumbs, h1, optional
+// subtitle) and any right-side actions or trailing children.
+templ PageHead(v PageHeadView) {
+	<div class="titleblock">
+		<div class="head">
+			if len(v.Crumbs) > 0 {
+				@Crumbs(v.Crumbs...)
+			}
+			<h1>{ v.Title }</h1>
+			if v.Note != "" {
+				<p class="subtle">{ v.Note }</p>
+			}
+		</div>
+		{ children... }
+	</div>
+}
+
+// ActionRow draws one row inside an .act-rows Actions area.
+templ ActionRow(a Action, what string) {
+	<div class="row act">
+		@ActionButton(a)
+		<span class="subtle">{ what }</span>
+	</div>
+}
+
+// CSRFInput emits the hidden CSRF token field for a POST form.
+templ CSRFInput() {
+	<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+}
+
+// PostForm draws a POST form with the hidden CSRF token already included.
+templ PostForm(action, class string) {
+	<form method="post" action={ templ.SafeURL(action) } class={ class }>
+		<input type="hidden" name="_csrf" value={ CSRF(ctx) }/>
+		{ children... }
+	</form>
+}
+
+// FieldErr draws an inline field validation error when msg is non-empty.
+templ FieldErr(msg string) {
+	if msg != "" {
+		<p class="err" role="alert">{ msg }</p>
+	}
+}
+
+// CancelLink draws a form's Cancel link wired to Escape via data-cancel.
+templ CancelLink(href string) {
+	<a href={ templ.SafeURL(href) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
+}
+
+// FormActions draws a standard submit button + CancelLink action bar.
+templ FormActions(submitLabel, submitAction, cancelHref string, kind ActionKind) {
+	<div class="form-actions">
+		if submitAction != "" {
+			<button type="submit" class={ actionClass(Action{Kind: kind}) } data-action={ submitAction }>{ submitLabel }</button>
+		} else {
+			<button type="submit" class={ actionClass(Action{Kind: kind}) }>{ submitLabel }</button>
+		}
+		if cancelHref != "" {
+			@CancelLink(cancelHref)
+		}
+	</div>
+}
+
+// Poll draws an htmx self-replacing polling container.
+templ Poll(id, href, every string) {
+	<div id={ id } hx-get={ href } hx-trigger={ "every " + every } hx-select={ "#" + id } hx-target={ "#" + id } hx-swap="outerHTML">
+		{ children... }
+	</div>
+}
+
+// PWConfirm draws an inline password-confirmation disclosure form that submits
+// "password" and flips its summary label to Cancel while open.
+templ PWConfirm(action, label, pwLabel, confirm, id string, open, danger bool) {
+	<details class="pw-confirm" open?={ open }>
+		<summary class="pc-btn pc-sm"><span class="if-closed">{ label }</span><span class="if-open">{ i18n.T(ctx, "ui.cancel") }</span></summary>
+		@PostForm(action, "") {
+			<label class="lbl" for={ id }>{ pwLabel }</label>
+			<input id={ id } name="password" type="password" class="pc-inp" autocomplete="current-password" required/>
+			<button type="submit" class={ "pc-btn pc-sm", templ.KV("pc-dng", danger) }>{ confirm }</button>
+		}
+	</details>
+}
+
+// SetHead draws a settings-body heading with an optional subtitle.
+templ SetHead(title, note string) {
+	<div class="set-head">
+		<h2>{ title }</h2>
+		if note != "" {
+			<p class="subtle">{ note }</p>
+		}
+	</div>
+}
+
+// OptAlert renders Alert only when msg is non-empty.
+templ OptAlert(kind, role, msg string) {
+	if msg != "" {
+		@Alert(kind, role) {
+			{ msg }
+		}
+	}
+}
+
+// SavedAlert renders a green status alert inside .form when show is true.
+templ SavedAlert(show bool, msg string) {
+	if show && msg != "" {
+		<div class="form">
+			@Alert("pine", "status") {
+				{ msg }
+			}
+		</div>
+	}
+}
+
+// BandText draws a Band with a bold colored title and subtle body.
+templ BandText(kind, title, body string) {
+	@Band(kind) {
+		<span class={ kind, "bold" }>{ title }</span>
+		if body != "" {
+			<span class="subtle">{ body }</span>
+		}
+		{ children... }
+	}
+}
+
+// ColHead draws a table column-header row inside a .tbl box.
+templ ColHead(class string, labels ...string) {
+	<div class={ "colhead", class }>
+		for _, l := range labels {
+			<span>{ l }</span>
+		}
+	</div>
+}
+
+// TextField draws a standard labeled <input> field with error or help text.
+templ TextField(v FieldView) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<input
+			id={ v.ID }
+			name={ v.Name }
+			if v.Type != "" {
+				type={ v.Type }
+			}
+			class={ "pc-inp", v.Class }
+			value={ v.Value }
+			if v.Placeholder != "" {
+				placeholder={ v.Placeholder }
+			}
+			if v.Autocomplete != "" {
+				autocomplete={ v.Autocomplete }
+			}
+			if v.List != "" {
+				list={ v.List }
+			}
+			required?={ v.Required }
+			autofocus?={ v.Autofocus }
+			disabled?={ v.Disabled }
+			readonly?={ v.ReadOnly }
+			aria-invalid?={ v.Err != "" }
+		/>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// TextareaField draws a standard labeled <textarea> field with error or help text.
+templ TextareaField(v FieldView, rows int) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<textarea
+			id={ v.ID }
+			name={ v.Name }
+			class={ "pc-inp", v.Class }
+			rows={ num(rows) }
+			if v.Placeholder != "" {
+				placeholder={ v.Placeholder }
+			}
+			required?={ v.Required }
+			autofocus?={ v.Autofocus }
+			aria-invalid?={ v.Err != "" }
+		>{ v.Value }</textarea>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// SelectField draws a standard labeled <select> field with error or help text.
+templ SelectField(v FieldView, opts []FilterOption) {
+	<div class="field">
+		<label class="lbl" for={ v.ID }>{ v.Label }</label>
+		<select id={ v.ID } name={ v.Name } class={ "pc-inp", v.Class } disabled?={ v.Disabled } aria-invalid?={ v.Err != "" }>
+			for _, o := range opts {
+				<option value={ o.Value } selected?={ o.Value == v.Value }>{ o.Label }</option>
+			}
+		</select>
+		if v.Err != "" {
+			<p class="err" role="alert">{ v.Err }</p>
+		} else if v.Help != "" {
+			<p class="help">{ v.Help }</p>
+		}
+	</div>
+}
+
+// CheckField draws a labeled checkbox with an optional subtle note.
+templ CheckField(name, label, note string, checked bool) {
+	<label class="check">
+		<input type="checkbox" name={ name } value="1" checked?={ checked }/>
+		{ label }
+		if note != "" {
+			<span class="subtle sm">· { note }</span>
+		}
+	</label>
+}
+
+// DeletePage draws a standard destructive confirmation form page.
+templ DeletePage(s Shell, v DeletePageView) {
+	@Layout(s) {
+		@PageHead(PageHeadView{Crumbs: v.Crumbs, Title: v.Title, Note: v.Note})
+		@PostForm(v.Action, "form") {
+			if v.Body != "" {
+				<p>{ v.Body }</p>
+			}
+			if len(v.Consequences) > 0 {
+				<ul class="dlg-list">
+					for _, c := range v.Consequences {
+						<li>{ c }</li>
+					}
+				</ul>
+			}
+			if v.TypeName != "" {
+				@TextField(FieldView{ID: "confirm-name", Name: "name", Label: v.TypeNameLabel, Value: v.Typed, Err: v.Err, Autocomplete: "off", Required: true, Autofocus: true})
+			} else {
+				@OptAlert("love", "alert", v.Err)
+			}
+			@FormActions(v.SubmitLabel, v.SubmitAction, v.CancelHref, Danger)
+		}
+	}
+}
+
 // Status is a marker with its word. kind: ok look blocked broken unknown off
 // paused running gone. For healthy states the word stays subtle.
 templ Status(kind, word string) {

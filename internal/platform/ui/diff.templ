@@ -2,6 +2,14 @@ package ui
 
 import "github.com/tikhonp/proxier/internal/platform/i18n"
 
+// DiffToggle draws the Unified / Split chip pair above a diff.
+templ DiffToggle(unifiedHref, splitHref, unifiedLabel, splitLabel string, split bool) {
+	<div class="filters">
+		<a href={ templ.SafeURL(unifiedHref) } class="pc-chip" aria-pressed={ BoolStr(!split) }>{ unifiedLabel }</a>
+		<a href={ templ.SafeURL(splitHref) } class="pc-chip" aria-pressed={ BoolStr(split) }>{ splitLabel }</a>
+	</div>
+}
+
 // Diff draws file diffs unified or side by side. Added lines carry "+" and
 // removed lines "−", so colour is never the only signal.
 templ Diff(v DiffView) {

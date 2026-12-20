@@ -1,87 +1,52 @@
 package pages
 
 import (
-	"strconv"
-
-	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/modules/servers/country"
+	"github.com/tikhonp/proxier/internal/modules/servers/store"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// serversPage is the list: filters in the URL, a row per server and, under
-// 760 px, a card per server. The rows' checkboxes belong to the bulk form.
 templ serversPage(s ui.Shell, v serversView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "servers.title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "servers.note") }</p>
-			</div>
-			<div class="actions">
-				@ui.ActionButton(ui.Action{ID: "ai.ranking", Label: "ai.ranking", Method: "GET", Href: "/servers/ai"})
-				@ui.ActionButton(ui.Action{ID: "servers.new", Label: "servers.new", Method: "GET", Href: "/servers/new", Kind: ui.Primary, Key: "n"})
-			</div>
-		</div>
-		if v.Notice != "" {
-			@ui.Alert("pine", "status") {
-				{ v.Notice }
-			}
+		@ui.PageHead(ui.PageHeadView{Title: T(ctx, "servers.title"), Note: T(ctx, "servers.note")}) {
+			<div class="actions">@actBtns(act("ai.ranking", "ai.ranking", "GET", "/servers/ai"), ui.Action{ID: "servers.new", Label: "servers.new", Method: "GET", Href: "/servers/new", Kind: ui.Primary, Key: "n"})</div>
 		}
+		@ui.OptAlert("pine", "status", v.Notice)
 		@ui.FilterBar(v.Chips, v.Form, v.Clear)
 		if len(v.Rows) == 0 {
-			if v.Total == 0 {
-				@ui.EmptyState(i18n.T(ctx, "servers.empty"), i18n.T(ctx, "servers.empty_next"))
-			} else {
-				@ui.EmptyState(i18n.T(ctx, "servers.empty_filtered"), i18n.T(ctx, "servers.empty_filtered_next"))
-			}
+			@ui.EmptyState(T(ctx, pick(v.Total == 0, "servers.empty", "servers.empty_filtered")), T(ctx, pick(v.Total == 0, "servers.empty_next", "servers.empty_filtered_next")))
 		} else {
-			<form id="bulk" method="post" class="bulk" data-bulk data-bulk-empty="true" data-reason-state={ i18n.T(ctx, "servers.bulk.not_active") } data-reason-none={ i18n.T(ctx, "servers.bulk.none") }>
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-				<span class="sm subtle bulk-js"><span class="bold" data-bulk-count>0</span> · { i18n.T(ctx, "servers.bulk.selected") }</span>
-				<span class="flex1"></span>
-				<button type="submit" class="pc-btn pc-sm" formaction="/servers/bulk/checks" data-bulk-action data-action="servers.bulk.checks">{ i18n.T(ctx, "servers.bulk.checks") }</button>
-				<button type="submit" class="pc-btn pc-sm" formaction="/servers/rollout/plan" data-bulk-action data-action="servers.bulk.upgrade">{ i18n.T(ctx, "servers.bulk.upgrade") }</button>
-				<button type="submit" class="pc-btn pc-sm" formaction="/servers/bulk/pause" data-bulk-action data-action="servers.bulk.pause">{ i18n.T(ctx, "servers.bulk.pause") }</button>
-				<button type="button" class="pc-btn pc-sm pc-ghost bulk-js" form="bulk" data-bulk-clear>{ i18n.T(ctx, "ui.cancel") }</button>
+			<form id="bulk" method="post" class="bulk" data-bulk data-bulk-empty="true" data-reason-state={ T(ctx, "servers.bulk.not_active") } data-reason-none={ T(ctx, "servers.bulk.none") }>
+				@ui.CSRFInput()
+				<span class="sm subtle bulk-js"><span class="bold" data-bulk-count>0</span> · { T(ctx, "servers.bulk.selected") }</span><span class="flex1"></span>
+				<button type="submit" class="pc-btn pc-sm" formaction="/servers/bulk/checks" data-bulk-action data-action="servers.bulk.checks">{ T(ctx, "servers.bulk.checks") }</button>
+				<button type="submit" class="pc-btn pc-sm" formaction="/servers/rollout/plan" data-bulk-action data-action="servers.bulk.upgrade">{ T(ctx, "servers.bulk.upgrade") }</button>
+				<button type="submit" class="pc-btn pc-sm" formaction="/servers/bulk/pause" data-bulk-action data-action="servers.bulk.pause">{ T(ctx, "servers.bulk.pause") }</button>
+				<button type="button" class="pc-btn pc-sm pc-ghost bulk-js" form="bulk" data-bulk-clear>{ T(ctx, "ui.cancel") }</button>
 			</form>
 			<div class="srv-table tbl">
 				<div class="colhead srv">
-					<span><input type="checkbox" class="bulk-js" form="bulk" data-bulk-all aria-label={ i18n.T(ctx, "servers.bulk.all") }/></span>
-					<span aria-hidden="true"></span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.name") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.status") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.ip") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.host") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.template") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.proxy") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.load") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.traffic") }</span>
-					<span aria-hidden="true">{ i18n.T(ctx, "servers.col.subs") }</span>
+					<span><input type="checkbox" class="bulk-js" form="bulk" data-bulk-all aria-label={ T(ctx, "servers.bulk.all") }/></span><span aria-hidden="true"></span>
+					for _, l := range ts(ctx, "servers.col.name", "servers.col.status", "servers.col.ip", "servers.col.host", "servers.col.template", "servers.col.proxy", "servers.col.load", "servers.col.traffic", "servers.col.subs") {
+						<span aria-hidden="true">{ l }</span>
+					}
 				</div>
 				for _, r := range v.Rows {
-					<div class="row srv pc-row" data-row={ strconv.FormatInt(r.ID, 10) } data-href={ r.Href } data-page-keys="x" data-hint={ r.Hint }>
-						<input type="checkbox" name="server" value={ strconv.FormatInt(r.ID, 10) } form="bulk" data-state={ rowState(r) } aria-label={ r.Name }/>
+					{{ href, tpl := serverHref(r.ID), r.TemplateName+" "+vlabel(r.TemplateVersion) }}
+					<div class="row srv pc-row" data-row={ i64(r.ID) } data-href={ href } data-page-keys="x" data-hint={ r.Name }>
+						<input type="checkbox" name="server" value={ i64(r.ID) } form="bulk" data-state={ pick(r.active(), "active", "other") } aria-label={ r.Name }/>
 						<span class="caret" aria-hidden="true">›</span>
-						<a href={ templ.SafeURL(r.Href) } class="bold" title={ r.Name }>{ r.Flag } { r.Name }</a>
-						<span class="col">
-							@ui.Status(r.Kind, r.Word)
-							if r.Since != "" {
-								<span class="sm subtle">{ r.Since }</span>
-							}
-						</span>
+						<a href={ templ.SafeURL(href) } class="bold" title={ r.Name }>{ country.Flag(r.Country) } { r.Name }</a>
+						<span class="col">@ui.Status(r.Kind, r.Word)@optSpan("sm subtle", r.Since)</span>
 						<span class="subtle" title={ r.IP }>{ r.IP }</span>
-						<span class="subtle" title={ r.Proxy }>{ r.Proxy }</span>
-						<span class="col">
-							<span class="subtle" title={ r.Template }>{ r.Template }</span>
-							if r.Update != "" {
-								<span class="sm gold">{ r.Update }</span>
-							}
-						</span>
+						<span class="subtle" title={ r.ProxyHostname }>{ r.ProxyHostname }</span>
+						<span class="col"><span class="subtle" title={ tpl }>{ tpl }</span>@optSpan("sm gold", r.Update)</span>
 						<span class="subtle">{ r.ProxyMS }</span>
 						<span class="meters">
-							if r.HasSample {
-								<span class="meter"><span class="sm subtle">{ i18n.T(ctx, "servers.meter.cpu") }</span>@ui.Bar(r.CPU, 1000)</span>
-								<span class="meter"><span class="sm subtle">{ i18n.T(ctx, "servers.meter.mem") }</span>@ui.Bar(r.MemUsed, r.MemTot)</span>
-								<span class="meter"><span class="sm subtle">{ i18n.T(ctx, "servers.meter.disk") }</span>@ui.Bar(r.DiskUsed, r.DiskTot)</span>
+							if r.Sample != nil {
+								<span class="meter"><span class="sm subtle">{ T(ctx, "servers.meter.cpu") }</span>@ui.Bar(pick(r.Sample.CPUPct.Valid, int64(r.Sample.CPUPct.Float64*10), 0), 1000)</span>
+								<span class="meter"><span class="sm subtle">{ T(ctx, "servers.meter.mem") }</span>@ui.Bar(r.Sample.MemUsed, r.Sample.MemTotal)</span>
+								<span class="meter"><span class="sm subtle">{ T(ctx, "servers.meter.disk") }</span>@ui.Bar(r.Sample.DiskUsed, r.Sample.DiskTotal)</span>
 							} else {
 								<span class="subtle">—</span>
 							}
@@ -93,89 +58,43 @@ templ serversPage(s ui.Shell, v serversView) {
 			</div>
 			<div class="srv-cards">
 				for _, r := range v.Rows {
-					<a href={ templ.SafeURL(r.Href) } class="row srv-card pc-row" data-row={ strconv.FormatInt(r.ID, 10) } data-href={ r.Href }>
-						<span class="bold" title={ r.Name }>{ r.Flag } { r.Name }</span>
-						@ui.Status(r.Kind, r.Word)
-						if r.Reason != "" {
-							<span class="sm srv-card-full">{ r.Reason }</span>
-						}
-						<span class="sm subtle srv-card-full">
-							{ r.IP }
-							if r.Since != "" {
-								{ " · " + r.Since }
-							}
-						</span>
-					</a>
+					<a href={ templ.SafeURL(serverHref(r.ID)) } class="row srv-card pc-row" data-row={ i64(r.ID) } data-href={ serverHref(r.ID) }><span class="bold" title={ r.Name }>{ country.Flag(r.Country) } { r.Name }</span>@ui.Status(r.Kind, r.Word)@optSpan("sm srv-card-full", r.Reason)<span class="sm subtle srv-card-full">{ r.IP }{ pick(r.Since != "", " · "+r.Since, "") }</span></a>
 				}
 			</div>
 		}
 	}
 }
 
-// bulkPausePage asks how long to pause the checks of the selected servers.
-templ bulkPausePage(s ui.Shell, v bulkPauseView) {
+templ bulkPausePage(s ui.Shell, servers []store.Server, errMsg string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<nav class="crumbs" aria-label="Breadcrumb"><a href="/servers">{ i18n.T(ctx, "servers.title") }</a><span aria-hidden="true">/</span><span>{ i18n.T(ctx, "servers.bulk.pause") }</span></nav>
-				<h1>{ i18n.T(ctx, "servers.bulk.pause_title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "servers.bulk.pause_note") }</p>
-			</div>
-		</div>
-		<form method="post" action="/servers/bulk/pause" class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			for _, sv := range v.Servers {
-				<input type="hidden" name="server" value={ strconv.FormatInt(sv.ID, 10) }/>
+		@ui.PageHead(ui.PageHeadView{Crumbs: []ui.Crumb{{Label: T(ctx, "servers.title"), Href: "/servers"}, {Label: T(ctx, "servers.bulk.pause")}}, Title: T(ctx, "servers.bulk.pause_title"), Note: T(ctx, "servers.bulk.pause_note")})
+		@ui.PostForm("/servers/bulk/pause", "form") {
+			for _, sv := range servers {
+				<input type="hidden" name="server" value={ i64(sv.ID) }/>
 			}
-			@ui.Area(i18n.T(ctx, "servers.bulk.selected"), "") {
+			@ui.Area(T(ctx, "servers.bulk.selected"), "") {
 				<div class="area-body">
-					for _, sv := range v.Servers {
+					for _, sv := range servers {
 						<div class="row"><span class="bold">{ sv.Name }</span></div>
 					}
 				</div>
 			}
-			<fieldset class="pause-opts">
-				<legend class="sm subtle">{ i18n.T(ctx, "health.pause.for") }</legend>
-				for i, o := range v.Options {
-					<label class="pc-opt"><input type="radio" name="d" value={ o.Value } checked?={ i == 0 }/> { o.Label }</label>
-				}
-			</fieldset>
-			if v.Err != "" {
-				<p class="err" role="alert">{ v.Err }</p>
-			}
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "health.pause.confirm") }</button>
-				<a href="/servers" class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
-		</form>
+			@pauseRadios()@ui.FieldErr(errMsg)@ui.FormActions(T(ctx, "health.pause.confirm"), "", "/servers", ui.Primary)
+		}
 	}
 }
 
-// serversBriefPage is the list a member at servers: view sees: the active
-// servers, each with its country and health state, and nothing to open.
-templ serversBriefPage(s ui.Shell, rows []briefRow) {
+templ serversBriefPage(s ui.Shell, rows []store.Server) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "servers.title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "servers.brief.note") }</p>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Title: T(ctx, "servers.title"), Note: T(ctx, "servers.brief.note")})
 		if len(rows) == 0 {
-			@ui.EmptyState(i18n.T(ctx, "servers.brief.empty"), "")
+			@ui.EmptyState(T(ctx, "servers.brief.empty"), "")
 		} else {
 			<div class="tbl">
-				<div class="colhead srv-brief" aria-hidden="true">
-					<span>{ i18n.T(ctx, "servers.col.name") }</span>
-					<span>{ i18n.T(ctx, "servers.col.country") }</span>
-					<span>{ i18n.T(ctx, "servers.col.status") }</span>
-				</div>
+				@ui.ColHead("srv-brief", ts(ctx, "servers.col.name", "servers.col.country", "servers.col.status")...)
 				for _, r := range rows {
-					<div class="row srv-brief">
-						<span class="bold" title={ r.Name }>{ r.Flag } { r.Name }</span>
-						<span class="subtle" title={ r.Country }>{ r.Country }</span>
-						@ui.Status(r.Kind, r.Word)
-					</div>
+					{{ k, w := stateKind(ctx, r) }}
+					<div class="row srv-brief"><span class="bold" title={ r.Name }>{ country.Flag(r.Country) } { r.Name }</span><span class="subtle" title={ countryName(ctx, r.Country) }>{ countryName(ctx, r.Country) }</span>@ui.Status(k, w)</div>
 				}
 			</div>
 		}

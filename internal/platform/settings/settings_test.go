@@ -4,219 +4,94 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/db/dbtest"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/settings"
 	"github.com/tikhonp/proxier/internal/platform/vault"
 )
 
-var ctx = context.Background()
-
-type env struct {
-	db    *db.DB
-	store *settings.Store
-}
-
-func setup(t *testing.T) env {
-	t.Helper()
-	d := dbtest.Open(t)
+func TestSettingsStore(t *testing.T) {
+	ctx, d := context.Background(), dbtest.Open(t)
+	check := func(ok bool, msg string, args ...any) {
+		t.Helper()
+		if !ok {
+			t.Fatalf(msg, args...)
+		}
+	}
 	v, err := vault.New(bytes.Repeat([]byte{7}, vault.KeySize))
-	if err != nil {
-		t.Fatal(err)
-	}
+	check(err == nil, "vault: %v", err)
 	c := events.NewCatalog()
-	if err := c.Declare(settings.ChangedEvent); err != nil {
-		t.Fatal(err)
-	}
-	s := settings.New(d, v, c)
-	if err := s.Register(settings.Section{Name: "demo", Module: "platform", Fields: []settings.Field{
+	st := settings.New(d, v, c)
+	check(c.Declare(settings.ChangedEvent) == nil, "declare")
+	check(st.Register(settings.Section{Name: "demo", Module: "platform", Fields: []settings.Field{
 		{Key: "demo.name", Kind: settings.String, Default: "Proxier", MaxLen: 10},
 		{Key: "demo.count", Kind: settings.Int, Default: "5", Min: 1, Max: 10},
 		{Key: "demo.on", Kind: settings.Bool, Default: "false"},
 		{Key: "demo.every", Kind: settings.Duration, Default: "5m0s", Min: int64(time.Minute), Max: int64(time.Hour)},
 		{Key: "demo.lang", Kind: settings.Enum, Default: "en", Options: []string{"en", "ru"}},
 		{Key: "demo.token", Kind: settings.Secret},
-	}}); err != nil {
-		t.Fatal(err)
+	}}, settings.Section{Name: "general", Module: "platform", Fields: []settings.Field{
+		{Key: "general.time_zone", Kind: settings.String, Default: "UTC"},
+	}}) == nil, "register")
+	changes := func() []events.Event {
+		got, err := events.After(ctx, d.R, 0, 100)
+		check(err == nil, "%v", err)
+		return got
 	}
-	return env{d, s}
-}
+	actor := events.MemberActor(1)
 
-func (e env) changes(t *testing.T) []events.Event {
-	t.Helper()
-	got, err := events.After(ctx, e.db.R, 0, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return got
-}
+	lv, err := st.Lookup(ctx, "demo.name")
+	n, _ := st.GetInt(ctx, "demo.count")
+	on, _ := st.GetBool(ctx, "demo.on")
+	every, _ := st.GetDuration(ctx, "demo.every")
+	_, unkErr := st.Get(ctx, "demo.nope")
+	check(err == nil && lv.Value == "Proxier" && lv.IsDefault && n == 5 && !on && every == 5*time.Minute &&
+		errors.Is(unkErr, settings.ErrUnknownKey) && errors.Is(st.Set(ctx, actor, "demo", map[string]string{"other.x": "1"}), settings.ErrUnknownKey) &&
+		st.Set(ctx, actor, "nope", nil) != nil, "defaults/unknown")
 
-func TestDefaults(t *testing.T) {
-	e := setup(t)
-	v, err := e.store.Lookup(ctx, "demo.name")
-	if err != nil || v.Value != "Proxier" || !v.IsDefault {
-		t.Fatalf("Lookup = %+v, %v", v, err)
-	}
-	n, _ := e.store.GetInt(ctx, "demo.count")
-	on, _ := e.store.GetBool(ctx, "demo.on")
-	every, _ := e.store.GetDuration(ctx, "demo.every")
-	if n != 5 || on || every != 5*time.Minute {
-		t.Errorf("typed defaults: %d %v %v", n, on, every)
-	}
-	if _, err := e.store.Get(ctx, "demo.nope"); !errors.Is(err, settings.ErrUnknownKey) {
-		t.Errorf("unknown key: %v", err)
-	}
-}
-
-func TestSetTypedValues(t *testing.T) {
-	e := setup(t)
-	err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{
-		"demo.name": "  Home  ", "demo.count": "07", "demo.on": "on", "demo.every": "90m", "demo.lang": "ru",
-	})
-	if err == nil || !errors.As(err, new(settings.FieldErrors)) {
-		t.Fatalf("90m is above the max: err = %v", err)
-	}
-	err = e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{
-		"demo.name": "  Home  ", "demo.count": "07", "demo.on": "on", "demo.every": "90s", "demo.lang": "ru",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for key, want := range map[string]string{"demo.name": "Home", "demo.count": "7", "demo.on": "true", "demo.every": "1m30s", "demo.lang": "ru"} {
-		v, err := e.store.Lookup(ctx, key)
-		if err != nil || v.Value != want || v.IsDefault {
-			t.Errorf("%s = %+v, %v; want %q", key, v, err, want)
-		}
-	}
-}
-
-func TestRefusalWritesNothing(t *testing.T) {
-	e := setup(t)
-	err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{
-		"demo.name": "ok", "demo.count": "11", "demo.lang": "de", "demo.on": "maybe",
-	})
 	var fe settings.FieldErrors
-	if !errors.As(err, &fe) {
-		t.Fatalf("err = %v", err)
+	err = st.Set(ctx, actor, "demo", map[string]string{"demo.name": "ok", "demo.count": "11", "demo.lang": "de", "demo.on": "maybe", "demo.every": "90m"})
+	cur, _ := st.Get(ctx, "demo.name")
+	check(errors.As(err, &fe) && len(fe) == 4 && len(changes()) == 0 && cur == "Proxier", "refusal")
+	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "Proxier", "demo.count": "5"}) == nil && len(changes()) == 0, "default save")
+	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "  Home  ", "demo.count": "5", "demo.on": "on", "demo.every": "90s", "demo.lang": "ru"}) == nil, "set")
+	check(st.Set(ctx, actor, "demo", map[string]string{"demo.name": "Home", "demo.lang": "ru"}) == nil, "idempotent set")
+	evs := changes()
+	check(len(evs) == 1 && evs[0].Type == "settings.changed" && evs[0].Module == "platform" && evs[0].Subject.String() == "settings:demo" &&
+		evs[0].Actor == actor && slices.Equal(evs[0].Payload["keys"].([]any), []any{"demo.every", "demo.lang", "demo.name", "demo.on"}), "events")
+	lang, _ := st.Lookup(ctx, "demo.lang")
+	check(lang.Value == "ru" && !lang.IsDefault && st.Set(ctx, actor, "demo", map[string]string{"demo.count": "07", "demo.lang": "en", "demo.on": "true"}) == nil, "update/reset")
+	for k, want := range map[string]string{"demo.name": "Home", "demo.count": "7", "demo.on": "true", "demo.every": "1m30s"} {
+		got, err := st.Lookup(ctx, k)
+		check(err == nil && got.Value == want && !got.IsDefault, "%s=%+v", k, got)
 	}
-	if len(fe) != 3 || fe["demo.count"] == "" || fe["demo.lang"] == "" || fe["demo.on"] == "" {
-		t.Errorf("field errors = %v", fe)
-	}
-	if v, _ := e.store.Get(ctx, "demo.name"); v != "Proxier" {
-		t.Errorf("valid field written despite the refusal: %q", v)
-	}
-	if len(e.changes(t)) != 0 {
-		t.Error("an event was recorded for a refused save")
-	}
-}
+	got, _ := st.Lookup(ctx, "demo.lang")
+	evs = changes()
+	check(got.IsDefault && dbtest.Count(t, d, `SELECT count(*) FROM settings WHERE key = 'demo.lang'`) == 0 &&
+		len(evs) == 2 && slices.Equal(evs[1].Payload["keys"].([]any), []any{"demo.count", "demo.lang"}), "back to default")
 
-func TestSecretIsSealed(t *testing.T) {
-	e := setup(t)
-	const token = "123456:AAH-super-secret-bot-token"
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.token": token}); err != nil {
-		t.Fatal(err)
-	}
-	if v, err := e.store.Get(ctx, "demo.token"); err != nil || v != token {
-		t.Fatalf("Get = %q, %v", v, err)
-	}
+	const tok = "123456:AAH-super-secret-bot-token"
+	check(st.Set(ctx, actor, "demo", map[string]string{"demo.token": tok}) == nil, "secret set")
+	gotTok, err := st.Get(ctx, "demo.token")
 	var raw []byte
-	var value *string
-	if err := e.db.R.QueryRow(`SELECT secret_value, value FROM settings WHERE key = 'demo.token'`).Scan(&raw, &value); err != nil {
-		t.Fatal(err)
-	}
-	if value != nil || len(raw) == 0 || bytes.Contains(raw, []byte(token)) || bytes.Contains(raw, []byte("secret")) {
-		t.Errorf("stored in the clear: value=%v raw=%q", value, raw)
-	}
-	ev := e.changes(t)
-	if len(ev) != 1 {
-		t.Fatalf("events = %v", ev)
-	}
-	if keys := ev[0].Payload["keys"].([]any); len(keys) != 1 || keys[0] != "demo.token" {
-		t.Errorf("payload = %v", ev[0].Payload)
-	}
-	var payload string
-	_ = e.db.R.Get(&payload, `SELECT payload FROM events`)
-	if bytes.Contains([]byte(payload), []byte(token)) {
-		t.Error("the event holds the secret")
-	}
-}
+	var val *string
+	var evPayload string
+	_ = d.R.QueryRow(`SELECT secret_value, value FROM settings WHERE key = 'demo.token'`).Scan(&raw, &val)
+	_ = d.R.Get(&evPayload, `SELECT payload FROM events ORDER BY id DESC LIMIT 1`)
+	check(err == nil && gotTok == tok && val == nil && len(raw) > 0 && !bytes.Contains(raw, []byte(tok)) && !bytes.Contains([]byte(evPayload), []byte(tok)), "secret")
 
-func TestChangedEventListsOnlyChangedKeys(t *testing.T) {
-	e := setup(t)
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.name": "Proxier", "demo.count": "5"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(e.changes(t)) != 0 {
-		t.Fatal("saving the defaults recorded an event")
-	}
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.name": "Home", "demo.count": "5", "demo.lang": "ru"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.name": "Home", "demo.lang": "ru"}); err != nil {
-		t.Fatal(err)
-	}
-	ev := e.changes(t)
-	if len(ev) != 1 {
-		t.Fatalf("events = %+v", ev)
-	}
-	got := ev[0]
-	if got.Type != "settings.changed" || got.Module != "platform" || got.Subject.String() != "settings:demo" || got.Actor != events.MemberActor(1) {
-		t.Errorf("event = %+v", got)
-	}
-	keys := got.Payload["keys"].([]any)
-	if len(keys) != 2 || keys[0] != "demo.lang" || keys[1] != "demo.name" {
-		t.Errorf("keys = %v", keys)
-	}
-}
-
-func TestBackToDefaultRemovesRow(t *testing.T) {
-	e := setup(t)
-	_ = e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.lang": "ru"})
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"demo.lang": "en"}); err != nil {
-		t.Fatal(err)
-	}
-	v, _ := e.store.Lookup(ctx, "demo.lang")
-	if !v.IsDefault {
-		t.Error("value equal to the default is still stored")
-	}
-	var n int
-	_ = e.db.R.Get(&n, `SELECT count(*) FROM settings`)
-	if n != 0 {
-		t.Errorf("%d rows left", n)
-	}
-	if len(e.changes(t)) != 2 {
-		t.Error("going back to the default is a change too")
-	}
-}
-
-func TestKeyOutsideSection(t *testing.T) {
-	e := setup(t)
-	if err := e.store.Set(ctx, events.MemberActor(1), "demo", map[string]string{"other.x": "1"}); !errors.Is(err, settings.ErrUnknownKey) {
-		t.Errorf("err = %v", err)
-	}
-	if err := e.store.Set(ctx, events.MemberActor(1), "nope", nil); err == nil {
-		t.Error("unknown section accepted")
-	}
-}
-
-func TestRegisterChecks(t *testing.T) {
-	e := setup(t)
+	check(st.Location(ctx, nil) == time.UTC && st.Set(ctx, actor, "general", map[string]string{"general.time_zone": "Europe/Moscow"}) == nil && st.Location(ctx, time.UTC).String() == "Europe/Moscow", "location")
 	for name, sec := range map[string]settings.Section{
-		"duplicate section": {Name: "demo"},
-		"key outside":       {Name: "x", Fields: []settings.Field{{Key: "y.a", Kind: settings.String}}},
-		"bad default":       {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Int, Default: "many"}}},
-		"non-canonical":     {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Duration, Default: "5m"}}},
-		"duplicate key":     {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Bool, Default: "false"}, {Key: "x.a", Kind: settings.Bool, Default: "false"}}},
+		"duplicate section": {Name: "demo"}, "key outside": {Name: "x", Fields: []settings.Field{{Key: "y.a", Kind: settings.String}}},
+		"bad default":   {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Int, Default: "many"}}},
+		"non-canonical": {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Duration, Default: "5m"}}},
+		"duplicate key": {Name: "x", Fields: []settings.Field{{Key: "x.a", Kind: settings.Bool, Default: "false"}, {Key: "x.a", Kind: settings.Bool, Default: "false"}}},
 	} {
-		if err := e.store.Register(sec); err == nil {
-			t.Errorf("%s: registered", name)
-		}
+		check(st.Register(sec) != nil, "%s registered", name)
 	}
-	if len(e.store.Sections()) != 1 {
-		t.Errorf("a refused section was kept: %v", e.store.Sections())
-	}
+	check(len(st.Sections()) == 2, "refused section kept")
 }

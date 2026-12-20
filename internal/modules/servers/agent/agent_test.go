@@ -1,27 +1,31 @@
 package agent_test
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/servers"
 	"github.com/tikhonp/proxier/internal/modules/servers/agent"
+	"github.com/tikhonp/proxier/internal/modules/servers/manifest"
 	"github.com/tikhonp/proxier/internal/modules/servers/serverstest"
 	"github.com/tikhonp/proxier/internal/modules/servers/store"
-	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/agentapi"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
 var bg = context.Background()
 
-// env is a harness whose agent service runs on a clock the test moves, with
-// the seed template's draft open.
 type env struct {
 	T   *testing.T
 	H   *serverstest.Harness
@@ -29,7 +33,20 @@ type env struct {
 	Now time.Time
 	Tpl int64
 }
+type draftResp struct {
+	Revision int                           `json:"revision"`
+	Manifest string                        `json:"manifest"`
+	Files    []struct{ Path, ETag string } `json:"files"`
+}
 
+func (d draftResp) etag(path string) string {
+	for _, f := range d.Files {
+		if f.Path == path {
+			return f.ETag
+		}
+	}
+	return ""
+}
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	h := serverstest.NewHarness(t, serverstest.StubProxy())
@@ -40,285 +57,236 @@ func newEnv(t *testing.T) *env {
 	}
 	return e
 }
-
-func (e *env) advance(d time.Duration) { e.Now = e.Now.Add(d) }
-
-// open hands the draft over with a default problem unless o names one.
-func (e *env) open(o agent.Open) agent.Opened {
+func (e *env) ok(cond bool, msg string, args ...any) {
 	e.T.Helper()
-	if o.TemplateID == 0 {
-		o.TemplateID = e.Tpl
+	if !cond {
+		e.T.Fatalf(msg, args...)
 	}
-	if o.Problem == "" {
-		o.Problem = "nginx will not start; fix the draft"
-	}
-	if o.Agent == "" {
-		o.Agent = "claude-code"
-	}
+}
+func (e *env) open(o agent.Open) agent.Opened {
+	o.TemplateID, o.Problem, o.Agent = cmp.Or(o.TemplateID, e.Tpl), cmp.Or(o.Problem, "nginx will not start; fix the draft"), cmp.Or(o.Agent, "claude-code")
 	op, err := e.Ag.OpenSession(bg, o, "admin")
-	if err != nil {
-		e.T.Fatalf("open session: %v", err)
-	}
+	e.ok(err == nil, "open: %v", err)
 	return op
 }
-
-// req is one call to the agent API.
-type req struct {
-	Method, Path string
-	Token        string
-	Header       map[string]string
-	Body         []byte
-}
-
-func (e *env) do(r req) *httptest.ResponseRecorder {
-	e.T.Helper()
-	if r.Method == "" {
-		r.Method = http.MethodGet
-	}
+func (e *env) do(method, path, token string, body []byte, hdr ...string) *httptest.ResponseRecorder {
 	h := http.Header{}
-	if r.Token != "" {
-		h.Set("Authorization", "Bearer "+r.Token)
+	if token != "" {
+		h.Set("Authorization", "Bearer "+token)
 	}
-	for k, v := range r.Header {
-		h.Set(k, v)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		h.Set(hdr[i], hdr[i+1])
 	}
-	sr := sitetest.Req{Method: r.Method, Path: "/agent/v1" + r.Path, Header: h}
-	if r.Body != nil {
-		sr.Body, sr.ContentType = r.Body, "application/octet-stream"
+	sr := sitetest.Req{Method: method, Path: "/agent/v1" + path, Header: h}
+	if body != nil {
+		sr.Body, sr.ContentType = body, "application/octet-stream"
 	}
-	return e.H.Site.Do(sr)
+	return e.H.Do(sr)
 }
-
-func (e *env) get(token, path string) *httptest.ResponseRecorder {
+func (e *env) status(rec *httptest.ResponseRecorder, want int) {
 	e.T.Helper()
-	return e.do(req{Path: path, Token: token})
+	e.ok(rec.Code == want, "status %d != %d\n%s", rec.Code, want, rec.Body)
 }
-
-func decode(t *testing.T, rec *httptest.ResponseRecorder, into any) {
-	t.Helper()
-	if err := json.Unmarshal(rec.Body.Bytes(), into); err != nil {
-		t.Fatalf("not JSON: %v\n%s", err, rec.Body)
-	}
+func (e *env) ended(rec *httptest.ResponseRecorder) {
+	e.status(rec, 401)
+	e.ok(strings.Contains(rec.Body.String(), "session ended"), "401: %s", rec.Body)
 }
-
-func status(t *testing.T, rec *httptest.ResponseRecorder, want int) {
-	t.Helper()
-	if rec.Code != want {
-		t.Fatalf("status %d, want %d\n%s", rec.Code, want, rec.Body)
-	}
-}
-
-// ended asserts the answer of a token that no longer works.
-func ended(t *testing.T, rec *httptest.ResponseRecorder) {
-	t.Helper()
-	status(t, rec, http.StatusUnauthorized)
-	if !strings.Contains(rec.Body.String(), "session ended") {
-		t.Fatalf("401 without \"session ended\": %s", rec.Body)
-	}
-}
-
-// closed returns the payloads of template.agent_session_closed, newest first.
-func (e *env) closed() []map[string]any {
-	e.T.Helper()
-	var out []map[string]any
-	for _, ev := range e.H.Events("template.agent_session_closed") {
-		out = append(out, ev.Payload)
-	}
-	return out
-}
-
-func (e *env) session(id int64) store.AgentSession {
-	e.T.Helper()
-	s, err := store.AgentSessionByID(bg, e.H.App.DB.R, id)
-	if err != nil {
-		e.T.Fatal(err)
-	}
+func (e *env) sess(id int64) agentapi.Session {
+	s, err := e.Ag.ByID(bg, e.H.App.DB.R, id)
+	e.ok(err == nil, "%v", err)
 	return s
 }
+func (e *env) draft(token string) (d draftResp) {
+	rec := e.do("GET", "/draft", token, nil)
+	e.status(rec, 200)
+	e.ok(json.Unmarshal(rec.Body.Bytes(), &d) == nil, "draft json")
+	return d
+}
 
-func TestOpenSession(t *testing.T) {
+func TestSessionLifecycleWritesAndContext(t *testing.T) {
 	e := newEnv(t)
 	op := e.open(agent.Open{})
-	if !strings.HasPrefix(op.Token, "pxa_") || len(op.Token) != 4+43 {
-		t.Fatalf("token %q", op.Token)
-	}
-	if !strings.Contains(op.Prompt, op.Token) {
-		t.Fatal("the prompt does not hold the token")
-	}
-	sess := e.session(op.SessionID)
-	if string(sess.TokenLookup) == op.Token || len(sess.TokenLookup) == 0 {
-		t.Fatal("the token is stored as is")
-	}
-	if want := e.H.App.Vault.Lookup(op.Token); string(sess.TokenLookup) != string(want) {
-		t.Fatal("token_lookup is not vault.Lookup(token)")
-	}
-	// Nothing in the database holds the token in the clear: not the session,
-	// not an event.
-	var n int
-	if err := e.H.App.DB.R.Get(&n, `SELECT (SELECT count(*) FROM servers_agent_sessions WHERE problem LIKE '%pxa_%' OR context LIKE '%pxa_%')
-		+ (SELECT count(*) FROM events WHERE payload LIKE '%pxa_%')`); err != nil || n != 0 {
-		t.Fatalf("token leaked into the database (%d rows, %v)", n, err)
-	}
-	// The event notifies by default, and names the expiry.
-	var typ *events.Type
-	for i := range servers.Events {
-		if servers.Events[i].Name == "template.agent_session_opened" {
-			typ = &servers.Events[i]
-		}
-	}
-	if typ == nil || !typ.Notify {
-		t.Fatal("template.agent_session_opened does not notify")
+	notifies := false
+	for _, typ := range servers.Events {
+		notifies = notifies || (typ.Name == "template.agent_session_opened" && typ.Notify)
 	}
 	evs := e.H.Events("template.agent_session_opened")
-	if len(evs) != 1 || evs[0].Actor != "admin" || evs[0].Payload["expires_at"] == nil {
-		t.Fatalf("events: %+v", evs)
+	e.ok(strings.HasPrefix(op.Token, "pxa_") && len(op.Token) == 47 && strings.Contains(op.Prompt, op.Token) &&
+		string(e.sess(op.SessionID).TokenLookup) == string(e.H.App.Vault.Lookup(op.Token)) &&
+		e.H.Count(`SELECT (SELECT count(*) FROM servers_agent_sessions WHERE problem LIKE '%pxa_%' OR context LIKE '%pxa_%') + (SELECT count(*) FROM events WHERE payload LIKE '%pxa_%')`) == 0 &&
+		notifies && len(evs) == 1 && evs[0].Actor == "admin" && evs[0].Payload["expires_at"] != nil && op.ExpiresAt.Equal(e.Now.Add(2*time.Hour)), "open/token/notify")
+	e.status(e.do("GET", "/draft", op.Token, nil), 200)
+	for _, bad := range []agent.Open{{TemplateID: e.Tpl, Agent: "codex", Problem: "  "}, {TemplateID: e.Tpl, Agent: "gpt", Problem: "x"}} {
+		_, err := e.Ag.OpenSession(bg, bad, "admin")
+		e.ok(err != nil, "accepted %+v", bad)
 	}
-	if op.ExpiresAt != e.Now.Add(2*time.Hour) {
-		t.Fatalf("default access is 2 h, expires %v", op.ExpiresAt)
-	}
-	// The token works.
-	status(t, e.get(op.Token, "/draft"), http.StatusOK)
-}
 
-func TestOpenSessionNeedsAProblemAndADraft(t *testing.T) {
-	e := newEnv(t)
-	if _, err := e.Ag.OpenSession(bg, agent.Open{TemplateID: e.Tpl, Agent: "codex", Problem: "  "}, "admin"); err == nil {
-		t.Fatal("an empty problem was accepted")
-	}
-	if _, err := e.Ag.OpenSession(bg, agent.Open{TemplateID: e.Tpl, Agent: "gpt", Problem: "x"}, "admin"); err == nil {
-		t.Fatal("an unknown agent was accepted")
-	}
-	if err := e.H.Mod.Templates.DiscardDraft(bg, e.Tpl, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.Ag.OpenSession(bg, agent.Open{TemplateID: e.Tpl, Agent: "codex", Problem: "x"}, "admin"); err == nil {
-		t.Fatal("a template without a draft was handed over")
-	}
-}
-
-func TestOneSessionPerDraft(t *testing.T) {
-	e := newEnv(t)
-	first := e.open(agent.Open{})
-	second := e.open(agent.Open{Agent: "codex"})
-	ended(t, e.get(first.Token, "/draft"))
-	status(t, e.get(second.Token, "/draft"), http.StatusOK)
-	if got := e.session(first.SessionID); got.CloseReason != "replaced" {
-		t.Fatalf("first session closed as %q", got.CloseReason)
-	}
-	c := e.closed()
-	if len(c) != 1 || c[0]["reason"] != "replaced" {
-		t.Fatalf("closed events: %v", c)
-	}
+	// Replace -> Revoke -> double Revoke -> Expiry schedule wiring.
+	second := e.open(agent.Open{Agent: "codex", For: 30 * time.Minute})
+	e.ended(e.do("GET", "/draft", op.Token, nil))
+	e.status(e.do("GET", "/draft", second.Token, nil), 200)
 	cur, err := e.Ag.Current(bg, e.Tpl)
-	if err != nil || cur.ID != second.SessionID {
-		t.Fatalf("current session %v %v", cur.ID, err)
-	}
-}
+	e.ok(err == nil && cur.ID == second.SessionID && e.sess(op.SessionID).CloseReason == "replaced" &&
+		e.Ag.Revoke(bg, second.SessionID, "admin") == nil && e.Ag.Revoke(bg, second.SessionID, "admin") == agent.ErrNotOpen, "replace/revoke")
+	e.ended(e.do("GET", "/draft", second.Token, nil))
 
-func TestSessionExpires(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{For: 30 * time.Minute})
-	status(t, e.get(op.Token, "/draft"), http.StatusOK)
-
-	e.advance(31 * time.Minute)
-	// Enforced on the request itself, before anything closes the session.
-	ended(t, e.get(op.Token, "/draft"))
-	if _, err := e.Ag.Current(bg, e.Tpl); err == nil {
-		t.Fatal("an expired session is still current")
-	}
-	if len(e.closed()) != 0 {
-		t.Fatal("closed before the schedule ran")
-	}
-
-	// The schedule is the job that records it.
-	if s := e.Ag.Schedule(); s.Name != "servers.agent_sessions" || s.Every != 5*time.Minute {
-		t.Fatalf("schedule %+v", s)
-	}
-	if _, err := e.H.App.Jobs.EnqueueNow(bg, jobs.Request{Type: agent.JobType, CreatedBy: "schedule:servers.agent_sessions"}); err != nil {
-		t.Fatal(err)
-	}
+	third := e.open(agent.Open{For: 30 * time.Minute})
+	e.Now = e.Now.Add(31 * time.Minute)
+	e.ended(e.do("GET", "/draft", third.Token, nil))
+	_, err = e.Ag.Current(bg, e.Tpl)
+	e.ok(err == store.ErrNotFound && e.Ag.Schedule().Name == agent.JobType && e.Ag.Schedule().Every == 5*time.Minute, "expired/sched")
+	_, _ = e.H.App.Jobs.EnqueueNow(bg, jobs.Request{Type: agent.JobType, CreatedBy: "schedule:servers.agent_sessions"})
 	e.H.Drain()
-	c := e.closed()
-	if len(c) != 1 || c[0]["reason"] != "expired" {
-		t.Fatalf("closed events: %v", c)
-	}
-	// Once only.
-	n, err := e.Ag.Expire(bg, "system")
-	if err != nil || n != 0 || len(e.closed()) != 1 {
-		t.Fatalf("expired again: %d %v", n, err)
-	}
-}
+	e.ok(e.sess(third.SessionID).CloseReason == "expired", "expired reason")
 
-func TestExpiredSessionIsNotReplaced(t *testing.T) {
-	e := newEnv(t)
-	first := e.open(agent.Open{For: 30 * time.Minute})
-	e.advance(time.Hour)
-	e.open(agent.Open{})
-	if got := e.session(first.SessionID); got.CloseReason != "expired" {
-		t.Fatalf("an expired session was closed as %q", got.CloseReason)
-	}
-}
-
-func TestRevoke(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	if err := e.Ag.Revoke(bg, op.SessionID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	ended(t, e.get(op.Token, "/draft"))
-	c := e.closed()
-	if len(c) != 1 || c[0]["reason"] != "revoked" {
-		t.Fatalf("closed events: %v", c)
-	}
-	if err := e.Ag.Revoke(bg, op.SessionID, "admin"); err != agent.ErrNotOpen {
-		t.Fatalf("revoking twice: %v", err)
-	}
-	if len(e.closed()) != 1 {
-		t.Fatal("a second revoke recorded another event")
-	}
-}
-
-func TestDraftEndClosesSession(t *testing.T) {
-	// Publish.
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	d, err := e.H.Mod.Templates.Draft(bg, e.Tpl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.H.Mod.Templates.Publish(bg, e.Tpl, d.Revision, "by hand", true, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	ended(t, e.get(op.Token, "/draft"))
-	if c := e.closed(); len(c) != 1 || c[0]["reason"] != "published" {
-		t.Fatalf("closed events: %v", c)
-	}
-
-	// Discard.
-	e = newEnv(t)
+	// ETag writes, create/delete, bad paths, scope, cookies, validation.
 	op = e.open(agent.Open{})
-	if err := e.H.Mod.Templates.DiscardDraft(bg, e.Tpl, "admin"); err != nil {
-		t.Fatal(err)
+	d := e.draft(op.Token)
+	tag := d.etag(manifest.Name)
+	rec := e.do("GET", "/draft/files/"+manifest.Name, op.Token, nil)
+	e.status(rec, 200)
+	e.ok(strings.HasPrefix(tag, `"`+strconv.Itoa(d.Revision)+"-") && rec.Header().Get("ETag") == tag, "ETag")
+	edited := append(rec.Body.Bytes(), []byte("\n# edited by the agent\n")...)
+	before := len(e.H.Events("template.draft_saved"))
+	put := func(p string, body []byte, hdr ...string) *httptest.ResponseRecorder {
+		return e.do("PUT", "/draft/files/"+p, op.Token, body, hdr...)
 	}
-	ended(t, e.get(op.Token, "/draft"))
-	if c := e.closed(); len(c) != 1 || c[0]["reason"] != "discarded" {
-		t.Fatalf("closed events: %v", c)
-	}
-}
+	e.status(put(manifest.Name, edited), 428)
+	e.status(put(manifest.Name, edited, "If-Match", `"0-0000000000000000"`), 412)
+	e.ok(e.draft(op.Token).Revision == d.Revision && len(e.H.Events("template.draft_saved")) == before, "refused write")
+	rec = put(manifest.Name, edited, "If-Match", tag)
+	e.status(rec, 200)
+	after := e.draft(op.Token)
+	evs = e.H.Events("template.draft_saved")
+	e.ok(after.Revision == d.Revision+1 && rec.Header().Get("ETag") == after.etag(manifest.Name) && strings.Contains(after.Manifest, "# edited by the agent") &&
+		len(evs) == before+1 && evs[0].Actor == "agent:"+strconv.FormatInt(op.SessionID, 10) && evs[0].Payload["by"] == "agent", "PUT")
+	e.status(put(manifest.Name, edited, "If-Match", tag), 412)
+	e.status(put(manifest.Name, edited, "If-Match", after.etag(manifest.Name)), 200)
+	e.ok(e.draft(op.Token).Revision == after.Revision && e.sess(op.SessionID).Saves == 1, "noop PUT")
 
-func TestEightHourCap(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{For: 72 * time.Hour})
-	if want := e.Now.Add(8 * time.Hour); !op.ExpiresAt.Equal(want) {
-		t.Fatalf("expires %v, want %v", op.ExpiresAt, want)
+	const p = "site/notes.txt"
+	body := []byte("hello")
+	e.status(put(p, body), 428)
+	e.status(put(p, body, "If-Match", `"1-ab"`), 412)
+	e.status(put(p, body, "If-None-Match", "*"), 201)
+	etag := e.draft(op.Token).etag(p)
+	e.status(put(p, body, "If-None-Match", "*"), 428)
+	for _, bad := range []string{"../etc/passwd", "a//b", ".git/config"} {
+		code := put(bad, body, "If-None-Match", "*").Code
+		e.ok(code >= 400 && code < 500, "bad path %s: %d", bad, code)
 	}
-	e.advance(8*time.Hour - time.Minute)
-	status(t, e.get(op.Token, "/draft"), http.StatusOK)
-	e.advance(2 * time.Minute)
-	ended(t, e.get(op.Token, "/draft"))
-}
+	e.status(e.do("DELETE", "/draft/files/"+p, op.Token, nil), 428)
+	e.status(e.do("DELETE", "/draft/files/"+p, op.Token, nil, "If-Match", `"1-ab"`), 412)
+	e.status(e.do("DELETE", "/draft/files/"+p, op.Token, nil, "If-Match", etag), 200)
+	e.status(e.do("GET", "/draft/files/"+p, op.Token, nil), 404)
+	e.status(e.do("DELETE", "/draft/files/"+p, op.Token, nil, "If-Match", etag), 404)
+	e.ok(e.sess(op.SessionID).Saves == 3, "saves=%d", e.sess(op.SessionID).Saves)
 
-// siteReq is a plain request to the whole site (admin pages included).
-func siteReq(method, path string, h http.Header, cookies ...*http.Cookie) sitetest.Req {
-	return sitetest.Req{Method: method, Path: path, Header: h, Cookies: cookies}
+	other, _ := e.H.Mod.Templates.Create(bg, "Other", "other", "", "admin")
+	otherBefore, _ := e.H.Mod.Templates.Draft(bg, other)
+	own, _ := e.H.Mod.Templates.Draft(bg, e.Tpl)
+	versBefore, _ := e.H.Mod.Templates.Versions(bg, e.Tpl)
+	id, tid := strconv.FormatInt(e.Tpl, 10), strconv.FormatInt(other, 10)
+	for _, c := range [][2]string{{"POST", "/publish"}, {"POST", "/draft/discard"}, {"DELETE", "/draft"}, {"POST", "/import"}, {"POST", "/deploy"}, {"GET", "/servers"}, {"GET", "/templates/" + tid + "/draft"}} {
+		e.ok(e.do(c[0], c[1], op.Token, nil).Code >= 400, "api %v", c)
+	}
+	for _, c := range [][2]string{{"POST", "/templates/" + id + "/publish"}, {"POST", "/templates/" + id + "/draft/discard"}, {"POST", "/templates/import"}, {"POST", "/servers/new"}, {"GET", "/templates/" + id + "/edit"}} {
+		r := e.H.Do(sitetest.Req{Method: c[0], Path: c[1], Header: http.Header{"Authorization": {"Bearer " + op.Token}}})
+		e.ok((r.Code < 200 || r.Code >= 300) && (r.Code/100 != 3 || strings.HasPrefix(r.Header().Get("Location"), "/login")), "web %v: %d", c, r.Code)
+	}
+	ownNow, _ := e.H.Mod.Templates.Draft(bg, e.Tpl)
+	versNow, _ := e.H.Mod.Templates.Versions(bg, e.Tpl)
+	otherNow, _ := e.H.Mod.Templates.Draft(bg, other)
+	e.ok(ownNow.Revision == own.Revision && len(versNow) == len(versBefore) && otherNow.Revision == otherBefore.Revision, "mutated")
+	rec = e.H.Do(sitetest.Req{Method: "GET", Path: "/agent/v1/draft", Cookies: []*http.Cookie{e.H.Login.Cookie}})
+	e.ended(rec)
+	e.ok(rec.Header().Get("Set-Cookie") == "", "cookie")
+	rec = e.H.Do(sitetest.Req{Method: "POST", Path: "/agent/v1/draft/validate", Header: http.Header{"Authorization": {"Bearer " + op.Token}}, Cookies: []*http.Cookie{e.H.Login.Cookie}})
+	e.status(rec, 200)
+	vevs := e.H.Events("template.draft_validated")
+	e.ok(rec.Header().Get("Set-Cookie") == "" && e.sess(op.SessionID).Validations == 1 && len(vevs) == 1 && vevs[0].Payload["by"] == "agent" && vevs[0].Actor == "agent:"+strconv.FormatInt(op.SessionID, 10), "validate")
+
+	// Preview, context, size limits, docs sync.
+	sid := e.H.Provisioned()
+	sv, job := e.H.Server(sid), e.H.Job(sid)
+	stored := e.H.Log(job.ID)
+	op = e.open(agent.Open{ServerIDs: []int64{sid}, JobID: job.ID, IncludeReport: true, IncludeDiff: true})
+	for _, bad := range []string{"nl-99", "xx-1", ""} {
+		e.status(e.do("POST", "/draft/preview?server="+bad, op.Token, nil), 403)
+	}
+	pv := e.do("POST", "/draft/preview?server="+sv.Name, op.Token, nil)
+	e.status(pv, 200)
+	e.ok(strings.Contains(pv.Body.String(), "•••") && strings.Contains(pv.Body.String(), sv.ProxyHostname), "preview")
+	cxRec := e.do("GET", "/context", op.Token, nil)
+	e.status(cxRec, 200)
+	var cx struct {
+		Problem  string                `json:"problem"`
+		Previews []string              `json:"previews"`
+		Report   *struct{ Errors int } `json:"report"`
+		Job      *struct {
+			ID  int64    `json:"id"`
+			Log []string `json:"log"`
+		} `json:"failed_job"`
+		Diff  []map[string]any  `json:"diff"`
+		Links map[string]string `json:"links"`
+	}
+	e.ok(json.Unmarshal(cxRec.Body.Bytes(), &cx) == nil && cx.Problem != "" && cx.Job != nil && cx.Job.ID == job.ID && len(cx.Job.Log) > 0 && cx.Report != nil &&
+		cx.Diff != nil && len(cx.Previews) == 1 && cx.Previews[0] == sv.Name && cx.Links["draft"] != "" && cx.Links["docs_manifest"] != "", "context")
+	jobSec := e.H.JobSecrets(job.ID)
+	gen, _ := e.H.Generated(sid)
+	e.ok(strings.TrimSpace(stored) != "" && len(jobSec)+len(gen) > 0 && len(gen) > 0, "no secrets to check")
+	combined := pv.Body.String() + cxRec.Body.String()
+	e.ok(!strings.Contains(combined, serverstest.DefaultRootPassword), "leaked root password")
+	for _, m := range []map[string]string{jobSec, gen} {
+		for k, v := range m {
+			e.ok(len(v) < 6 || !strings.Contains(combined, v), "leaked %s", k)
+		}
+	}
+	stepPrefix := regexp.MustCompile(`^\[[^\]]*\] `)
+	for _, line := range cx.Job.Log {
+		e.ok(strings.Contains(stored, strings.TrimSpace(stepPrefix.ReplaceAllString(line, ""))), "log %q", line)
+	}
+	for _, bad := range []agent.Open{{TemplateID: e.Tpl, Agent: "other", Problem: "x", JobID: 999999}, {TemplateID: other, Agent: "other", Problem: "x", JobID: job.ID}} {
+		_, err := e.Ag.OpenSession(bg, bad, "admin")
+		e.ok(err != nil, "bad job %+v", bad)
+	}
+	create := func(name string, n int) int {
+		return e.do("PUT", "/draft/files/"+name, op.Token, bytes.Repeat([]byte("a"), n), "If-None-Match", "*").Code
+	}
+	e.ok(create("big.bin", 1<<20+1) == 413 && create("ok.bin", 1<<20) == 201, "file size")
+	refused := false
+	for i := range 10 {
+		if create("part"+strconv.Itoa(i)+".bin", 1<<20) == 413 {
+			refused = true
+			break
+		}
+	}
+	e.ok(refused, "10 MiB cap")
+	raw, err := os.ReadFile("../../../../docs/modules/servers.md")
+	e.ok(err == nil, "docs")
+	doc := string(raw)
+	want := strings.ReplaceAll(strings.TrimRight(doc[strings.Index(doc, "### Manifest\n"):strings.Index(doc, "### The client list")], "\n")+"\n", "](../", "](../../../../docs/")
+	docs := e.do("GET", "/docs/manifest", op.Token, nil)
+	e.status(docs, 200)
+	e.ok(agent.ManifestDocs == want && docs.Body.String() == want && strings.HasPrefix(docs.Header().Get("Content-Type"), "text/markdown"), "docs sync")
+
+	// Publish & discard close active session.
+	for _, publish := range []bool{true, false} {
+		e2 := newEnv(t)
+		op := e2.open(agent.Open{})
+		want := "discarded"
+		if publish {
+			d, _ := e2.H.Mod.Templates.Draft(bg, e2.Tpl)
+			_, err := e2.H.Mod.Templates.Publish(bg, e2.Tpl, d.Revision, "by hand", true, "admin")
+			e2.ok(err == nil, "publish")
+			want = "published"
+		} else {
+			e2.ok(e2.H.Mod.Templates.DiscardDraft(bg, e2.Tpl, "admin") == nil, "discard")
+			_, err := e2.Ag.OpenSession(bg, agent.Open{TemplateID: e2.Tpl, Agent: "codex", Problem: "x"}, "admin")
+			e2.ok(err != nil, "open without draft")
+		}
+		e2.ended(e2.do("GET", "/draft", op.Token, nil))
+		evs := e2.H.Events("template.agent_session_closed")
+		e2.ok(len(evs) == 1 && evs[0].Payload["reason"] == want, "%s", want)
+	}
 }

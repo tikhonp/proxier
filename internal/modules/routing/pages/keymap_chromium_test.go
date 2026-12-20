@@ -46,7 +46,7 @@ func TestKeymapInRealChromium(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	srv := &http.Server{Handler: h.Site.Handler, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: h.Handler, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	defer func() { _ = srv.Close() }()
 	base := "http://" + net.JoinHostPort(pageHost, port)

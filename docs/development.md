@@ -35,7 +35,7 @@ Modules are enabled in this order: `servers`, `subscriptions`, `routing`, `route
 | root | the `module.Module`, its optional interfaces, `New(Ports)`, the ports it provides; wiring only |
 | `conf` | the settings section and its keys (a leaf, so services and pages read the same names) |
 | `migrations` | the module's schema |
-| `store` | every SQL statement of the module, `FieldErrors` (i18n keys), retention constants |
+| `store` | shared SQL statements, `FieldErrors` (i18n keys) and retention constants for `servers` and `routing` (modules may also hold SQL in area packages alongside `store`; `subscriptions` and `routerscripts` keep all SQL in their area packages) |
 | one package per area | services and their job types (`servers/provision`, `subscriptions/links`, `routing/routers`, `routerscripts/generations`, …) |
 | pure packages | no database, no clock of their own: `servers/render`, `subscriptions/output`, `subscriptions/linkpage`, `routing/domain`, `selector`, `snapshot`, `own`, `routeros`, `routerscripts/params` |
 | `pages` | handlers and templ files |
@@ -45,7 +45,7 @@ Packages worth knowing by name:
 
 - **servers**: `remote` (every shell command sent to a server, and `remote.Parse`, its inverse), `sealed` (every AAD), `endpoint` (`vless-xhttp-tls`: checks, URI, masked URI), `proxy` (the only importer of xray: proxy test, `Dialer`, config validation), `dns` + `dns/cloudflare`, `checkhost`, `validate` (pure-Go validators), `agent` (`/agent/v1`).
 - **routing**: `change` (shared sync triggers), `sources` (the one outbound HTTP client), `routeros` (every RouterOS command and script, `Parse`/`ParseScript`), `routers` (plan, sync, drift, unmanaged tags, awaiting setup), `discovery` (+ `cdp`, `socks`), `shadowrocket/agent` (`/agent/v1/shadowrocket`; `mask.go` keeps `[Proxy]` lines and the MITM key from the agent).
-- The router scripts module uses `params` for PARAMETERS blocks, literals, `Fill` and `Eval`. Its `params/paramstest` package embeds a sanitized `fresh-router.rsc` fixture without an end marker. Tests build variants in code. The `agent` package serves `/agent/v1/router-script`, and `mask.go` hides secret defaults from the agent.
+- The router scripts module uses `params` for PARAMETERS blocks, literals, `Fill` and `Eval`. Its `params/paramstest` package embeds a sanitized `fresh-router.rsc` fixture without an end marker. Tests build variants in code. The `agent` package serves `/agent/v1/router-script` and hides secret defaults from the agent.
 
 ## Module interfaces
 

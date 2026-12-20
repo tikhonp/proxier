@@ -24,12 +24,15 @@ templ JobsCell(v JobsCellView) {
 templ FilterBar(chips []Chip, form *FilterForm, clearHref string) {
 	<div class="filters">
 		for _, c := range chips {
-			<a href={ templ.SafeURL(c.Href) } class="pc-chip" aria-pressed={ boolStr(c.On) }>{ c.Label }</a>
+			<a href={ templ.SafeURL(c.Href) } class="pc-chip" aria-pressed={ BoolStr(c.On) }>{ c.Label }</a>
 		}
 		if form != nil {
 			<form method="get" action={ form.Action } class="filter-form">
 				for k, v := range form.Hidden {
 					<input type="hidden" name={ k } value={ v }/>
+				}
+				if form.Search != nil {
+					<input name={ form.Search.Name } class={ "pc-inp", form.Search.Class } value={ form.Search.Value } placeholder={ form.Search.Placeholder } autocomplete="off"/>
 				}
 				for _, s := range form.Selects {
 					<select name={ s.Name } class="pc-inp sel" aria-label={ s.Label } data-auto-submit>
@@ -47,19 +50,15 @@ templ FilterBar(chips []Chip, form *FilterForm, clearHref string) {
 	</div>
 }
 
-func boolStr(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
-}
-
 // Pager is the line under a list: how many are shown and a link to older ones.
 templ Pager(info, olderHref string) {
 	<p class="pager">
 		{ info }
 		if olderHref != "" {
-			· <a href={ templ.SafeURL(olderHref) }>{ i18n.T(ctx, "ui.older") }</a>
+			if info != "" {
+				·
+			}
+			<a href={ templ.SafeURL(olderHref) }>{ i18n.T(ctx, "ui.older") }</a>
 		}
 	</p>
 }

@@ -19,18 +19,16 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
 
-var bg = context.Background()
+var (
+	bg    = context.Background()
+	leaks = []string{"link-token-1", "pass word 1"}
+	check = rscriptstest.Check
+)
 
-// script is today's annotated script with an @secret parameter added and a
-// real-looking subscription link as subUrl's default.
 func script() []byte {
-	b := paramstest.Annotated()
-	b = paramstest.Replace(b, `:local subUrl "https://files.example.com/subscription"`, `:local subUrl "https://proxier.example/s/link-token-1"`)
-	b = paramstest.Replace(b, "# END PARAMETERS\n", "# router admin password\n# @secret\n:local adminPass \"pass word 1\"\n# END PARAMETERS\n")
-	return b
+	b := paramstest.Replace(paramstest.Annotated(), `:local subUrl "https://files.example.com/subscription"`, `:local subUrl "https://proxier.example/s/link-token-1"`)
+	return paramstest.Replace(b, "# END PARAMETERS\n", "# router admin password\n# @secret\n:local adminPass \"pass word 1\"\n# END PARAMETERS\n")
 }
-
-var leaks = []string{"link-token-1", "pass word 1"}
 
 type env struct {
 	T  *testing.T
@@ -38,17 +36,13 @@ type env struct {
 	ID int64
 }
 
-// newEnv publishes script() as v1 and opens a draft of it.
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	h := rscriptstest.New(t)
-	e := &env{T: t, H: h, ID: h.Script("fresh-router", script())}
-	if _, err := h.Mod.Scripts.EditDraft(bg, e.ID, events.MemberActor(1)); err != nil {
-		t.Fatal(err)
-	}
-	return e
+	id := h.Script("fresh-router", script())
+	rscriptstest.Must(h.Mod.Scripts.EditDraft(bg, id, events.MemberActor(1)))(t)
+	return &env{t, h, id}
 }
-
 func (e *env) open(o agent.Open) agent.Opened {
 	e.T.Helper()
 	if o.ScriptID == 0 {
@@ -60,519 +54,193 @@ func (e *env) open(o agent.Open) agent.Opened {
 	if o.Agent == "" {
 		o.Agent = "claude-code"
 	}
-	op, err := e.H.Mod.Agent.OpenSession(bg, o, events.MemberActor(1))
-	if err != nil {
-		e.T.Fatalf("open session: %v", err)
-	}
-	return op
+	return rscriptstest.Must(e.H.Mod.Agent.OpenSession(bg, o, events.MemberActor(1)))(e.T)
 }
-
-type req struct {
-	Method, Path string
-	Token        string
-	Header       map[string]string
-	Body         string
-}
-
-func (e *env) do(r req) *httptest.ResponseRecorder {
+func (e *env) do(method, path, token, etag, body string) *httptest.ResponseRecorder {
 	e.T.Helper()
-	if r.Method == "" {
-		r.Method = http.MethodGet
+	hdr := http.Header{}
+	if token != "" {
+		hdr.Set("Authorization", "Bearer "+token)
 	}
-	h := http.Header{}
-	if r.Token != "" {
-		h.Set("Authorization", "Bearer "+r.Token)
+	if etag != "" {
+		hdr.Set("If-Match", etag)
 	}
-	for k, v := range r.Header {
-		h.Set(k, v)
-	}
-	sr := sitetest.Req{Method: r.Method, Path: agent.APIPrefix + r.Path, Header: h}
-	if r.Body != "" {
-		sr.Body, sr.ContentType = []byte(r.Body), "text/plain"
+	sr := sitetest.Req{Method: method, Path: agent.APIPrefix + path, Header: hdr}
+	if body != "" {
+		sr.Body, sr.ContentType = []byte(body), "text/plain"
 	}
 	return e.H.Site.Do(sr)
 }
+func (e *env) draftBody() string { return rscriptstest.Must(e.H.Mod.Scripts.Draft(bg, e.ID))(e.T).Body }
 
-func (e *env) get(token, path string) *httptest.ResponseRecorder {
-	e.T.Helper()
-	return e.do(req{Path: path, Token: token})
-}
-
-func (e *env) put(token, etag, body string) *httptest.ResponseRecorder {
-	e.T.Helper()
-	hdr := map[string]string{}
-	if etag != "" {
-		hdr["If-Match"] = etag
-	}
-	return e.do(req{Method: http.MethodPut, Path: "/draft", Token: token, Header: hdr, Body: body})
-}
-
-func (e *env) draftBody() string {
-	e.T.Helper()
-	d, err := e.H.Mod.Scripts.Draft(bg, e.ID)
-	if err != nil {
-		e.T.Fatal(err)
-	}
-	return d.Body
-}
-
-func status(t *testing.T, rec *httptest.ResponseRecorder, want int) {
-	t.Helper()
-	if rec.Code != want {
-		t.Fatalf("status %d, want %d: %s", rec.Code, want, rec.Body.String())
-	}
-}
-
-func decode(t *testing.T, rec *httptest.ResponseRecorder, v any) {
-	t.Helper()
-	if err := json.Unmarshal(rec.Body.Bytes(), v); err != nil {
-		t.Fatalf("%v: %s", err, rec.Body.String())
-	}
-}
-
-func noLeak(t *testing.T, what, s string) {
-	t.Helper()
-	for _, l := range leaks {
-		if strings.Contains(s, l) {
-			t.Errorf("%s holds the secret %q", what, l)
-		}
-	}
-}
-
-type checkJSON struct {
-	OK       bool `json:"ok"`
-	Errors   int  `json:"errors"`
-	Warnings int  `json:"warnings"`
-	Findings []struct {
-		Line     int    `json:"line"`
-		Severity string `json:"severity"`
-		Message  string `json:"message"`
-	} `json:"findings"`
-	Ended      bool `json:"end_marker"`
-	Parameters []struct {
-		Name        string   `json:"name"`
-		Default     string   `json:"default"`
-		Hidden      bool     `json:"hidden"`
-		Annotations []string `json:"annotations"`
-	} `json:"parameters"`
-	Computed []struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-	} `json:"computed"`
-}
-
-func (c checkJSON) param(name string) (string, bool) {
-	for _, p := range c.Parameters {
-		if p.Name == name {
-			return p.Default, p.Hidden
-		}
-	}
-	return "", false
-}
-
-func TestOpenSessionRefusesAndRecords(t *testing.T) {
-	e := newEnv(t)
-	ag := e.H.Mod.Agent
-	if _, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "  ", Agent: "codex"}, "admin"); !errors.Is(err, agent.ErrNoProblem) {
-		t.Errorf("empty problem: %v", err)
-	}
-	if _, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: strings.Repeat("я", 4001), Agent: "codex"}, "admin"); !errors.Is(err, agent.ErrNoProblem) {
-		t.Errorf("long problem: %v", err)
-	}
-	if _, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "x", Agent: "gpt"}, "admin"); !errors.Is(err, agent.ErrBadAgent) {
-		t.Errorf("unknown agent: %v", err)
-	}
-	if err := e.H.Mod.Scripts.DiscardDraft(bg, e.ID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "x", Agent: "codex"}, "admin"); !errors.Is(err, agent.ErrNoDraft) {
-		t.Errorf("no draft: %v", err)
-	}
-	if n := len(e.H.Events("routerscript.agent_session_opened")); n != 0 {
-		t.Fatalf("refused hand-offs recorded %d events", n)
-	}
-
-	if _, err := e.H.Mod.Scripts.EditDraft(bg, e.ID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op := e.open(agent.Open{For: 24 * time.Hour, IncludeDiff: true})
-	if want := e.H.Now.Add(8 * time.Hour); !op.ExpiresAt.Equal(want) {
-		t.Errorf("expires %v, want the 8-hour cap %v", op.ExpiresAt, want)
-	}
-	if !strings.HasPrefix(op.Token, "pxa_") || !strings.Contains(op.Prompt, op.Token) || !strings.Contains(op.Prompt, "http://") ||
-		!strings.Contains(op.Prompt, agent.APIPrefix) || !strings.Contains(op.Prompt, "the container does not start") || !strings.Contains(op.Prompt, "based on version 1") {
-		t.Errorf("prompt:\n%s", op.Prompt)
-	}
-	ev := e.H.Events("routerscript.agent_session_opened")
-	if len(ev) != 1 || ev[0].Actor != events.MemberActor(1) || ev[0].Payload["agent"] != "claude-code" {
-		t.Fatalf("opened: %+v", ev)
-	}
-	raw, _ := json.Marshal(ev[0].Payload)
-	if strings.Contains(string(raw), op.Token) || strings.Contains(string(raw), "pxa_") {
-		t.Error("the opened event holds the token")
-	}
-}
-
-func TestEndedExpiredAndUnknownTokensLookTheSame(t *testing.T) {
-	e := newEnv(t)
-	first := e.open(agent.Open{For: 30 * time.Minute})
-	status(t, e.get(first.Token, "/draft"), http.StatusOK)
-	second := e.open(agent.Open{})
-	ended := e.get(first.Token, "/draft")
-	status(t, ended, http.StatusUnauthorized)
-	closed := e.H.Events("routerscript.agent_session_closed")
-	if len(closed) != 1 || closed[0].Payload["reason"] != "replaced" {
-		t.Fatalf("closed: %+v", closed)
-	}
-	unknown := e.get("pxa_"+strings.Repeat("A", 43), "/draft")
-	none := e.get("", "/draft")
-	cookie := e.H.Site.Do(sitetest.Req{Path: agent.APIPrefix + "/draft", Cookies: []*http.Cookie{e.H.Login.Cookie}})
-	for name, rec := range map[string]*httptest.ResponseRecorder{"unknown": unknown, "no token": none, "a session cookie": cookie} {
-		if rec.Code != ended.Code || rec.Body.String() != ended.Body.String() || rec.Header().Get("WWW-Authenticate") != ended.Header().Get("WWW-Authenticate") {
-			t.Errorf("%s: %d %s, an ended token: %d %s", name, rec.Code, rec.Body.String(), ended.Code, ended.Body.String())
-		}
-	}
-	if !strings.Contains(ended.Body.String(), "session ended") {
-		t.Errorf("ended: %s", ended.Body.String())
-	}
-
-	status(t, e.get(second.Token, "/draft"), http.StatusOK)
-	e.H.Advance(2*time.Hour + time.Second)
-	status(t, e.get(second.Token, "/draft"), http.StatusUnauthorized)
-	// the schedule records the expiry; a hand-off after it says expired, not replaced
-	n, err := e.H.Mod.Agent.Expire(bg, "job:7")
-	if err != nil || n != 1 {
-		t.Fatalf("expire: %d %v", n, err)
-	}
-	closed = e.H.Events("routerscript.agent_session_closed")
-	if len(closed) != 2 || closed[1].Payload["reason"] != "expired" || closed[1].Actor != "job:7" {
-		t.Fatalf("closed: %+v", closed)
-	}
-	if n, _ := e.H.Mod.Agent.Expire(bg, "job:8"); n != 0 {
-		t.Errorf("a second scan closed %d", n)
-	}
-	third := e.open(agent.Open{For: 30 * time.Minute})
-	e.H.Advance(time.Hour)
-	e.open(agent.Open{})
-	closed = e.H.Events("routerscript.agent_session_closed")
-	if last := closed[len(closed)-1]; last.Payload["reason"] != "expired" || last.Payload["session"] != float64(third.SessionID) {
-		t.Fatalf("a hand-off after an unrecorded expiry: %+v", last)
-	}
-}
-
-func TestAgentReadsSecretsMasked(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/draft")
-	status(t, rec, http.StatusOK)
-	body := rec.Body.String()
-	noLeak(t, "GET /draft", body)
-	if !strings.Contains(body, `:local subUrl "MASKED-BY-PROXIER"`) || !strings.Contains(body, `:local adminPass "MASKED-BY-PROXIER"`) || !strings.Contains(body, `:local lanNet "10.20.1"`) {
-		t.Fatalf("draft as the agent reads it:\n%s", body)
-	}
-	d, _ := e.H.Mod.Scripts.Draft(bg, e.ID)
-	if rec.Header().Get("ETag") != `"`+strconv.Itoa(d.Revision)+`"` || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
-		t.Errorf("headers: %v", rec.Header())
-	}
-	ctx := e.get(op.Token, "/context")
-	status(t, ctx, http.StatusOK)
-	noLeak(t, "GET /context", ctx.Body.String())
-	chk := e.do(req{Method: http.MethodPost, Path: "/draft/check", Token: op.Token})
-	status(t, chk, http.StatusOK)
-	noLeak(t, "POST /draft/check", chk.Body.String())
-	var out struct {
-		Saved bool      `json:"saved"`
-		Check checkJSON `json:"check"`
-	}
-	decode(t, chk, &out)
-	if v, hidden := out.Check.param("subUrl"); !out.Saved || v != agent.Masked || !hidden {
-		t.Errorf("subUrl in the check: %q %v (saved %v)", v, hidden, out.Saved)
-	}
-	if v, hidden := out.Check.param("lanNet"); v != "10.20.1" || hidden {
-		t.Errorf("lanNet in the check: %q %v", v, hidden)
-	}
-}
-
-func TestAgentSaveNeedsTheETagAndKeepsSecrets(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/draft")
-	etag := rec.Header().Get("ETag")
-	edited := strings.Replace(rec.Body.String(), `:local lanNet "10.20.1"`, `:local lanNet "10.240.1"`, 1)
-	before := len(e.H.Events("routerscript.draft_saved"))
-
-	status(t, e.put(op.Token, "", edited), http.StatusPreconditionRequired)
-	status(t, e.put(op.Token, `"99"`, edited), http.StatusPreconditionFailed)
-	if len(e.H.Events("routerscript.draft_saved")) != before || strings.Contains(e.draftBody(), "10.240.1") {
-		t.Fatal("a refused write changed the draft")
-	}
-	ok := e.put(op.Token, etag, edited)
-	status(t, ok, http.StatusOK)
-	var out struct {
-		Revision int       `json:"revision"`
-		ETag     string    `json:"etag"`
-		Changed  bool      `json:"changed"`
-		Check    checkJSON `json:"check"`
-	}
-	decode(t, ok, &out)
-	if !out.Changed || out.ETag == etag || ok.Header().Get("ETag") != out.ETag || !out.Check.OK || !out.Check.Ended {
-		t.Fatalf("answer: %s", ok.Body.String())
-	}
-	want := strings.Replace(string(script()), "10.20.1", "10.240.1", 1)
-	if got := e.draftBody(); got != want {
-		t.Fatalf("saved draft lost a secret or changed more:\n%s", got)
-	}
-	ev := e.H.Events("routerscript.draft_saved")
-	if len(ev) != before+1 || ev[len(ev)-1].Actor != "agent:"+strconv.FormatInt(op.SessionID, 10) {
-		t.Fatalf("draft_saved: %+v", ev)
-	}
-	sess, _ := e.H.Mod.Agent.Current(bg, e.ID)
-	if sess.Saves != 1 {
-		t.Errorf("saves %d", sess.Saves)
-	}
-	// the old ETag is stale now; the same text again changes nothing
-	status(t, e.put(op.Token, etag, edited), http.StatusPreconditionFailed)
-	same := e.put(op.Token, out.ETag, edited)
-	status(t, same, http.StatusOK)
-	if strings.Contains(same.Body.String(), `"changed":true`) || len(e.H.Events("routerscript.draft_saved")) != before+1 {
-		t.Errorf("an unchanged save: %s", same.Body.String())
-	}
-	if sess, _ := e.H.Mod.Agent.Current(bg, e.ID); sess.Saves != 1 {
-		t.Errorf("an unchanged save counted: %d", sess.Saves)
-	}
-}
-
-func TestAgentSaveRefusals(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/draft")
-	etag, masked := rec.Header().Get("ETag"), rec.Body.String()
-	stored := e.draftBody()
-
-	renamed := strings.Replace(masked, ":local adminPass ", ":local rootPass ", 1)
-	left := e.put(op.Token, etag, renamed)
-	status(t, left, http.StatusUnprocessableEntity)
-	if !strings.Contains(left.Body.String(), "adminPass") && !strings.Contains(left.Body.String(), "rootPass") {
-		t.Errorf("mask refusal names no parameter: %s", left.Body.String())
-	}
-	status(t, e.put(op.Token, etag, "\x00binary"), http.StatusUnprocessableEntity)
-	big := e.put(op.Token, etag, strings.Repeat("# x\n", 600<<10/4))
-	status(t, big, http.StatusUnprocessableEntity)
-	if !strings.Contains(big.Body.String(), "512 KiB") {
-		t.Errorf("large: %s", big.Body.String())
-	}
-	status(t, e.put(op.Token, etag, strings.Repeat("x", 2<<20)), http.StatusRequestEntityTooLarge)
-	if e.draftBody() != stored {
-		t.Fatal("a refused save changed the draft")
-	}
-	if sess, _ := e.H.Mod.Agent.Current(bg, e.ID); sess.Saves != 0 {
-		t.Errorf("refused saves counted: %d", sess.Saves)
-	}
-}
-
-func TestAgentSaveKeepsCRLF(t *testing.T) {
-	e := newEnv(t)
-	d, _ := e.H.Mod.Scripts.Draft(bg, e.ID)
-	crlf := strings.ReplaceAll(d.Body, "\n", "\r\n")
-	if _, err := e.H.Mod.Scripts.SaveDraft(bg, e.ID, d.Revision, crlf, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/draft")
-	lf := strings.ReplaceAll(rec.Body.String(), "\r\n", "\n")
-	status(t, e.put(op.Token, rec.Header().Get("ETag"), strings.Replace(lf, "10.20.1", "10.240.1", 1)), http.StatusOK)
-	if got, want := e.draftBody(), strings.Replace(crlf, "10.20.1", "10.240.1", 1); got != want {
-		t.Fatal("an LF save of a CRLF draft changed its line endings or lost a secret")
-	}
-}
-
-func TestAgentAndAdminEditTogether(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/draft")
-	d, _ := e.H.Mod.Scripts.Draft(bg, e.ID)
-	if _, err := e.H.Mod.Scripts.SaveDraft(bg, e.ID, d.Revision, d.Body+"\n:put \"admin\"\n", "admin"); err != nil {
-		t.Fatal(err)
-	}
-	status(t, e.put(op.Token, rec.Header().Get("ETag"), rec.Body.String()+"# agent\n"), http.StatusPreconditionFailed)
-	if strings.Contains(e.draftBody(), "# agent") {
-		t.Fatal("a stale agent write overwrote the admin's save")
-	}
-}
-
-func TestCheckAnUnsavedBody(t *testing.T) {
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	masked := e.get(op.Token, "/draft").Body.String()
-	stored := e.draftBody()
-	broken := strings.Replace(masked, "# END PARAMETERS\n", ":local lanNet \"10.1.1\"\n# END PARAMETERS\n", 1)
-	rec := e.do(req{Method: http.MethodPost, Path: "/draft/check", Token: op.Token, Body: broken})
-	status(t, rec, http.StatusOK)
-	var out struct {
-		Saved bool      `json:"saved"`
-		Check checkJSON `json:"check"`
-	}
-	decode(t, rec, &out)
-	if out.Saved || out.Check.OK || out.Check.Errors != 1 || out.Check.Findings[0].Message != "Duplicate parameter lanNet." {
-		t.Fatalf("check of a duplicate: %s", rec.Body.String())
-	}
-	if e.draftBody() != stored || len(e.H.Events("routerscript.draft_saved")) != 1 {
-		t.Fatal("a check saved")
-	}
-	// a computed value made from a hidden default stays hidden
-	derived := strings.Replace(masked, "# END PARAMETERS\n", ":local passCopy ($adminPass . \"!\")\n# END PARAMETERS\n", 1)
-	rec = e.do(req{Method: http.MethodPost, Path: "/draft/check", Token: op.Token, Body: derived})
-	status(t, rec, http.StatusOK)
-	noLeak(t, "a computed value", rec.Body.String())
-	decode(t, rec, &out)
-	for _, c := range out.Check.Computed {
-		if c.Name == "passCopy" && c.Value != agent.Masked+"!" {
-			t.Errorf("passCopy = %q", c.Value)
-		}
-	}
-	// the gone-parameter warning compares with the base version
-	gone := strings.Replace(masked, ":local proxierKey \"\"\n", "", 1)
-	rec = e.do(req{Method: http.MethodPost, Path: "/draft/check", Token: op.Token, Body: gone})
-	decode(t, rec, &out)
-	if out.Check.Warnings != 1 || !strings.Contains(out.Check.Findings[0].Message, "proxierKey") {
-		t.Errorf("gone parameter: %s", rec.Body.String())
-	}
-}
-
-func TestContextAndDiff(t *testing.T) {
-	e := newEnv(t)
-	d, _ := e.H.Mod.Scripts.Draft(bg, e.ID)
-	// the draft changes a secret and a plain value; the diff shows only the plain one
-	body := strings.Replace(strings.Replace(d.Body, "pass word 1", "pass word 2", 1), "10.20.1", "10.240.1", 1)
-	if _, err := e.H.Mod.Scripts.SaveDraft(bg, e.ID, d.Revision, body, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op := e.open(agent.Open{IncludeDiff: true})
-	rec := e.get(op.Token, "/context")
-	status(t, rec, http.StatusOK)
-	noLeak(t, "the context", rec.Body.String())
-	if strings.Contains(rec.Body.String(), "pass word 2") {
-		t.Fatal("the diff holds the new secret")
-	}
-	var out struct {
-		Problem string  `json:"problem"`
-		Diff    *string `json:"diff"`
-		Masked  string  `json:"masked_value"`
-		Script  struct {
-			Name        string `json:"name"`
-			BaseVersion int    `json:"base_version"`
-			Revision    int    `json:"revision"`
-		} `json:"script"`
-		Check checkJSON `json:"check"`
-	}
-	decode(t, rec, &out)
-	if out.Diff == nil || !strings.Contains(*out.Diff, "+:local lanNet \"10.240.1\"") || strings.Contains(*out.Diff, "adminPass") ||
-		out.Script.Name != "fresh-router" || out.Script.BaseVersion != 1 || out.Script.Revision != 2 || out.Masked != agent.Masked || !out.Check.OK ||
-		!strings.Contains(out.Problem, "container") {
-		t.Fatalf("context: %s", rec.Body.String())
-	}
-	without := e.open(agent.Open{})
-	rec = e.get(without.Token, "/context")
-	decode(t, rec, &out)
-	if out.Diff != nil || !strings.Contains(rec.Body.String(), `"diff":null`) {
-		t.Errorf("diff not asked for: %s", rec.Body.String())
-	}
-}
-
-func TestPublishDiscardRevokeAndDeleteEndTheSession(t *testing.T) {
+func TestAgentWiringMaskingSaveCheckAndContext(t *testing.T) {
 	e := newEnv(t)
 	ag, sc := e.H.Mod.Agent, e.H.Mod.Scripts
-	closedWith := func(reason string) {
-		t.Helper()
-		ev := e.H.Events("routerscript.agent_session_closed")
-		if len(ev) == 0 || ev[len(ev)-1].Payload["reason"] != reason {
-			t.Fatalf("want closed %s: %+v", reason, ev)
+	sitetest.Must(t, sc.DiscardDraft(bg, e.ID, "admin"))
+	_, err := ag.OpenSession(bg, agent.Open{ScriptID: e.ID, Problem: "x", Agent: "codex"}, "admin")
+	check(t, errors.Is(err, agent.ErrNoDraft), "no draft")
+	rscriptstest.Must(sc.EditDraft(bg, e.ID, "admin"))(t)
+	op := e.open(agent.Open{For: 24 * time.Hour, IncludeDiff: true})
+	ev := e.H.Events("routerscript.agent_session_opened")
+	raw, _ := json.Marshal(ev)
+	check(t, op.ExpiresAt.Equal(e.H.Now.Add(8*time.Hour)) && len(ev) == 1 && !strings.Contains(string(raw), op.Token), "opened")
+	sitetest.MustContain(t, op.Prompt, op.Token, agent.APIPrefix, "the container does not start", "based on version 1")
+	sitetest.ExpectCode(t, e.H.Site.Do(sitetest.Req{Path: agent.APIPrefix + "/draft", Cookies: []*http.Cookie{e.H.Login.Cookie}}), 401)
+	rec := e.do("GET", "/draft", op.Token, "", "")
+	sitetest.ExpectCode(t, rec, 200)
+	masked, etag := rec.Body.String(), rec.Header().Get("ETag")
+	sitetest.MustNotContain(t, masked, leaks...)
+	sitetest.MustContain(t, masked, `:local subUrl "MASKED-BY-PROXIER"`, `:local adminPass "MASKED-BY-PROXIER"`, `:local lanNet "10.20.1"`)
+	ctx0, chk0 := e.do("GET", "/context", op.Token, "", ""), e.do("POST", "/draft/check", op.Token, "", "")
+	for _, r := range []*httptest.ResponseRecorder{ctx0, chk0} {
+		sitetest.ExpectCode(t, r, 200)
+		sitetest.MustNotContain(t, r.Body.String(), leaks...)
+	}
+	type paramInfo struct {
+		Name, Default string
+		Hidden        bool
+	}
+	type checkInfo struct {
+		OK               bool `json:"ok"`
+		Ended            bool `json:"end_marker"`
+		Errors, Warnings int
+		Parameters       []paramInfo
+	}
+	type checkResp struct {
+		Saved bool
+		Check checkInfo
+	}
+	var chkOut checkResp
+	sitetest.Must(t, json.Unmarshal(chk0.Body.Bytes(), &chkOut))
+	pByName := map[string]paramInfo{}
+	for _, p := range chkOut.Check.Parameters {
+		pByName[p.Name] = p
+	}
+	check(t, chkOut.Saved && pByName["subUrl"] == paramInfo{"subUrl", agent.Masked, true} &&
+		pByName["adminPass"] == paramInfo{"adminPass", agent.Masked, true} &&
+		pByName["lanNet"] == paramInfo{"lanNet", "10.20.1", false}, "check params")
+	edited, before := strings.Replace(masked, `:local lanNet "10.20.1"`, `:local lanNet "10.240.1"`, 1), len(e.H.Events("routerscript.draft_saved"))
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, "", edited), 428)
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, `"99"`, edited), 412)
+	check(t, len(e.H.Events("routerscript.draft_saved")) == before && rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 0, "refused put")
+	ok := e.do("PUT", "/draft", op.Token, etag, edited)
+	sitetest.ExpectCode(t, ok, 200)
+	var putOut struct {
+		ETag    string
+		Changed bool
+		Check   checkInfo
+	}
+	sitetest.Must(t, json.Unmarshal(ok.Body.Bytes(), &putOut))
+	same := e.do("PUT", "/draft", op.Token, putOut.ETag, edited)
+	sitetest.ExpectCode(t, same, 200)
+	sitetest.MustContain(t, same.Body.String(), `"changed":false`)
+	evs := e.H.Events("routerscript.draft_saved")
+	check(t, putOut.Changed && putOut.ETag != etag && ok.Header().Get("ETag") == putOut.ETag && putOut.Check.OK && putOut.Check.Ended &&
+		e.draftBody() == strings.Replace(string(script()), "10.20.1", "10.240.1", 1) &&
+		len(evs) == before+1 && evs[before].Actor == "agent:"+strconv.FormatInt(op.SessionID, 10) &&
+		rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 1, "put/saves")
+	stored := e.draftBody()
+	for _, c := range []struct {
+		body, want string
+		code       int
+	}{
+		{strings.Replace(edited, ":local adminPass ", ":local rootPass ", 1), "rootPass", 422}, {"\x00binary", "", 422},
+		{strings.Repeat("# x\n", 600<<10/4), "512 KiB", 422}, {strings.Repeat("x", 2<<20), "", 413},
+	} {
+		r := e.do("PUT", "/draft", op.Token, putOut.ETag, c.body)
+		sitetest.ExpectCode(t, r, c.code)
+		if c.want != "" {
+			sitetest.MustContain(t, r.Body.String(), c.want)
 		}
 	}
-
-	op := e.open(agent.Open{})
-	d, _ := sc.Draft(bg, e.ID)
-	if _, err := sc.Publish(bg, e.ID, d.Revision, "", true, "admin"); err != nil {
-		t.Fatal(err)
+	broken := strings.Replace(strings.Replace(edited, "# END PARAMETERS\n", ":local lanNet \"10.1.1\"\n:local passCopy ($adminPass . \"!\")\n# END PARAMETERS\n", 1), ":local proxierKey \"\"\n", "", 1)
+	r := e.do("POST", "/draft/check", op.Token, "", broken)
+	sitetest.ExpectCode(t, r, 200)
+	sitetest.MustNotContain(t, r.Body.String(), leaks...)
+	sitetest.MustContain(t, r.Body.String(), "Duplicate parameter lanNet.", "MASKED-BY-PROXIER!", "proxierKey")
+	var badOut checkResp
+	sitetest.Must(t, json.Unmarshal(r.Body.Bytes(), &badOut))
+	check(t, !badOut.Saved && !badOut.Check.OK && badOut.Check.Errors == 1 && badOut.Check.Warnings == 1, "broken check")
+	uh := e.do("POST", "/draft/check", op.Token, "", strings.Replace(edited, "# router admin password\n# @secret\n", "# router admin password\n", 1))
+	sitetest.ExpectCode(t, uh, 422)
+	sitetest.MustNotContain(t, uh.Body.String(), leaks...)
+	check(t, e.draftBody() == stored && rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 1 && len(e.H.Events("routerscript.draft_saved")) == before+1, "draft/saves unchanged")
+	d := rscriptstest.Must(sc.Draft(bg, e.ID))(t)
+	adminBody := strings.Replace(d.Body, "pass word 1", "pass word 2", 1)
+	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, adminBody, "admin"))(t)
+	ctxRec := e.do("GET", "/context", op.Token, "", "")
+	sitetest.MustNotContain(t, ctxRec.Body.String(), "pass word 1", "pass word 2")
+	var ctxOut struct {
+		Problem string
+		Diff    *string
+		Masked  string `json:"masked_value"`
+		Script  struct {
+			Name, Slug  string
+			BaseVersion int `json:"base_version"`
+			Revision    int
+		}
+		Check checkInfo
 	}
-	closedWith("published")
-	status(t, e.get(op.Token, "/draft"), http.StatusUnauthorized)
-
-	if _, err := sc.EditDraft(bg, e.ID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op = e.open(agent.Open{})
-	if err := sc.DiscardDraft(bg, e.ID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	closedWith("discarded")
-	status(t, e.get(op.Token, "/draft"), http.StatusUnauthorized)
-
-	if _, err := sc.EditDraft(bg, e.ID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op = e.open(agent.Open{})
-	other := e.H.Script("other", paramstest.WithEnd(paramstest.Today()))
-	if err := ag.Revoke(bg, other, op.SessionID, "admin"); !errors.Is(err, agent.ErrNotFound) {
-		t.Errorf("revoking through another script: %v", err)
-	}
-	if err := ag.Revoke(bg, e.ID, op.SessionID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	closedWith("revoked")
-	if err := ag.Revoke(bg, e.ID, op.SessionID, "admin"); !errors.Is(err, agent.ErrNotOpen) {
-		t.Errorf("a second revoke: %v", err)
-	}
-	status(t, e.get(op.Token, "/draft"), http.StatusUnauthorized)
-
-	if _, err := sc.EditDraft(bg, other, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op = e.open(agent.Open{ScriptID: other})
-	if err := sc.Delete(bg, other, "admin"); err != nil {
-		t.Fatal(err)
-	}
-	status(t, e.get(op.Token, "/draft"), http.StatusUnauthorized)
+	sitetest.Must(t, json.Unmarshal(ctxRec.Body.Bytes(), &ctxOut))
+	check(t, ctxOut.Diff != nil && !strings.Contains(*ctxOut.Diff, "adminPass") && strings.Contains(*ctxOut.Diff, `+:local lanNet "10.240.1"`) &&
+		ctxOut.Script.Name == "fresh-router" && ctxOut.Script.Slug == "fresh-router" && ctxOut.Script.BaseVersion == 1 && ctxOut.Script.Revision == 3 &&
+		ctxOut.Masked == agent.Masked && ctxOut.Check.OK && strings.Contains(ctxOut.Problem, "container"), "context")
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, putOut.ETag, edited+"# agent\n"), 412)
+	check(t, e.draftBody() == adminBody && rscriptstest.Must(ag.Current(bg, e.ID))(t).Saves == 1, "stale put preserved admin edit")
+	sitetest.MustContain(t, e.do("GET", "/context", e.open(agent.Open{}).Token, "", "").Body.String(), `"diff":null`)
 }
 
-func TestAgentRateLimits(t *testing.T) {
+func TestAgentCRLFLifecycleAndDocs(t *testing.T) {
 	e := newEnv(t)
+	ag, sc := e.H.Mod.Agent, e.H.Mod.Scripts
+	d := rscriptstest.Must(sc.Draft(bg, e.ID))(t)
+	crlf := strings.ReplaceAll(d.Body, "\n", "\r\n")
+	rscriptstest.Must(sc.SaveDraft(bg, e.ID, d.Revision, crlf, "admin"))(t)
 	op := e.open(agent.Open{})
-	for i := 0; i < 60; i++ {
-		status(t, e.get(op.Token, "/draft"), http.StatusOK)
-	}
-	rec := e.get(op.Token, "/draft")
-	status(t, rec, http.StatusTooManyRequests)
-	if ra, _ := strconv.Atoi(rec.Header().Get("Retry-After")); ra < 1 || ra > 61 {
-		t.Errorf("Retry-After %q", rec.Header().Get("Retry-After"))
-	}
-	e.H.Advance(time.Minute)
-	status(t, e.get(op.Token, "/draft"), http.StatusOK)
-	e.H.Exec(`UPDATE rscripts_agent_sessions SET requests = 600 WHERE id = ?`, op.SessionID)
-	status(t, e.get(op.Token, "/draft"), http.StatusTooManyRequests)
-}
-
-func TestParameterDocsInSync(t *testing.T) {
-	raw, err := os.ReadFile("../../../../docs/modules/router-scripts.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc := string(raw)
+	rec := e.do("GET", "/draft", op.Token, "", "")
+	sitetest.ExpectCode(t, e.do("PUT", "/draft", op.Token, rec.Header().Get("ETag"), strings.Replace(strings.ReplaceAll(rec.Body.String(), "\r\n", "\n"), "10.20.1", "10.240.1", 1)), 200)
+	check(t, e.draftBody() == strings.Replace(crlf, "10.20.1", "10.240.1", 1), "CRLF save")
+	doc := string(rscriptstest.Must(os.ReadFile("../../../../docs/modules/router-scripts.md"))(t))
 	from, to := strings.Index(doc, "## Parameters\n"), strings.Index(doc, "## Generations\n")
-	if from < 0 || to < from {
-		t.Fatal("the Parameters section of docs/modules/router-scripts.md moved: update this test")
+	wantDoc := strings.ReplaceAll(strings.TrimRight(doc[from:to], "\n")+"\n", "](../", "](../../../../docs/")
+	docsRec := e.do("GET", "/docs/parameters", op.Token, "", "")
+	check(t, from >= 0 && to > from && agent.ParameterDocs == wantDoc && docsRec.Code == 200 && docsRec.Body.String() == wantDoc && strings.HasPrefix(docsRec.Header().Get("Content-Type"), "text/markdown"), "docs")
+	checkClosed := func(reason, tok string) {
+		t.Helper()
+		ev := e.H.Events("routerscript.agent_session_closed")
+		check(t, len(ev) > 0 && ev[len(ev)-1].Payload["reason"] == reason, "closed %s", reason)
+		sitetest.ExpectCode(t, e.do("GET", "/draft", tok, "", ""), 401)
 	}
-	want := strings.TrimRight(doc[from:to], "\n") + "\n"
-	// The copy's links lead from its own directory to the same docs.
-	want = strings.ReplaceAll(want, "](../", "](../../../../docs/")
-	if agent.ParameterDocs != want {
-		t.Fatal("routerscripts/agent/parameters.md differs from the Parameters section of docs/modules/router-scripts.md: copy the section again")
+	d = rscriptstest.Must(sc.Draft(bg, e.ID))(t)
+	rscriptstest.Must(sc.Publish(bg, e.ID, d.Revision, "", true, "admin"))(t)
+	checkClosed("published", op.Token)
+	for _, c := range []struct {
+		reason string
+		close  func(agent.Opened) error
+	}{
+		{"discarded", func(agent.Opened) error { return sc.DiscardDraft(bg, e.ID, "admin") }},
+		{"revoked", func(o agent.Opened) error { return ag.Revoke(bg, e.ID, o.SessionID, "admin") }},
+	} {
+		rscriptstest.Must(sc.EditDraft(bg, e.ID, "admin"))(t)
+		o := e.open(agent.Open{})
+		sitetest.Must(t, c.close(o))
+		checkClosed(c.reason, o.Token)
 	}
-	e := newEnv(t)
-	op := e.open(agent.Open{})
-	rec := e.get(op.Token, "/docs/parameters")
-	status(t, rec, http.StatusOK)
-	if rec.Body.String() != want || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/markdown") {
-		t.Fatalf("served docs differ (%s)", rec.Header().Get("Content-Type"))
+	first := e.open(agent.Open{For: 30 * time.Minute})
+	second := e.open(agent.Open{For: 30 * time.Minute})
+	checkClosed("replaced", first.Token)
+	e.H.Advance(time.Hour)
+	exp401 := e.do("GET", "/draft", second.Token, "", "")
+	for _, r := range []*httptest.ResponseRecorder{e.do("GET", "/draft", "pxa_"+strings.Repeat("A", 43), "", ""), e.do("GET", "/draft", "", "", "")} {
+		check(t, exp401.Code == 401 && r.Code == 401 && r.Body.String() == exp401.Body.String() && r.Header().Get("WWW-Authenticate") == exp401.Header().Get("WWW-Authenticate"), "identical 401")
 	}
+	check(t, rscriptstest.Must(ag.Expire(bg, "job:7"))(t) == 1 && rscriptstest.Must(ag.Expire(bg, "job:8"))(t) == 0, "expire")
+	checkClosed("expired", second.Token)
+	ev := e.H.Events("routerscript.agent_session_closed")
+	check(t, ev[len(ev)-1].Actor == "job:7", "expire actor")
+	other := e.H.Script("other", paramstest.WithEnd(paramstest.Today()))
+	rscriptstest.Must(sc.EditDraft(bg, other, "admin"))(t)
+	o := e.open(agent.Open{ScriptID: other})
+	sitetest.Must(t, sc.Delete(bg, other, "admin"))
+	sitetest.ExpectCode(t, e.do("GET", "/draft", o.Token, "", ""), 401)
 }

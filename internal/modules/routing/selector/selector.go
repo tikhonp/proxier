@@ -1,8 +1,8 @@
-// Package selector is pure: the selector grammar of domain sources
-// (docs/integrations/domain-sources.md#selector-grammar), tags and portals.
+// Package selector implements the pure domain-source selector grammar, tag derivation, and portals.
 package selector
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,7 +11,6 @@ import (
 	"strings"
 )
 
-// What Parse and Tag refuse.
 var (
 	ErrEmpty         = errors.New("selector: empty")
 	ErrBadURL        = errors.New("selector: only http:// and https:// addresses with a host")
@@ -19,53 +18,42 @@ var (
 	ErrUnknownPortal = errors.New("selector: unknown iplist portal")
 	ErrUnknownSource = errors.New("selector: unknown source")
 	ErrBadTag        = errors.New("selector: can't make a tag")
+
+	Portals    = []string{"main", "beta", "russia"}
+	namedURL   = regexp.MustCompile(`(?i)^([a-z0-9][a-z0-9._-]*)=([a-z][a-z0-9+.-]*://.+)$`)
+	v2flyName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._!-]{0,62}$`)
+	siteName   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,252}$`)
+	extensions = []string{".txt", ".list", ".lst", ".dat", ".conf", ".md"}
 )
 
-// Source is where a service's names come from.
 type Source string
 
 const (
-	V2fly  Source = "v2fly"
-	Iplist Source = "iplist"
-	URL    Source = "url"
-	Custom Source = "custom"
+	V2fly       Source = "v2fly"
+	Iplist      Source = "iplist"
+	URL         Source = "url"
+	Custom      Source = "custom"
+	reservedTag        = "telegram-cidr"
 )
 
-// Portals are iplist's portals in resolution order.
-var Portals = []string{"main", "beta", "russia"}
-
-// Selector is a parsed selector.
 type Selector struct {
-	Source   Source
-	Name     string // v2fly list; iplist site or group
-	Portal   string // iplist: "" or a portal
-	URL      string // as typed
-	NamedTag string // url: the "<tag>=" prefix, lowercased
+	Source                      Source
+	Name, Portal, URL, NamedTag string
 }
 
-var (
-	namedURL  = regexp.MustCompile(`(?i)^([a-z0-9][a-z0-9._-]*)=([a-z][a-z0-9+.-]*://.+)$`)
-	v2flyName = regexp.MustCompile(`^[a-z0-9][a-z0-9._!-]{0,62}$`)
-	siteName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,252}$`)
-)
-
-// Parse reads a selector as the admin typed it. A bare name means v2fly.
 func Parse(s string) (Selector, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
+	if s = strings.TrimSpace(s); s == "" {
 		return Selector{}, ErrEmpty
 	}
-	if m := namedURL.FindStringSubmatch(s); m != nil {
-		if err := checkURL(m[2]); err != nil {
-			return Selector{}, err
+	if m := namedURL.FindStringSubmatch(s); m != nil || strings.Contains(s, "://") {
+		raw, tag := s, ""
+		if m != nil {
+			raw, tag = m[2], strings.ToLower(m[1])
 		}
-		return Selector{Source: URL, URL: m[2], NamedTag: strings.ToLower(m[1])}, nil
-	}
-	if strings.Contains(s, "://") {
-		if err := checkURL(s); err != nil {
-			return Selector{}, err
+		if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return Selector{}, ErrBadURL
 		}
-		return Selector{Source: URL, URL: s}, nil
+		return Selector{Source: URL, URL: raw, NamedTag: tag}, nil
 	}
 	prefix, rest, found := strings.Cut(s, ":")
 	if !found {
@@ -99,16 +87,6 @@ func named(src Source, portal, name string) (Selector, error) {
 	return Selector{Source: src, Name: name, Portal: portal}, nil
 }
 
-func checkURL(s string) error {
-	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return ErrBadURL
-	}
-	return nil
-}
-
-// String is the stored spelling: v2fly:anthropic, iplist:beta:apple, the URL
-// as typed, mine=<url>.
 func (s Selector) String() string {
 	switch s.Source {
 	case V2fly:
@@ -127,11 +105,71 @@ func (s Selector) String() string {
 	return ""
 }
 
-// Pin pins an unpinned iplist selector to portal, unless portal is the first
-// one: a selector found on main stays as typed.
 func (s Selector) Pin(portal string) Selector {
 	if s.Source == Iplist && s.Portal == "" && portal != Portals[0] {
 		s.Portal = portal
 	}
 	return s
+}
+
+func ValidTag(t string) error {
+	if !v2flyName.MatchString(t) || t == reservedTag {
+		return fmt.Errorf("%w: '%s'", ErrBadTag, t)
+	}
+	return nil
+}
+
+func (s Selector) Tag() (string, error) {
+	var t string
+	switch s.Source {
+	case V2fly, Iplist:
+		t = s.Name
+	case URL:
+		t = cmp.Or(s.NamedTag, urlTag(s.URL))
+	default:
+		return "", ErrBadTag
+	}
+	return t, ValidTag(t)
+}
+
+func urlTag(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if v := cmp.Or(u.Query().Get("site"), u.Query().Get("group")); v != "" {
+		return strings.ToLower(v)
+	}
+	p := strings.TrimRight(u.EscapedPath(), "/")
+	if p == "" {
+		return strings.ToLower(u.Hostname())
+	}
+	seg := strings.ToLower(p[strings.LastIndexByte(p, '/')+1:])
+	for _, ext := range extensions {
+		if base, ok := strings.CutSuffix(seg, ext); ok && base != "" {
+			return base
+		}
+	}
+	return seg
+}
+
+func Slug(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if dash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			b.WriteRune(r)
+			dash = false
+		} else {
+			dash = true
+		}
+	}
+	if s := b.String(); len(s) > 63 {
+		return strings.TrimRight(s[:63], "-")
+	} else {
+		return s
+	}
 }

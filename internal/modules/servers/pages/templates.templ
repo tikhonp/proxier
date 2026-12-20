@@ -1,58 +1,38 @@
 package pages
 
 import (
-	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"net/url"
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/modules/servers/finding"
+	"github.com/tikhonp/proxier/internal/modules/servers/templates"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-templ templatesPage(s ui.Shell, v templatesView) {
+templ edSideHead(key string) {
+	<div class="ed-side-head"><h2 class="pc-label">{ T(ctx, key) }</h2></div>
+}
+
+// ---- list, new, template, version, diff, import -----------------------------
+
+templ templatesPage(s ui.Shell, items []templates.Summary, archived bool, archivedCount int, saved string) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<h1>{ i18n.T(ctx, "templates.title") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "templates.note") }</p>
-			</div>
-			<div class="actions">
-				@ui.ActionButton(ui.Action{ID: "tpl.import", Label: "templates.import", Method: "GET", Href: "/templates/import"})
-				@ui.ActionButton(ui.Action{ID: "tpl.new", Label: "templates.new", Method: "GET", Href: "/templates/new", Key: "n", Kind: ui.Primary})
-			</div>
-		</div>
-		if v.Saved != "" {
-			@ui.Alert("pine", "status") {
-				{ i18n.T(ctx, "templates.saved."+v.Saved) }
-			}
+		@ui.PageHead(ui.PageHeadView{Title: T(ctx, "templates.title"), Note: T(ctx, "templates.note")}) {
+			<div class="actions">@actBtns(act("tpl.import", "templates.import", "GET", "/templates/import"), ui.Action{ID: "tpl.new", Label: "templates.new", Method: "GET", Href: "/templates/new", Key: "n", Kind: ui.Primary})</div>
 		}
-		@ui.FilterBar([]ui.Chip{
-			{Label: i18n.T(ctx, "templates.filter.active"), Href: "/templates", On: !v.Archived},
-			{Label: i18n.T(ctx, "templates.filter.archived", i18n.Args{"n": v.ArchivedCount}), Href: "/templates?archived=1", On: v.Archived},
-		}, nil, "")
-		if len(v.Items) == 0 {
-			if v.Archived {
-				@ui.EmptyState(i18n.T(ctx, "templates.empty_archived"), "")
-			} else {
-				@ui.EmptyState(i18n.T(ctx, "templates.empty"), i18n.T(ctx, "templates.empty_next"))
-			}
+		if saved != "" {
+			@ui.OptAlert("pine", "status", T(ctx, "templates.saved."+saved))
+		}
+		@ui.FilterBar([]ui.Chip{{Label: T(ctx, "templates.filter.active"), Href: "/templates", On: !archived}, {Label: T(ctx, "templates.filter.archived", A{"n": archivedCount}), Href: "/templates?archived=1", On: archived}}, nil, "")
+		if len(items) == 0 {
+			@ui.EmptyState(T(ctx, pick(archived, "templates.empty_archived", "templates.empty")), pick(archived, "", T(ctx, "templates.empty_next")))
 		} else {
 			<div class="tbl">
-				<div class="colhead tpl" aria-hidden="true">
-					<span>{ i18n.T(ctx, "templates.col.template") }</span>
-					<span>{ i18n.T(ctx, "templates.col.default") }</span>
-					<span>{ i18n.T(ctx, "templates.col.versions") }</span>
-					<span>{ i18n.T(ctx, "templates.col.servers") }</span>
-					<span>{ i18n.T(ctx, "templates.col.draft") }</span>
-				</div>
-				for _, t := range v.Items {
-					<a href={ templ.SafeURL(tplHref(t.ID)) } class="row tpl pc-row" data-row={ i64(t.ID) } data-href={ tplHref(t.ID) } data-page-keys="e x" data-hint={ i18n.T(ctx, "templates.hints.row", i18n.Args{"name": t.Slug}) }>
+				@ui.ColHead("tpl", ts(ctx, "templates.col.template", "templates.col.default", "templates.col.versions", "templates.col.servers", "templates.col.draft")...)
+				for _, t := range items {
+					<a href={ templ.SafeURL(tplHref(t.ID)) } class="row tpl pc-row" data-row={ i64(t.ID) } data-href={ tplHref(t.ID) } data-page-keys="e x" data-hint={ T(ctx, "templates.hints.row", A{"name": t.Slug}) }>
 						<span class="caret" aria-hidden="true">›</span>
-						<span class="col">
-							<span class="bold" title={ t.Name }>{ t.Name }</span>
-							<span class="sm subtle">
-								{ t.Slug }
-								if t.Description != "" {
-									· { t.Description }
-								}
-							</span>
-						</span>
+						<span class="col"><span class="bold" title={ t.Name }>{ t.Name }</span><span class="sm subtle">{ t.Slug }{ pick(t.Description != "", " · "+t.Description, "") }</span></span>
 						<span>
 							if t.DefaultVersion > 0 {
 								{ vlabel(t.DefaultVersion) }
@@ -64,10 +44,9 @@ templ templatesPage(s ui.Shell, v templatesView) {
 						<span class="subtle">{ serversByVersion(ctx, t.ServersByVersion) }</span>
 						<span class="col">
 							if t.HasDraft {
-								@ui.Status("unknown", i18n.T(ctx, "templates.draft.exists"))
-								<span class="sm subtle">{ draftBasedOn(ctx, t.DraftBasedOn) }</span>
+								@ui.Status("unknown", T(ctx, "templates.draft.exists"))<span class="sm subtle">{ draftBasedOn(ctx, t.DraftBasedOn) }</span>
 							} else {
-								<span class="muted">{ i18n.T(ctx, "templates.draft.none") }</span>
+								<span class="muted">{ T(ctx, "templates.draft.none") }</span>
 							}
 						</span>
 					</a>
@@ -79,39 +58,401 @@ templ templatesPage(s ui.Shell, v templatesView) {
 
 templ newTemplatePage(s ui.Shell, v newTemplateView) {
 	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: tplCrumbs(ctx, 0, T(ctx, "templates.new"), ""), Title: T(ctx, "templates.new"), Note: T(ctx, "templates.new.note")})
+		@ui.PostForm("/templates", "form") {
+			@ui.TextField(ui.FieldView{ID: "tpl-name", Name: "name", Label: T(ctx, "templates.field.name"), Value: v.Name, Err: v.Errs["name"], Autocomplete: "off", Autofocus: true})
+			@ui.TextField(ui.FieldView{ID: "tpl-slug", Name: "slug", Label: T(ctx, "templates.field.slug"), Value: v.Slug, Placeholder: "nginx-xhttp", Help: T(ctx, "templates.field.slug.help"), Err: v.Errs["slug"], Autocomplete: "off"})
+			@ui.TextField(ui.FieldView{ID: "tpl-desc", Name: "description", Label: T(ctx, "templates.field.description"), Value: v.Description, Autocomplete: "off"})
+			@ui.FormActions(T(ctx, "templates.create"), "", "/templates", ui.Primary)
+		}
+	}
+}
+
+templ templatePage(s ui.Shell, v templateView) {
+	@ui.Layout(s) {
+		@titleBlock(tplCrumbs(ctx, v.T.ID, v.T.Slug, ""), v.T.Name, "off", pick(v.T.Archived, T(ctx, "templates.archived"), ""), pick(v.T.Description != "", v.T.Description+" · ", "")+pick(v.T.DefaultVersion > 0, T(ctx, "templates.default_is", A{"v": v.T.DefaultVersion})+" · ", "")+pick(v.T.Servers == 0, T(ctx, "templates.servers.never"), TN(ctx, "templates.servers.built", int64(v.T.Servers)))) {
+			@actBtns(templateHeadActions(v.T)...)
+		}
+		@ui.OptAlert("pine", "status", v.Saved)
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+		}
+		if v.Error != "" {
+			@ui.Band("love") {
+				<span class="love">{ v.Error }</span><span class="flex1"></span>
+				if v.InUse {
+					@ui.ActionButton(ui.Action{ID: "tpl.archive", Label: "templates.archive", Method: "POST", Href: actionHref(v.T.ID, "/archive"), Small: true})
+				}
+			}
+		}
+		if len(v.Outdated) > 0 {
+			@ui.Area(T(ctx, "servers.rollout.template"), T(ctx, "servers.rollout.template.note")) {
+				@ui.PostForm("/servers/rollout/plan", "area-body outdated") {
+					for _, srv := range v.Outdated {
+						<input type="hidden" name="server" value={ i64(srv.ID) }/><div class="row"><a href={ templ.SafeURL(serverHref(srv.ID)) } class="bold">{ srv.Name }</a><span class="subtle">{ vlabel(srv.TemplateVersion) }</span></div>
+					}
+					<div class="form-actions"><button type="submit" class="pc-btn" data-action="tpl.rollout">{ T(ctx, "servers.rollout.template.go", A{"version": vlabel(v.T.DefaultVersion)}) }</button></div>
+				}
+			}
+		}
+		<div class="tgrid">
+			@ui.Area(T(ctx, "templates.versions"), T(ctx, "templates.versions.note")) {
+				if len(v.Versions) == 0 {
+					@ui.EmptyState(T(ctx, "templates.versions.none"), T(ctx, "templates.versions.none_next"))
+				} else {
+					<div class="tbl">
+						@ui.ColHead("ver", ts(ctx, "templates.col.ver", "templates.col.published", "templates.col.notes", "templates.col.servers")...)
+						for i, ver := range v.Versions {
+							<div class="row ver pc-row" data-row={ itoa(ver.Number) } data-hint={ T(ctx, "templates.hints.version", A{"v": ver.Number}) }>
+								<span class="caret" aria-hidden="true">›</span>
+								<span class="bold"><a href={ templ.SafeURL(actionHref(v.T.ID, "/versions/"+itoa(ver.Number))) } data-action={ "tpl.view." + itoa(ver.Number) }>{ vlabel(ver.Number) }</a>@optSpan("sm subtle normal", pick(ver.Default, " · "+T(ctx, "templates.default"), ""))</span>
+								<span class="subtle">@ui.Time(ver.PublishedAt.Time)</span>
+								<span class="subtle col"><span class="wrap clamp" title={ ver.Notes }>{ ver.Notes }</span>@optSpan("sm gold", pick(ver.Warnings > 0, TN(ctx, "templates.warnings", int64(ver.Warnings)), ""))@optSpan("sm muted", pick(ver.Source.Kind != "version", sourceText(ctx, ver.Source), ""))</span>
+								<span class="subtle">{ pick(serverStates(ctx, ver.Servers) != "", serverStates(ctx, ver.Servers), "—") }</span>
+								<span class="actions">@actBtns(versionRowActions(ctx, v.T, v.Versions, i)...)</span>
+							</div>
+						}
+					</div>
+				}
+			}
+			@ui.Area(T(ctx, "templates.draft"), pick(v.HasDraftSummary, draftBasedOn(ctx, v.T.DraftBasedOn), "")) {
+				<div class="area-body">
+					if !v.HasDraftSummary {
+						<p class="subtle">{ T(ctx, "templates.draft.none_note") }</p>
+					} else {
+						<dl class="kv">
+							<dt>{ T(ctx, "templates.draft.files") }</dt><dd>{ TN(ctx, "templates.files.count", int64(v.DraftFiles)) }{ pick(v.T.DraftBasedOn > 0, " · "+T(ctx, "templates.draft.changed", A{"n": v.DraftChanged, "v": v.T.DraftBasedOn}), "") }</dd>
+							<dt>{ T(ctx, "templates.draft.saved") }</dt><dd>@ui.Time(v.T.DraftUpdatedAt.Time)<span>{ " · " + v.T.DraftUpdatedBy }</span></dd>
+							if t := sourceText(ctx, v.T.DraftSource); t != "" && v.T.DraftSource.Kind != "version" {
+								<dt>{ T(ctx, "templates.draft.source") }</dt><dd>{ t }</dd>
+							}
+						</dl>
+						<div class="btns">@actBtns(ui.Action{ID: "tpl.open_editor", Label: "templates.open_editor", Method: "GET", Href: actionHref(v.T.ID, "/edit"), Small: true}, ui.Action{ID: "tpl.discard", Label: "templates.discard", Method: "POST", Href: actionHref(v.T.ID, "/draft/discard"), Small: true, Kind: ui.Danger, Confirm: confirm2(T(ctx, "templates.discard.title"), T(ctx, "templates.discard.body"), T(ctx, "templates.discard.lose", A{"n": v.DraftChanged}))})</div>
+					}
+				</div>
+			}
+		</div>
+		@ui.Area(T(ctx, "templates.details"), T(ctx, pick(v.T.Latest == 0, "templates.details.note_open", "templates.details.note_frozen"))) {
+			@ui.PostForm(tplHref(v.T.ID), "form") {
+				@ui.TextField(ui.FieldView{ID: "d-name", Name: "name", Label: T(ctx, "templates.field.name"), Value: v.Details.Name, Err: v.Details.Errs["name"], Autocomplete: "off"})
+				<div class="field"><label for="d-slug">{ T(ctx, "templates.field.slug") }</label><input id="d-slug" class="pc-inp" name="slug" value={ v.Details.Slug } autocomplete="off" spellcheck="false" readonly?={ v.T.Latest > 0 } aria-invalid?={ v.Details.Errs["slug"] != "" }/>@ui.FieldErr(v.Details.Errs["slug"])</div>
+				@ui.TextareaField(ui.FieldView{ID: "d-desc", Name: "description", Label: T(ctx, "templates.field.description"), Value: v.Details.Description}, 2)
+				@ui.FormActions(T(ctx, "ui.save"), "", "", ui.Ordinary)
+			}
+			<div class="area-body btns">@actBtns(ui.Action{ID: pick(v.T.Archived, "tpl.unarchive", "tpl.archive"), Label: pick(v.T.Archived, "templates.unarchive", "templates.archive"), Method: "POST", Href: actionHref(v.T.ID, pick(v.T.Archived, "/unarchive", "/archive")), Small: true}, ui.Action{ID: "tpl.delete", Label: "templates.delete", Method: "POST", Href: actionHref(v.T.ID, "/delete"), Small: true, Kind: ui.Danger, Key: "x", Confirm: &ui.Confirm{Strength: 3, Title: T(ctx, "templates.delete.title", A{"name": v.T.Name}), Body: T(ctx, "templates.delete.body"), Consequences: []string{T(ctx, "templates.delete.lose")}, Name: v.T.Slug}})</div>
+		}
+	}
+}
+
+templ versionPage(s ui.Shell, v versionView) {
+	@ui.Layout(s) {
 		<div class="titleblock">
 			<div class="head">
-				<nav class="crumbs" aria-label="Breadcrumb"><a href="/templates">{ i18n.T(ctx, "templates.title") }</a><span aria-hidden="true">/</span><span>{ i18n.T(ctx, "templates.new") }</span></nav>
-				<h1>{ i18n.T(ctx, "templates.new") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "templates.new.note") }</p>
+				@ui.Crumbs(tplCrumbs(ctx, v.T.ID, v.T.Name, vlabel(v.V.Number))...)
+				<div class="jobtitle"><h1>{ v.T.Name } { vlabel(v.V.Number) }</h1>@optStatus("ok", pick(v.T.DefaultVersion == v.V.Number, T(ctx, "templates.default"), ""))</div>
+				<p class="subtle">{ T(ctx, "templates.published_by", A{"by": v.V.PublishedBy}) + " " }@ui.Time(v.V.PublishedAt.Time)@optSpan("", pick(v.V.Source.Kind != "version" && sourceText(ctx, v.V.Source) != "", " · "+sourceText(ctx, v.V.Source), ""))</p>
+				@optP("notes", v.V.Notes)
+			</div>
+			<div class="actions">@actBtns(versionPageActions(ctx, v)...)</div>
+		</div>
+		if len(v.V.Warnings) > 0 {
+			@ui.BandText("gold", TN(ctx, "templates.warnings", int64(len(v.V.Warnings))), T(ctx, "templates.warnings.at_publish"))
+			<ul class="warnlist">
+				for _, w := range v.V.Warnings {
+					<li>@optLink(pick(w.Path != "", versionFileHref(v.T.ID, v.V.Number, w.Path, w.Line), ""), "", findingWhere(w.Path, w.Line))<span class="subtle">{ w.Message }</span></li>
+				}
+			</ul>
+		}
+		<div class="vcols">
+			<nav class="vtree" aria-label={ T(ctx, "templates.files") }>
+				<div class="pc-title"><h2>{ T(ctx, "templates.files") }</h2></div>
+				for _, p := range v.Paths {
+					<a href={ templ.SafeURL(versionFileHref(v.T.ID, v.V.Number, p, 0)) } class="ed-row pc-row" aria-current?={ p == v.File } title={ p }><span class="ed-name">{ p }</span></a>
+				}
+			</nav>
+			<div class="vfile">
+				<div class="pc-title"><h2>{ v.File }</h2><span class="note">{ T(ctx, "templates.file.meta", A{"size": len(v.V.Files[v.File])}) }</span></div>
+				if v.Binary {
+					<p class="area-body subtle">{ T(ctx, "templates.file.binary", A{"size": len(v.V.Files[v.File])}) }</p>
+				} else {
+					@ui.Code("code", v.Lines)
+				}
 			</div>
 		</div>
-		<form method="post" action="/templates" class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			<div class="field">
-				<label for="tpl-name">{ i18n.T(ctx, "templates.field.name") }</label>
-				<input id="tpl-name" class="pc-inp" name="name" value={ v.Name } autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/>
-				if v.Errs["name"] != "" {
-					<p class="err" role="alert">{ v.Errs["name"] }</p>
-				}
-			</div>
-			<div class="field">
-				<label for="tpl-slug">{ i18n.T(ctx, "templates.field.slug") }</label>
-				<input id="tpl-slug" class="pc-inp" name="slug" value={ v.Slug } autocomplete="off" spellcheck="false" placeholder="nginx-xhttp" aria-invalid?={ v.Errs["slug"] != "" }/>
-				if v.Errs["slug"] != "" {
-					<p class="err" role="alert">{ v.Errs["slug"] }</p>
-				} else {
-					<p class="help">{ i18n.T(ctx, "templates.field.slug.help") }</p>
-				}
-			</div>
-			<div class="field">
-				<label for="tpl-desc">{ i18n.T(ctx, "templates.field.description") }</label>
-				<input id="tpl-desc" class="pc-inp" name="description" value={ v.Description } autocomplete="off"/>
-			</div>
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "templates.create") }</button>
-				<a href="/templates" class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-			</div>
+	}
+}
+
+templ verSelect(name, labelKey string, vers []templates.VersionInfo, sel int) {
+	<select name={ name } class="pc-inp sel" aria-label={ T(ctx, labelKey) }>
+		for _, ver := range vers {
+			<option value={ itoa(ver.Number) } selected?={ ver.Number == sel }>{ vlabel(ver.Number) }</option>
+		}
+	</select>
+}
+
+templ diffTemplatePage(s ui.Shell, v diffPageView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: tplCrumbs(ctx, v.T.ID, v.T.Name, T(ctx, "templates.diff")), Title: T(ctx, "templates.diff.title", A{"name": v.T.Name})})
+		<form method="get" action={ templ.SafeURL(actionHref(v.T.ID, "/diff")) } class="filters">
+			@verSelect("a", "templates.diff.from", v.Versions, v.A)<span class="subtle" aria-hidden="true">→</span>@verSelect("b", "templates.diff.to", v.Versions, v.B)
+			if v.Split {
+				<input type="hidden" name="view" value="split"/>
+			}
+			<button type="submit" class="pc-btn pc-sm">{ T(ctx, "templates.diff.compare") }</button><span class="flex1"></span>
+			<a href={ templ.SafeURL(diffHref(v, false)) } class="pc-chip" aria-pressed={ ui.BoolStr(!v.Split) }>{ T(ctx, "templates.diff.unified") }</a><a href={ templ.SafeURL(diffHref(v, true)) } class="pc-chip" aria-pressed={ ui.BoolStr(v.Split) }>{ T(ctx, "templates.diff.split") }</a>
 		</form>
+		if len(v.Versions) < 2 || v.A == v.B {
+			@ui.EmptyState(T(ctx, pick(len(v.Versions) < 2, "templates.diff.need_two", "templates.diff.same_version")), "")
+		} else {
+			<p class="pager">{ TN(ctx, "templates.diff.changed_files", int64(len(v.Diff.Files))) }{ pick(v.Unchanged > 0, " · "+TN(ctx, "templates.diff.unchanged_files", int64(v.Unchanged)), "") }</p>
+			if len(v.Diff.Files) == 0 {
+				@ui.EmptyState(T(ctx, "templates.diff.identical"), "")
+			} else {
+				@ui.Diff(v.Diff)
+			}
+		}
+	}
+}
+
+templ importPage(s ui.Shell, v importView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: tplCrumbs(ctx, 0, T(ctx, "templates.import.title"), ""), Title: T(ctx, "templates.import.title"), Note: T(ctx, "templates.import.note")})
+		@ui.OptAlert("love", "alert", v.Error)
+		<form method="post" action="/templates/import" enctype="multipart/form-data" class="form">
+			@ui.CSRFInput()
+			<fieldset class="fs">
+				<legend>{ T(ctx, "templates.import.from") }</legend>
+				<label class="radio"><input type="radio" name="source" value="zip" checked?={ v.Source == "zip" }/> { T(ctx, "templates.import.zip") }</label>
+				<div class="field"><label for="imp-zip">{ T(ctx, "templates.import.zip_file") }</label><input id="imp-zip" type="file" name="zip" accept=".zip,application/zip" class="pc-inp"/>@fieldHelp(v.Errs["zip"], T(ctx, "templates.import.zip_help"))</div>
+				<label class="radio"><input type="radio" name="source" value="git" checked?={ v.Source == "git" }/> { T(ctx, "templates.import.git") }</label>
+				@ui.TextField(ui.FieldView{ID: "imp-url", Name: "url", Label: T(ctx, "templates.import.url"), Value: v.URL, Placeholder: "https://github.com/you/templates", Help: T(ctx, "templates.import.url_help"), Err: v.Errs["url"], Autocomplete: "off"})
+				@ui.TextField(ui.FieldView{ID: "imp-ref", Name: "ref", Label: T(ctx, "templates.import.ref"), Value: v.Ref, Placeholder: "main", Help: T(ctx, "templates.import.ref_help"), Autocomplete: "off"})
+				@ui.TextField(ui.FieldView{ID: "imp-path", Name: "path", Label: T(ctx, "templates.import.path"), Value: v.Path, Placeholder: "stacks/nginx-xhttp", Help: T(ctx, "templates.import.path_help"), Autocomplete: "off"})
+			</fieldset>
+			<fieldset class="fs">
+				<legend>{ T(ctx, "templates.import.into") }</legend>
+				<label class="radio"><input type="radio" name="into" value="new" checked?={ v.Into == "new" }/> { T(ctx, "templates.import.into_new") }</label>
+				@ui.TextField(ui.FieldView{ID: "imp-name", Name: "name", Label: T(ctx, "templates.field.name"), Value: v.Name, Help: T(ctx, "templates.import.name_help"), Err: v.Errs["name"], Autocomplete: "off"})
+				@ui.TextField(ui.FieldView{ID: "imp-slug", Name: "slug", Label: T(ctx, "templates.field.slug"), Value: v.Slug, Err: v.Errs["slug"], Autocomplete: "off"})
+				for _, t := range v.Targets {
+					<label class="radio"><input type="radio" name="into" value={ i64(t.ID) } checked?={ v.Into == i64(t.ID) }/> { T(ctx, "templates.import.into_existing", A{"name": t.Name}) } @optSpan("gold sm", pick(t.HasDraft, "· "+T(ctx, "templates.import.has_draft"), ""))</label>
+				}
+				<label class="radio"><input type="checkbox" name="confirm" value="1" checked?={ v.Confirm }/> { T(ctx, "templates.import.confirm") }</label>
+			</fieldset>
+			@ui.FormActions(T(ctx, "templates.import.go"), "", "/templates", ui.Primary)
+		</form>
+	}
+}
+
+// ---- draft editor, publish, agent hand-off ----------------------------------
+
+templ editorPage(s ui.Shell, v editorView) {
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(tplCrumbs(ctx, v.T.ID, v.T.Name, T(ctx, "templates.draft"))...)
+				<div class="jobtitle"><h1>{ v.T.Name }</h1>@ui.Status("off", draftBasedOn(ctx, v.BasedOn))<span class="sm subtle">{ T(ctx, "templates.saved_at") + " " }@ui.Time(v.UpdatedAt.Time)</span></div>
+				@optP("sm subtle", pick(v.Source.Kind != "version", sourceText(ctx, v.Source), ""))
+			</div>
+			<div class="actions ed-actions">
+				<button type="submit" form="draft-form" class="pc-btn" data-action="tpl.save" disabled?={ v.Stale }>{ T(ctx, "templates.save") }</button>
+				<button type="button" class="pc-btn" data-action="tpl.validate" hx-post={ actionHref(v.T.ID, "/draft/validate") } hx-include="#draft-form" hx-target="#ed-side" hx-swap="innerHTML" data-reveal disabled?={ v.Stale }>{ T(ctx, "templates.validate") }</button>
+				if len(v.Servers) > 0 {
+					<select name="server" form="draft-form" class="pc-inp pc-sm" aria-label={ T(ctx, "templates.preview.for") }>
+						<option value="">{ T(ctx, "templates.preview.sample_server") }</option>
+						for _, sv := range v.Servers {
+							<option value={ i64(sv.ID) }>{ sv.Name }</option>
+						}
+					</select>
+				}
+				<button type="button" class="pc-btn" data-action="tpl.preview" hx-post={ actionHref(v.T.ID, "/draft/preview") } hx-include="#draft-form" hx-target="#ed-side" hx-swap="innerHTML">{ T(ctx, "templates.preview") }</button>
+				<button type="submit" form="draft-form" formaction={ actionHref(v.T.ID, "/draft") } name="next" value="publish" class="pc-btn pc-pri" data-action="tpl.publish" disabled?={ v.Stale }>{ T(ctx, "templates.publish_n", A{"n": v.T.Latest + 1}) }</button>
+				@actBtns(act("tpl.handoff", "agent.handoff", "GET", actionHref(v.T.ID, "/agent")), ui.Action{ID: "tpl.discard", Label: "templates.discard", Method: "POST", Href: actionHref(v.T.ID, "/draft/discard"), Kind: ui.Danger, Key: "x", Confirm: confirm2(T(ctx, "templates.discard.title"), T(ctx, "templates.discard.body"), T(ctx, "templates.discard.lose_all"))})
+			</div>
+		</div>
+		@ui.OptAlert("pine", "status", pick(v.Saved, T(ctx, "templates.saved.draft"), ""))
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+			if !v.Stale {
+				@ui.DraftPoller(actionHref(v.T.ID, "/draft/revision"))
+			}
+		}
+		@ui.OptAlert("love", "alert", v.Error)
+		if v.Stale {
+			@ui.BandText("gold", T(ctx, "templates.stale.title"), T(ctx, "templates.stale.body")) {
+				<span class="flex1"></span><button type="button" class="pc-btn pc-sm" data-copy-draft>{ T(ctx, "templates.stale.copy") }</button><a href={ templ.SafeURL(actionHref(v.T.ID, "/edit")) } class="pc-btn pc-sm" data-action="tpl.reload">{ T(ctx, "templates.stale.reload") }</a>
+			}
+		}
+		<div id="ed-msg" class="ed-msg" role="status"></div>
+		<form id="draft-form" class="ed code-fill" method="post" action={ templ.SafeURL(actionHref(v.T.ID, "/draft")) } data-ed data-dirty-msg={ T(ctx, "templates.unsaved") } data-t-add={ T(ctx, "templates.file.add") } data-t-rename={ T(ctx, "templates.file.rename") } data-t-exists={ T(ctx, "templates.file.exists") } data-t-invalid={ T(ctx, "templates.err.bad_path") } data-t-copied={ T(ctx, "ui.copied") } data-t-nofile={ T(ctx, "templates.file.none") } data-t-line={ T(ctx, "templates.editor.line") } data-t-issues={ T(ctx, "templates.editor.issues") } data-t-binary={ T(ctx, "templates.file.binary_short") } data-t-delete-confirm={ T(ctx, "templates.file.delete_confirm") }>
+			@ui.CSRFInput()<input type="hidden" name="revision" id="ed-revision" value={ itoa(v.Revision) }/><input type="hidden" name="active" id="ed-active" value={ v.Active }/><input type="hidden" name="dir" id="ed-dir" value=""/>
+			<div class="ed-left">
+				<div class="ed-head"><span class="pc-label">{ T(ctx, "templates.files") }</span><span class="flex1"></span><button type="button" class="pc-seg ed-add" data-ed-add aria-label={ T(ctx, "templates.file.add") }>+</button></div>
+				@editorFiles(v)
+				<div class="ed-tools"><button type="button" class="pc-btn pc-sm" data-ed-rename>{ T(ctx, "templates.file.rename") }</button><button type="button" class="pc-btn pc-sm" data-ed-delete>{ T(ctx, "templates.file.delete") }</button></div>
+				<div class="ed-tools"><label class="pc-btn pc-sm" for="ed-upload">{ T(ctx, "templates.file.upload") }</label><a href={ templ.SafeURL("/templates/import?into=" + i64(v.T.ID)) } class="pc-btn pc-sm" data-action="tpl.import_into">{ T(ctx, "templates.import") }</a></div>
+			</div>
+			<div class="ed-main">
+				<div class="ed-file"><span class="bold" id="ed-name">{ v.Active }</span><span class="subtle sm" id="ed-lang"></span><span class="flex1"></span>@ui.CodeTools()</div>
+				<div id="ed-host" class="ed-host"></div><div class="ed-status"><span id="ed-pos"></span><span class="flex1"></span><span id="ed-issues"></span></div>
+			</div>
+			<aside class="ed-side" id="ed-side" aria-live="polite" tabindex="-1">@edSideHead("templates.side.title")<p class="ed-hint subtle">{ T(ctx, "templates.side.hint") }</p></aside>
+		</form>
+		<input type="file" id="ed-upload" name="upload" class="sr" form="draft-form" hx-post={ actionHref(v.T.ID, "/draft/upload") } hx-trigger="change" hx-encoding="multipart/form-data" hx-include="#draft-form" hx-target="#ed-files" hx-swap="outerHTML"/>
+		<dialog id="ed-name-dlg" class="pc-dialog" aria-labelledby="ed-name-dlg-h"><form method="dialog" id="ed-name-form"><div class="dlg-title"><h2 id="ed-name-dlg-h"></h2><button type="button" class="pc-seg pc-close" data-dialog-close aria-label={ T(ctx, "ui.close") }>×</button></div><div class="dlg-body"><input id="ed-name-input" class="pc-inp" autocomplete="off" spellcheck="false" aria-label={ T(ctx, "templates.file.path") }/><p class="err hidden" id="ed-name-err" role="alert"></p><p class="help">{ T(ctx, "templates.file.path_help") }</p></div><div class="dlg-foot"><button type="submit" class="pc-btn pc-pri" value="ok">{ T(ctx, "ui.save") }</button><button type="button" class="pc-btn pc-ghost" data-dialog-close>{ T(ctx, "ui.cancel") }</button></div></form></dialog>
+	}
+}
+
+templ editorFiles(v editorView) {
+	<div id="ed-files" class="ed-files" data-active={ v.Active }>
+		<nav id="ed-tree" class="ed-tree" aria-label={ T(ctx, "templates.files") }>
+			for _, r := range v.Rows {
+				if r.Dir {
+					<div class={ "ed-row", "ed-dir", depthClass(r.Depth) } data-dir={ r.Path }>{ r.Name }</div>
+				} else {
+					<a href={ templ.SafeURL(actionHref(v.T.ID, "/edit?file="+url.QueryEscape(r.Path))) } class={ "ed-row", "ed-file-row", "pc-row", depthClass(r.Depth) } data-path={ r.Path } aria-current?={ r.Path == v.Active }><span class="ed-name">{ r.Name }</span><span class="ed-count sm"></span></a>
+				}
+			}
+		</nav>
+		<div id="ed-sources" class="ed-sources">
+			for _, f := range v.EdFiles {
+				if f.Binary {
+					<input type="hidden" name={ "bin[" + f.Path + "]" } value={ f.B64 } data-ed-bin data-size={ itoa(f.Size) }/>
+				} else {
+					<textarea name={ "file[" + f.Path + "]" } class="ed-src" data-ed-src spellcheck="false" tabindex="-1" aria-label={ f.Path }>{ "\n" + f.Text }</textarea>
+				}
+			}
+		</div>
+	</div>
+}
+
+templ editorFilesResponse(v editorView) {
+	@editorFiles(v)<div id="ed-msg" class="ed-msg" role="status" hx-swap-oob="true">@ui.OptAlert("love", "alert", v.Message)</div>
+}
+
+templ findingRow(f finding.Finding, interactive bool) {
+	<div class="ed-find pc-row" if interactive { data-finding data-path={ f.Path } data-line={ itoa(f.Line) } data-sev={ string(f.Severity) } data-msg={ f.Message } }>
+		<span class={ "st", sevClass(string(f.Severity)) } aria-hidden="true"></span>
+		<div class="col">
+			if interactive {
+				<a href={ templ.SafeURL("#") } class="bold" data-ed-goto>{ pick(f.Path == "", T(ctx, "templates.finding.global"), findingWhere(f.Path, f.Line)) }</a>
+			} else {
+				<span class="bold">{ findingWhere(f.Path, f.Line) }</span>
+			}
+			<span class="sm subtle">{ f.Message }</span>
+		</div>
+	</div>
+}
+
+templ reportFragment(r finding.Report, rev int) {
+	{{ errs, warns := len(r.Errors()), len(r.Warnings()) }}
+	@edSideHead("templates.validation")
+	<div class="ed-counts">
+		@optSpan("love", pick(errs > 0, TN(ctx, "templates.errors", int64(errs)), ""))@optSpan("gold", pick(warns > 0, TN(ctx, "templates.warnings", int64(warns)), ""))
+		if errs == 0 && warns == 0 {
+			<span class="subtle">@ui.Status("ok", T(ctx, "templates.validation.clean"))</span>
+		}
+	</div>
+	<div class="ed-report" id="ed-report">
+		for _, f := range r.Findings {
+			@findingRow(f, true)
+		}
+	</div>
+	<div class="ed-foot sm subtle"><p>{ T(ctx, "templates.validation.note") }</p>@optP("k", pick(errs > 0, T(ctx, "templates.validation.fix"), ""))</div>
+	<input type="hidden" name="revision" id="ed-revision" value={ itoa(rev) } hx-swap-oob="true"/>
+}
+
+templ messageFragment(text string) {
+	@edSideHead("templates.side.title")<p class="ed-hint love" role="alert">{ text }</p>
+}
+
+templ staleFragment() {
+	@edSideHead("templates.side.title")
+	<div class="ed-hint"><p class="gold bold">{ T(ctx, "templates.stale.title") }</p><p class="subtle">{ T(ctx, "templates.stale.body") }</p><div class="btns"><button type="button" class="pc-btn pc-sm" data-copy-draft>{ T(ctx, "templates.stale.copy") }</button><a href="" class="pc-btn pc-sm" data-ed-reload>{ T(ctx, "templates.stale.reload") }</a></div></div>
+}
+
+templ previewFragment(tplID int64, pv templates.Preview, forReal, reveal bool) {
+	@edSideHead("templates.preview.title")
+	<p class="ed-hint sm subtle">{ pick(pv.Server.Name == "", T(ctx, "templates.preview.failed"), T(ctx, pick(!forReal, "templates.preview.sample", pick(reveal, "templates.preview.real_revealed", "templates.preview.real")), A{"name": pv.Server.Name, "ip": pv.Server.IP})) }</p>
+	if pv.Server.Name != "" && forReal && !reveal {
+		<div class="ed-hint"><button type="button" class="pc-btn pc-sm" hx-post={ actionHref(tplID, "/draft/preview") } hx-include="#draft-form" hx-vals='{"reveal":"1"}' hx-target="#ed-side" hx-swap="innerHTML">{ T(ctx, "templates.preview.reveal") }</button></div>
+	}
+	if len(pv.Findings) > 0 {
+		<div class="ed-report">
+			for _, f := range pv.Findings {
+				@findingRow(f, false)
+			}
+		</div>
+	}
+	for i, f := range pv.Files {
+		<div class="pv-file">
+			<div class="pc-title"><h2>{ f.Path }</h2><span class="note">{ strconv.FormatUint(uint64(f.Mode.Perm()), 8) }</span></div>
+			if isBinary(f.Content) {
+				<p class="ed-hint subtle">{ T(ctx, "templates.file.binary_short") }</p>
+			} else {
+				@ui.Code("pv-"+itoa(i), ui.Highlight(f.Path, f.Content))
+			}
+		</div>
+	}
+}
+
+templ publishPage(s ui.Shell, info templates.Info, rep finding.Report, rev int, notes string, stale bool) {
+	{{ num, warns := info.Latest+1, len(rep.Warnings()) }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: tplCrumbs(ctx, info.ID, info.Name, T(ctx, "templates.publish.crumb")), Title: T(ctx, "templates.publish.title", A{"n": num}), Note: info.Name + " · " + T(ctx, "templates.publish.sub")})
+		if stale {
+			@ui.BandText("gold", T(ctx, "templates.stale.title"), T(ctx, "templates.publish.stale")) {
+				<span class="flex1"></span><a href={ templ.SafeURL(actionHref(info.ID, "/edit")) } class="pc-btn pc-sm">{ T(ctx, "templates.open_editor") }</a>
+			}
+		} else {
+			@ui.PostForm(actionHref(info.ID, "/publish"), "pub") {
+				<input type="hidden" name="revision" value={ itoa(rev) }/>
+				if warns > 0 {
+					<input type="hidden" name="confirm_warnings" value="1"/>
+				}
+				@ui.Alert(pick(!rep.OK(), "love", pick(warns > 0, "gold", "pine")), pick(!rep.OK(), "alert", "status")) {
+					<span class={ templ.KV("bold", !rep.OK() || warns > 0) }>{ pick(!rep.OK(), TN(ctx, "templates.errors", int64(len(rep.Errors()))), pick(warns > 0, T(ctx, "templates.publish.passed_with", A{"n": warns}), T(ctx, "templates.publish.passed"))) }</span>@optSpan("", pick(!rep.OK(), T(ctx, "templates.publish.has_errors"), pick(warns > 0, T(ctx, "templates.publish.confirm_note"), "")))
+				}
+				if len(rep.Findings) > 0 {
+					<ul class="warnlist pub-list">
+						for _, f := range rep.Findings {
+							<li><span class={ "st", sevClass(string(f.Severity)) } aria-hidden="true"></span><span class="bold">{ findingWhere(f.Path, f.Line) }</span><span class="subtle">{ f.Message }</span></li>
+						}
+					</ul>
+				}
+				@ui.TextareaField(ui.FieldView{ID: "pub-notes", Name: "notes", Label: T(ctx, "templates.publish.notes"), Value: notes, Placeholder: T(ctx, "templates.publish.notes_ph"), Class: "pc-ta"}, 3)
+				<div>
+					<div class="lbl">{ T(ctx, "templates.publish.happens") }</div>
+					<ul class="dlg-list pub-happens">
+						<li>{ T(ctx, "templates.publish.h1", A{"n": num}) }</li>
+						if info.DefaultVersion > 0 && info.DefaultVersion != num {
+							<li>{ T(ctx, "templates.publish.h2", A{"d": info.DefaultVersion, "n": num}) }</li>
+						}
+						<li>{ pick(info.Servers == 0, T(ctx, "templates.publish.h3_none"), T(ctx, "templates.publish.h3", A{"n": info.Servers})) }</li>
+					</ul>
+				</div>
+				<div class="form-actions"><button type="submit" class="pc-btn pc-pri" autofocus?={ rep.OK() } disabled?={ !rep.OK() }>{ pick(rep.OK() && warns > 0, T(ctx, "templates.publish.with_warnings", A{"n": num, "w": warns}), T(ctx, "templates.publish_go", A{"n": num})) }</button>@optLink(pick(!rep.OK(), actionHref(info.ID, "/edit"), ""), "pc-btn", T(ctx, "templates.open_editor"))@ui.CancelLink(actionHref(info.ID, "/edit"))</div>
+			}
+		}
+	}
+}
+
+templ tplAgentFormPage(s ui.Shell, form ui.AgentFormView, c agentCtxView) {
+	@ui.AgentFormPage(s, form) {
+		@ui.CheckField("report", T(ctx, "agent.ctx.report"), T(ctx, "agent.ctx.report.note"), c.Report)
+		<div class="field">
+			<label for="ag-job">{ T(ctx, "agent.ctx.job") }</label>
+			<select id="ag-job" name="job" class="pc-inp">
+				<option value="">{ T(ctx, "agent.ctx.job.none") }</option>
+				for _, j := range c.Failed {
+					<option value={ i64(j.ID) } selected?={ c.Job == j.ID }>{ T(ctx, "agent.ctx.job.item", A{"server": j.ServerName, "id": j.ID, "step": j.Step}) }</option>
+				}
+			</select>
+			<p class="help">{ T(ctx, "agent.ctx.job.help") }</p>
+		</div>
+		for _, sv := range c.Servers {
+			<label class="check"><input type="checkbox" name="server" value={ i64(sv.ID) } checked?={ c.Picked[sv.ID] }/> { T(ctx, "agent.ctx.preview", A{"name": sv.Name}) } <span class="subtle sm">· { T(ctx, "agent.ctx.preview.note") }</span></label>
+		}
+		@ui.CheckField("diff", T(ctx, "agent.ctx.diff"), T(ctx, "agent.ctx.diff.note"), c.Diff)<p class="help">{ T(ctx, "agent.ctx.always") }</p>
 	}
 }

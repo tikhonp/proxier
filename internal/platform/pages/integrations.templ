@@ -1,0 +1,255 @@
+package pages
+
+import (
+	"github.com/tikhonp/proxier/internal/platform/bot"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/tailnet"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ roRow(labelKey, val string) {
+	<div class="ro"><span class="lbl">{ i18n.T(ctx, labelKey) }</span><span class="v">{ val }</span></div>
+}
+
+templ integrationsPage(s ui.Shell, pages []ui.SettingsPage, rows []ui.IntegrationRow) {
+	@setPage(s, pages, "integrations", i18n.T(ctx, "settings.integrations"), i18n.T(ctx, "settings.integrations.note")) {
+		for _, r := range rows {
+			<a class="row int" href={ templ.SafeURL(r.Href) } data-row={ r.Name } data-href={ r.Href }>
+				<span class="caret" aria-hidden="true">›</span>
+				<span class="bold">{ r.Name }</span>
+				<span class="muted int-state">@ui.Status(pick(r.On, "ok", "unknown"), r.State)@optSpan("pc-btn pc-sm", pick(r.SetUp && !r.On, i18n.T(ctx, "integrations.set_up"), ""))</span>
+			</a>
+		}
+	}
+}
+
+templ telegramPage(s ui.Shell, pages []ui.SettingsPage, bot telegramBot) {
+	@setPage(s, pages, "integrations", "Telegram", i18n.T(ctx, "telegram.note")) {
+		@ui.SavedAlert(bot.Saved, i18n.T(ctx, "telegram.saved.token"))
+		@ui.PostForm("/settings/integrations/telegram/token", "form") {
+			@ui.TextField(ui.FieldView{ID: "tg-token", Name: "token", Type: "password", Label: i18n.T(ctx, "telegram.token"), Autocomplete: "off", Err: bot.TokenErr,
+				Help: pick(bot.TokenSet, i18n.T(ctx, "telegram.token.set", i18n.Args{"bot": "@" + bot.Username}), i18n.T(ctx, "telegram.token.help"))})
+			@ui.FormActions(i18n.T(ctx, "telegram.token.save"), "", "", ui.Primary)
+		}
+		<p class="foot subtle">{ i18n.T(ctx, "telegram.chats_are_members") } <a href="/settings/notifications">{ i18n.T(ctx, "telegram.your_chat") }</a></p>
+	}
+}
+
+templ tailnetPage(s ui.Shell, pages []ui.SettingsPage, st tailnet.Status, saved bool, errMsg string) {
+	@setPage(s, pages, "integrations", "Tailnet", i18n.T(ctx, "tailnet.note")) {
+		@ui.SavedAlert(saved, i18n.T(ctx, "tailnet.reauth.done"))
+		<div class="form">
+			<div class="ro"><span class="lbl">{ i18n.T(ctx, "tailnet.state") }</span><span class="v">@ui.Status(tailnetStatusKind(st.State), i18n.T(ctx, "tailnet.state."+string(st.State)))</span></div>
+			@ui.OptAlert("gold", "alert", st.Err)
+			@roRow("tailnet.name", st.Name)
+			if st.IP.IsValid() {
+				@roRow("tailnet.ip", st.IP.String())
+			}
+			if !st.KeyExpiry.IsZero() {
+				<div class="ro"><span class="lbl">{ i18n.T(ctx, "tailnet.expiry") }</span><span class="v">{ i18n.From(ctx).Time(st.KeyExpiry) }<span class="muted"> · @ui.Time(st.KeyExpiry)</span></span></div>
+			}
+			@roRow("tailnet.control", st.ControlURL)
+		</div>
+		@ui.PostForm("/settings/integrations/tailnet/reauth", "form") {
+			@ui.TextField(ui.FieldView{ID: "ts-authkey", Name: "authkey", Type: "password", Label: i18n.T(ctx, "tailnet.authkey"), Autocomplete: "off", Help: i18n.T(ctx, "tailnet.authkey.help"), Err: errMsg})
+			@ui.FormActions(i18n.T(ctx, "tailnet.reauth"), "", "", ui.Primary)
+		}
+	}
+}
+
+templ notificationsPage(s ui.Shell, pages []ui.SettingsPage, v notificationsView) {
+	@setPage(s, pages, "notifications", i18n.T(ctx, "settings.notifications"), i18n.T(ctx, "settings.notifications.note")) {
+		@chatForms(v.Chat)
+		for _, g := range v.Groups {
+			<details class="rules" open aria-label={ tr(ctx, "notifications.module."+g.Module, g.Module) }>
+				<summary class="pc-title">
+					<h2>{ tr(ctx, "notifications.module."+g.Module, g.Module) }</h2>
+					<span class="sm subtle">{ i18n.N(ctx, "notifications.group_count", int64(len(g.Rules))) + pick(g.Changed > 0, " · "+i18n.N(ctx, "notifications.group_changed", int64(g.Changed)), "") }</span>
+				</summary>
+				for _, r := range g.Rules {
+					<form method="post" action={ "/settings/notifications/" + r.Type.Name } class="row rule" id={ "rule-" + r.Type.Name } data-row={ r.Type.Name }>
+						@ui.CSRFInput()
+						<input type="hidden" name="enabled" value={ pick(!r.Enabled, "1", "0") }/>
+						if v.OnlyChange {
+							<input type="hidden" name="show" value="changed"/>
+						}
+						<span class="caret" aria-hidden="true">›</span>
+						<button type="submit" role="switch" class="pc-sw" aria-checked={ ui.BoolStr(r.Enabled) } aria-label={ r.Type.Name } data-key=" " data-row-only="1"></button>
+						<span class="bold cut" title={ r.Type.Name }>{ r.Type.Name }</span>
+						<span class="subtle">{ r.Type.Description }</span>
+						<span class={ "sm", templ.KV("changed", r.Enabled != r.Default), templ.KV("muted", r.Enabled == r.Default) }>{ i18n.T(ctx, pick(r.Default, "notifications.default_on", "notifications.default_off")) + pick(r.Enabled != r.Default, " · "+i18n.T(ctx, "notifications.changed"), "") }</span>
+					</form>
+				}
+			</details>
+		}
+		<p class="rules-foot subtle">
+			if v.OnlyChange {
+				{ i18n.T(ctx, "notifications.showing_changed") } · <a href="/settings/notifications">{ i18n.T(ctx, "notifications.all") }</a>
+			} else {
+				{ i18n.N(ctx, "notifications.showing_all", int64(v.Total)) } · <a href="/settings/notifications?show=changed">{ i18n.T(ctx, "notifications.only_changed") }</a>
+			}
+		</p>
+	}
+}
+
+templ chatForms(v chatView) {
+	@ui.SavedAlert(v.Saved, i18n.T(ctx, "telegram.saved.chat"))
+	if v.Bot == "" {
+		<div class="form">
+			@ui.Alert("gold", "status") {
+				{ i18n.T(ctx, "telegram.no_bot") }
+				if v.MaySetUpBot {
+					{ " " }<a href="/settings/integrations/telegram">{ i18n.T(ctx, "dash.configure_telegram") }</a>
+				}
+			}
+		</div>
+	}
+	<div class="form">
+		<div class="ro">
+			<span class="lbl">{ i18n.T(ctx, "telegram.chat") }</span>
+			if v.ID != "" {
+				<span class="v">{ v.Label() } <span class="muted">· { v.ID }</span></span>
+			} else {
+				<span class="v muted">{ i18n.T(ctx, "telegram.chat.none") }</span>
+			}
+		</div>
+		if v.Bot != "" {
+			<div class="form-actions"><button type="button" class="pc-btn" data-action="telegram.detect" hx-post="/settings/notifications/telegram/detect" hx-target="#detected" hx-swap="innerHTML">{ i18n.T(ctx, "telegram.detect") }</button></div>
+			<div id="detected" aria-live="polite"></div>
+		}
+	</div>
+	@ui.PostForm("/settings/notifications/telegram/chat", "form") {
+		@ui.TextField(ui.FieldView{ID: "tg-chat", Name: "chat_id", Label: i18n.T(ctx, "telegram.chat.type"), Value: v.ID, Autocomplete: "off", Help: i18n.T(ctx, "telegram.chat.type.help"), Err: v.Err})
+		@ui.FormActions(i18n.T(ctx, "telegram.chat.save"), "", "", ui.Ordinary)
+	}
+	<div class="form">
+		<div class="form-actions"><button type="button" class="pc-btn" data-action="telegram.test" hx-post="/settings/notifications/telegram/test" hx-target="#test-result" hx-swap="innerHTML" disabled?={ v.Bot == "" || v.ID == "" }>{ i18n.T(ctx, "telegram.test") }</button></div>
+		<div id="test-result" aria-live="polite"></div>
+	</div>
+}
+
+templ detectFragment(chats []bot.Chat, username, errMsg string) {
+	if errMsg != "" {
+		@ui.OptAlert("gold", "alert", errMsg)
+	} else if len(chats) == 0 {
+		@ui.OptAlert("", "status", i18n.T(ctx, "telegram.detect.none", i18n.Args{"bot": "@" + username}))
+	} else {
+		for _, ch := range chats {
+			@ui.PostForm("/settings/notifications/telegram/chat", "row chat") {
+				<input type="hidden" name="chat_id" value={ i64(ch.ID) }/><input type="hidden" name="chat_title" value={ ch.Title }/>
+				<span class="bold">{ ch.Title }</span>
+				<span class="muted">{ ch.Type } · { i64(ch.ID) }</span>
+				<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "telegram.chat.use") }</button>
+			}
+		}
+	}
+}
+
+templ testFragment(ok bool, errMsg string) {
+	@ui.OptAlert(pick(ok, "pine", "love"), pick(ok, "status", "alert"), pick(ok, i18n.T(ctx, "telegram.test.sent"), errMsg))
+}
+
+templ sshPage(s ui.Shell, pages []ui.SettingsPage, v sshView) {
+	@setPage(s, pages, "ssh", i18n.T(ctx, "settings.ssh"), i18n.T(ctx, "settings.ssh.note")) {
+		@ui.SavedAlert(v.Saved != "", tr(ctx, "ssh.saved."+v.Saved, ""))
+		<section class="set-section" aria-labelledby="ssh-key-h">
+			@titleRow("ssh-key-h", i18n.T(ctx, "ssh.key"), "") {
+				@ui.ActionButton(ui.Action{ID: "ssh.regenerate", Label: "ssh.regenerate", Method: "POST", Href: "/settings/ssh/regenerate", Kind: ui.Danger, Small: true,
+					Confirm: cfm(3, i18n.T(ctx, "ssh.regenerate.title"), i18n.T(ctx, "ssh.regenerate.body"), "regenerate",
+						i18n.T(ctx, "ssh.regenerate.c1"), i18n.T(ctx, "ssh.regenerate.c2", i18n.Args{"hosts": i18n.N(ctx, "ssh.hosts_count", int64(len(v.Hosts)))}))})
+			}
+			<div class="form">
+				<div class="ro"><span class="lbl">{ i18n.T(ctx, "ssh.key.public") }</span><code class="keybox" id="ssh-public-key">{ v.Line }</code></div>
+				<div class="form-actions">
+					<button type="button" class="pc-btn pc-sm" data-action="ssh.copy" data-copy={ v.Line }>{ i18n.T(ctx, "ssh.copy") }</button>
+					<span class="muted fp-line">{ i18n.T(ctx, "ssh.fingerprint") } <span class="subtle">{ v.Fingerprint }</span></span>
+				</div>
+				<div class="help">{ i18n.T(ctx, "ssh.key.help") }</div>
+			</div>
+		</section>
+		@setSection("ssh-personal-h", i18n.T(ctx, "ssh.personal"), "") {
+			@ui.PostForm("/settings/ssh/personal-keys", "form") {
+				<div class="field">
+					<label for="ssh-keys" class="lbl">
+						<span class={ templ.KV("changed", v.KeysChanged) }>{ i18n.T(ctx, "ssh.personal.label") }</span>
+						if v.KeysChanged {
+							<span class="changed" title={ i18n.T(ctx, "ui.changed_hint") }>●</span>
+						}
+					</label>
+					<textarea id="ssh-keys" name="keys" class="pc-inp pc-ta" rows="5" spellcheck="false" autocomplete="off" aria-invalid?={ v.KeysErr != "" }>{ v.Keys }</textarea>
+					if v.KeysErr != "" {
+						@ui.FieldErr(v.KeysErr)
+					} else {
+						<div class="help">{ i18n.T(ctx, "ssh.personal.help") }</div>
+					}
+				</div>
+				@ui.FormActions(i18n.T(ctx, "ui.save"), "", "", ui.Primary)
+			}
+		}
+		<section class="set-section" id="hosts" aria-labelledby="ssh-hosts-h">
+			<div class="pc-title"><h2 id="ssh-hosts-h">{ i18n.T(ctx, "ssh.hosts") }</h2><span class="note">{ i18n.N(ctx, "ssh.hosts_count", int64(len(v.Hosts))) }</span></div>
+			if len(v.Hosts) == 0 {
+				@ui.EmptyState(i18n.T(ctx, "ssh.hosts.none"), i18n.T(ctx, "ssh.hosts.none_next"))
+			}
+			for _, k := range v.Hosts {
+				if k.PendingFingerprint != "" {
+					@ui.Band("gold") {
+						<div class="host-change">
+							<div class="bold">{ i18n.T(ctx, "ssh.changed", i18n.Args{"address": k.Address}) }</div>
+							<div class="subtle">{ i18n.T(ctx, "ssh.changed.help") }</div>
+							<div class="fp"><span class="subtle">{ i18n.T(ctx, "ssh.changed.old") }</span> <code>{ k.Fingerprint }</code></div>
+							<div class="fp"><span class="subtle">{ i18n.T(ctx, "ssh.changed.new") }</span> <code>{ k.PendingFingerprint }</code></div>
+						</div>
+						<span class="flex1"></span>
+						@ui.ActionButton(ui.Action{ID: "ssh.accept." + i64(k.ID), Label: "ssh.accept", Method: "POST", Href: "/settings/ssh/hosts/" + i64(k.ID) + "/accept", Kind: ui.Primary, Small: true,
+							Confirm: cfm(2, i18n.T(ctx, "ssh.accept.title", i18n.Args{"address": k.Address}), i18n.T(ctx, "ssh.accept.body"), "",
+								i18n.T(ctx, "ssh.changed.old")+" "+k.Fingerprint, i18n.T(ctx, "ssh.changed.new")+" "+k.PendingFingerprint)})
+					}
+				}
+				<div class="row host" data-row={ i64(k.ID) }>
+					<span class="caret" aria-hidden="true">›</span>
+					<span class="cut" title={ k.Address }><span class="bold">{ k.Address }</span>@optSpan("subtle", pick(k.Subject != "", " · "+k.Subject, ""))</span>
+					<span class="subtle fp-cell">{ k.KeyType } <code>{ k.Fingerprint }</code></span>
+					<span class="subtle">{ i18n.T(ctx, "ssh.first_seen") + " " }@ui.Time(k.FirstSeenAt.Time)</span>
+					<span class="subtle">
+						{ i18n.T(ctx, "ssh.last_used") }
+						if k.LastUsedAt.IsZero() {
+							{ i18n.T(ctx, "ssh.never") }
+						} else {
+							@ui.Time(k.LastUsedAt.Time)
+						}
+					</span>
+					@ui.ActionButton(ui.Action{ID: "ssh.forget." + i64(k.ID), Label: "ssh.forget", Method: "POST", Href: "/settings/ssh/hosts/" + i64(k.ID) + "/forget", Small: true, Kind: ui.Danger, Key: "x", RowOnly: true,
+						Confirm: cfm(2, i18n.T(ctx, "ssh.forget.title", i18n.Args{"address": k.Address}), i18n.T(ctx, "ssh.forget.body"), "")})
+				</div>
+			}
+		</section>
+	}
+}
+
+templ backupsPage(s ui.Shell, pages []ui.SettingsPage, v backupsView) {
+	@setPage(s, pages, "backups", i18n.T(ctx, "settings.backups"), i18n.T(ctx, "settings.backups.note")) {
+		@ui.SavedAlert(v.Saved, i18n.T(ctx, "ui.saved"))
+		@ui.SettingsForm(v.Section, v.Values, v.Errs, "/settings/backups")
+		<section class="set-section" aria-labelledby="bk-h">
+			@titleRow("bk-h", i18n.T(ctx, "backups.files"), i18n.N(ctx, "backups.count", int64(len(v.List)))) {
+				@ui.ActionButton(ui.Action{ID: "backups.run", Label: "backups.run", Method: "POST", Href: "/settings/backups/run", Small: true, Kind: ui.Primary})
+				if len(v.List) > 0 {
+					@ui.ActionButton(ui.Action{ID: "backups.download", Label: "backups.download", Method: "GET", Href: "/settings/backups/latest", Small: true})
+				}
+			}
+			if len(v.List) == 0 {
+				@ui.EmptyState(i18n.T(ctx, "backups.none"), i18n.T(ctx, "backups.none_next"))
+			}
+			for _, b := range v.List {
+				<div class="row bk" data-row={ b.Name }>
+					<span class="caret" aria-hidden="true">›</span>
+					<span class="bold">{ b.Name }</span>
+					<span class="subtle">{ backupSize(b.Size) }</span>
+					<span class="subtle">@ui.Time(b.ModTime)</span>
+				</div>
+			}
+			<div class="form"><div class="help">{ i18n.T(ctx, "backups.restore_help") }</div></div>
+		</section>
+	}
+}

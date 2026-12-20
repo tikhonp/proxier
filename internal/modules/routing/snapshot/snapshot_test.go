@@ -5,42 +5,24 @@ import (
 	"testing"
 )
 
-func TestCanonicalSetAndHash(t *testing.T) {
+func TestSnapshotAndCompare(t *testing.T) {
+	chk := func(ok bool, f string, a ...any) {
+		if t.Helper(); !ok {
+			t.Fatalf(f, a...)
+		}
+	}
 	s := New([]string{"b.com", "a.com", "b.com"}, []string{"a.com", "x.a.com", "c.com", "c.com"}, nil)
-	if !slices.Equal(s.Suffix, []string{"a.com", "b.com"}) || !slices.Equal(s.Exact, []string{"c.com", "x.a.com"}) || s.Count() != 4 {
-		t.Fatalf("%+v", s)
-	}
-	if !s.Has("a.com", false) || s.Has("a.com", true) || !s.Has("x.a.com", true) {
-		t.Error("Has")
-	}
+	chk(slices.Equal(s.Suffix, []string{"a.com", "b.com"}) && slices.Equal(s.Exact, []string{"c.com", "x.a.com"}) && s.Count() == 4, "%+v", s)
+	chk(s.Has("a.com", false) && !s.Has("a.com", true) && s.Has("x.a.com", true), "Has")
 	same := New([]string{"a.com", "b.com"}, []string{"x.a.com", "c.com"}, []Skipped{{Entry: "regexp:x", Reason: "services.skip.unsupported"}})
-	if s.Hash() != same.Hash() {
-		t.Error("the same names in another order hash differently")
-	}
 	moved := New([]string{"a.com", "b.com", "c.com"}, []string{"x.a.com"}, nil)
-	if moved.Hash() == s.Hash() {
-		t.Error("a name changing form keeps the hash")
-	}
-	if New(nil, nil, nil).Hash() == s.Hash() {
-		t.Error("empty hashes like a full set")
-	}
-	if got := Decode(Encode(s.Suffix)); !slices.Equal(got, s.Suffix) || Decode("") != nil {
-		t.Errorf("round trip: %v", got)
-	}
-}
+	chk(s.Hash() == same.Hash() && moved.Hash() != s.Hash() && New(nil, nil, nil).Hash() != s.Hash(), "hash invariants")
+	chk(slices.Equal(Decode(Encode(s.Suffix)), s.Suffix) && Decode("") == nil, "encode/decode")
 
-func TestCompare(t *testing.T) {
 	old := New([]string{"a.com", "b.com", "c.com"}, []string{"x.com"}, nil)
-	new := New([]string{"b.com", "c.com", "d.com", "x.com"}, []string{"y.com"}, nil)
-	d := Compare(old, new)
-	if !slices.Equal(d.AddedSuffix, []string{"d.com", "x.com"}) || !slices.Equal(d.RemovedSuffix, []string{"a.com"}) ||
-		!slices.Equal(d.AddedExact, []string{"y.com"}) || !slices.Equal(d.RemovedExact, []string{"x.com"}) {
-		t.Fatalf("%+v", d)
-	}
-	if d.Added() != 3 || d.Removed() != 2 {
-		t.Errorf("counts %d %d", d.Added(), d.Removed())
-	}
-	if d := Compare(Set{}, old); d.Added() != 4 || d.Removed() != 0 {
-		t.Errorf("against nothing: %+v", d)
-	}
+	d := Compare(old, New([]string{"b.com", "c.com", "d.com", "x.com"}, []string{"y.com"}, nil))
+	chk(slices.Equal(d.AddedSuffix, []string{"d.com", "x.com"}) && slices.Equal(d.RemovedSuffix, []string{"a.com"}) &&
+		slices.Equal(d.AddedExact, []string{"y.com"}) && slices.Equal(d.RemovedExact, []string{"x.com"}) && d.Added() == 3 && d.Removed() == 2, "%+v", d)
+	d0 := Compare(Set{}, old)
+	chk(d0.Added() == 4 && d0.Removed() == 0, "against nothing: %+v", d0)
 }

@@ -1,14 +1,14 @@
-// Package lists manages routing lists: the lists, their services in order,
-// the effective view targets get (ownership, ADR 0013), the server-hostname
-// guard and its port for provisioning, and warnings
-// (docs/processes/routing/routing-lists.md).
+// Package lists manages routing lists, their ordered services, effective views (ADR 0013),
+// the server-hostname guard, and list warnings.
 package lists
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,329 +16,332 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/routing/change"
+	"github.com/tikhonp/proxier/internal/modules/routing/domain"
+	"github.com/tikhonp/proxier/internal/modules/routing/own"
+	"github.com/tikhonp/proxier/internal/modules/routing/selector"
 	"github.com/tikhonp/proxier/internal/modules/routing/services"
+	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/modules/servers"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
 )
 
-// What the service refuses, besides store.FieldErrors, *GuardError and
-// *HasTargetsError.
 var (
 	ErrNotFound   = errors.New("lists: no such list")
 	ErrDefault    = errors.New("lists: the default list can't be deleted")
 	ErrStaleOrder = errors.New("lists: the services changed meanwhile")
 	ErrNotMember  = errors.New("lists: the service is not in the list")
 	ErrMoveTo     = errors.New("lists: the targets must move to another list")
+	targetWord    = map[string]string{"router": "router", "shadowrocket": "Shadowrocket"}
 )
 
-// Limits of a list's fields.
 const (
-	MaxName        = 60
-	MaxDescription = 1000
+	MaxName, MaxDescription = 60, 1000
+	refusalsShown           = 5
+	refusalsSince           = 7 * 24 * time.Hour
 )
 
-// GuardError: a save would put a name covering a server's hostname into a
-// list. Nothing was saved.
 type GuardError struct {
 	List, Service, Domain, Server, Hostname string
-	// ListIDs are the lists the save would have broken: one refusal is
-	// recorded for each.
-	ListIDs []int64
+	ListIDs                                 []int64
 }
 
 func (e *GuardError) Error() string {
 	return fmt.Sprintf("lists: %s (%s) in %s would cover %s, the hostname of %s", e.Domain, e.Service, e.List, e.Hostname, e.Server)
 }
 
-// HasTargetsError: routers or Shadowrocket configs follow the list; they
-// must move to another list in the same step.
-type HasTargetsError struct{ Targets []string } // "Home (router)", "iphone (Shadowrocket)"
+type HasTargetsError struct{ Targets []string }
 
 func (e *HasTargetsError) Error() string {
 	return "lists: followed by " + strings.Join(e.Targets, ", ")
 }
 
-// List is a routing list.
 type List struct {
-	ID          int64
-	OwnerID     int64 // a member
-	Name        string
-	Description string
-	Default     bool
-	CreatedAt   time.Time
+	ID, OwnerID       int64
+	Name, Description string
+	Default           bool
+	CreatedAt         time.Time
 }
-
-// Row is a line of the lists page.
+type Target struct {
+	Kind, Name, State string
+	ID, OwnerID       int64
+	LastFetch         time.Time
+}
 type Row struct {
 	List
-	Services int
-	Domains  int // owned names
-	Targets  []Target
-	Warnings int
+	Services, Domains, Warnings int
+	Targets                     []Target
 }
-
-// Membership is a list holding a service, and where.
 type Membership struct {
 	List     List
 	Position int
 }
-
-// Deps are what the service uses.
+type Member struct {
+	Position int
+	Service  services.Item
+	Snapshot services.Snapshot
+	Owned    own.Owned
+}
+type View struct {
+	List    List
+	Members []Member
+	Result  own.Result
+}
+type Warning struct {
+	Kind, Text, Href string
+	At               time.Time
+}
+type membershipRow struct {
+	ListID    int64 `db:"list_id"`
+	OwnerID   int64 `db:"owner_id"`
+	Name      string
+	IsDefault bool `db:"is_default"`
+	Position  int
+}
+type targetRow struct {
+	Target
+	OwnerID   int64   `db:"owner_id"`
+	LastFetch db.Time `db:"last_fetch"`
+}
 type Deps struct {
 	DB        *db.DB
 	Events    *events.Catalog
 	Services  *services.Service
-	Hostnames servers.ServerHostnames // may be nil: nothing to guard
+	Hostnames servers.ServerHostnames
 	Marker    change.Marker
 	Now       func() time.Time
 	Log       *slog.Logger
 }
-
-// Service manages routing lists.
 type Service struct{ d Deps }
 
-// New returns the service.
-func New(d Deps) *Service {
-	if d.Now == nil {
-		d.Now = time.Now
-	}
-	if d.Marker == nil {
-		d.Marker = change.None{}
-	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	return &Service{d: d}
-}
+func New(d Deps) *Service               { store.InitDeps(&d.Now, &d.Log, &d.Marker); return &Service{d: d} }
+func Subject(id int64) events.Subject   { return events.IntSubject("routing_list", id) }
+func WritesAll(scope access.Scope) bool { return scope.Writes(0) }
 
-// Subject is a list's event subject.
-func Subject(id int64) events.Subject {
-	return events.Subject{Type: "routing_list", ID: strconv.FormatInt(id, 10)}
+func (s *Service) rec(w *store.Tx, typ string, sub events.Subject, actor string, p map[string]any) {
+	w.Record(s.d.Events, s.d.Now, typ, sub, actor, p)
 }
-
-func (s *Service) record(ctx context.Context, tx *sqlx.Tx, typ string, subject events.Subject, actor string, payload map[string]any) error {
-	_, err := s.d.Events.Record(ctx, tx, events.Event{Time: db.At(s.d.Now()), Type: typ, Subject: subject, Actor: actor, Payload: payload})
-	return err
-}
-
 func toList(l store.List) List {
 	return List{ID: l.ID, OwnerID: l.OwnerID, Name: l.Name, Description: l.Description, Default: l.IsDefault, CreatedAt: l.CreatedAt.Time}
 }
-
 func getList(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (store.List, error) {
 	l, err := store.GetList(ctx, q, id, scope)
-	if errors.Is(err, store.ErrNotFound) {
-		return l, ErrNotFound
+	return store.NotFound(l, err, ErrNotFound)
+}
+func (s *Service) writeList(ctx context.Context, id int64, scope access.Scope, fn func(w *store.Tx, l store.List)) error {
+	return store.WriteOwned(ctx, s.d.DB, scope, func(q sqlx.QueryerContext) (store.List, int64, error) {
+		l, err := getList(ctx, q, id, scope)
+		return l, l.OwnerID, err
+	}, fn)
+}
+func memberIDs(ctx context.Context, q sqlx.QueryerContext, listID int64) ([]int64, error) {
+	return db.Select[int64](ctx, q, `SELECT service_id FROM routing_list_services WHERE list_id = ? ORDER BY position`, listID)
+}
+func membershipsOf(ctx context.Context, q sqlx.QueryerContext, serviceID int64, scope access.Scope) ([]membershipRow, error) {
+	return db.Select[membershipRow](ctx, q, `SELECT m.list_id, l.owner_id, l.name, l.is_default, m.position FROM routing_list_services m JOIN routing_lists l ON l.id = m.list_id WHERE m.service_id = ? AND ? IN (0, l.owner_id) ORDER BY l.name`, serviceID, scope)
+}
+func listTargets(ctx context.Context, q sqlx.QueryerContext, listID int64) ([]targetRow, error) {
+	return db.Select[targetRow](ctx, q, `SELECT 'router' AS kind, id, owner_id, name, state, NULL AS last_fetch FROM routing_routers WHERE list_id = ?
+		UNION ALL SELECT 'shadowrocket', id, owner_id, name, CASE enabled WHEN 1 THEN 'enabled' ELSE 'disabled' END, last_fetch_at FROM routing_shadowrocket WHERE list_id = ? ORDER BY 1, 4`, listID, listID)
+}
+func setPositions(w *store.Tx, listID int64, serviceIDs []int64) {
+	for i, id := range serviceIDs {
+		w.Exec(`UPDATE routing_list_services SET position = ? WHERE list_id = ? AND service_id = ?`, i+1, listID, id)
 	}
-	return l, err
 }
 
-// toChange loads a list to change it: ErrNotFound outside what scope reads,
-// so IDs don't tell what exists, and Forbidden for one it reads but may not
-// change.
-func toChange(ctx context.Context, q sqlx.QueryerContext, id int64, scope access.Scope) (store.List, error) {
-	l, err := getList(ctx, q, id, scope)
+type memberRow struct {
+	Svc  store.Service  `db:"s"`
+	Snap store.Snapshot `db:"a"`
+}
+
+func prefixCols(alias, cols string, nonNull bool) string {
+	parts := strings.Split(cols, ", ")
+	for i, c := range parts {
+		expr := alias + "." + c
+		if nonNull && c != "skipped" && !strings.HasSuffix(c, "_at") {
+			expr = "coalesce(" + expr + ", 0)"
+		}
+		parts[i] = expr + ` AS "` + alias + "." + c + `"`
+	}
+	return strings.Join(parts, ", ")
+}
+
+var memberQuery = `SELECT ` + prefixCols("s", store.ServiceCols, false) + `, ` + prefixCols("a", store.SnapshotCols, true) +
+	` FROM routing_list_services m JOIN routing_services s ON s.id = m.service_id` +
+	` LEFT JOIN routing_snapshots a ON a.service_id = s.id AND a.status = 'accepted'` +
+	` WHERE m.list_id = ? ORDER BY m.position`
+
+func loadMembers(ctx context.Context, q sqlx.QueryerContext, listID int64) ([]Member, []own.Member, error) {
+	rows, err := db.Select[memberRow](ctx, q, memberQuery, listID)
 	if err != nil {
-		return l, err
+		return nil, nil, err
 	}
-	if !scope.Writes(l.OwnerID) {
-		return l, access.Forbidden(access.Routing)
+	ms, oms := make([]Member, len(rows)), make([]own.Member, len(rows))
+	for i, r := range rows {
+		if r.Snap.ID == 0 {
+			return nil, nil, store.ErrNotFound
+		}
+		it, snap := services.ItemOf(r.Svc), services.FromRow(r.Snap)
+		ms[i], oms[i] = Member{Position: i + 1, Service: it, Snapshot: snap}, own.Member{ServiceID: it.ID, Tag: it.Tag, Set: snap.Set}
 	}
-	return l, nil
+	return ms, oms, nil
 }
 
-// Get reads a list within scope.
 func (s *Service) Get(ctx context.Context, id int64, scope access.Scope) (List, error) {
 	l, err := getList(ctx, s.d.DB.R, id, scope)
 	return toList(l), err
 }
-
-// Default reads the default list.
 func (s *Service) Default(ctx context.Context) (List, error) {
 	l, err := store.DefaultList(ctx, s.d.DB.R)
-	if errors.Is(err, store.ErrNotFound) {
-		return List{}, ErrNotFound
-	}
+	l, err = store.NotFound(l, err, ErrNotFound)
 	return toList(l), err
 }
-
-// All reads every list within scope: the default first, then by name.
 func (s *Service) All(ctx context.Context, scope access.Scope) ([]List, error) {
 	rows, err := store.Lists(ctx, s.d.DB.R, scope)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]List, 0, len(rows))
-	for _, l := range rows {
-		out = append(out, toList(l))
-	}
-	return out, nil
+	return store.Map(rows, toList), err
+}
+func (s *Service) Targets(ctx context.Context, id int64) ([]Target, error) {
+	rows, err := listTargets(ctx, s.d.DB.R, id)
+	return store.Map(rows, func(r targetRow) Target {
+		out := r.Target
+		out.OwnerID, out.LastFetch = r.OwnerID, r.LastFetch.Time
+		return out
+	}), err
+}
+func (s *Service) ListsOf(ctx context.Context, serviceID int64, scope access.Scope) ([]List, error) {
+	ms, err := s.Memberships(ctx, serviceID, scope)
+	return store.Map(ms, func(m Membership) List { return m.List }), err
+}
+func (s *Service) Memberships(ctx context.Context, serviceID int64, scope access.Scope) ([]Membership, error) {
+	rows, err := membershipsOf(ctx, s.d.DB.R, serviceID, scope)
+	return store.Map(rows, func(r membershipRow) Membership {
+		return Membership{List: List{ID: r.ListID, OwnerID: r.OwnerID, Name: r.Name, Default: r.IsDefault}, Position: r.Position}
+	}), err
+}
+func (s *Service) Size(ctx context.Context, id int64) (int, error) {
+	return db.Count(ctx, s.d.DB.R, `SELECT count(*) FROM routing_list_services WHERE list_id = ?`, id)
 }
 
-// List reads the lists page: each list within scope with its counts,
-// targets and warnings.
 func (s *Service) List(ctx context.Context, scope access.Scope) ([]Row, error) {
 	all, err := s.All(ctx, scope)
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	srv, err := s.servers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Row, 0, len(all))
-	for _, l := range all {
-		v, err := s.View(ctx, l.ID, nil)
-		if err != nil {
-			return nil, err
-		}
-		t, err := s.Targets(ctx, l.ID)
-		if err != nil {
-			return nil, err
-		}
-		w, err := s.warnings(ctx, v)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, Row{List: l, Services: len(v.Members), Domains: v.Result.Count(), Targets: t, Warnings: len(w)})
-	}
-	return out, nil
+	return store.MapErr(all, func(l List) (Row, error) {
+		var err error
+		v := store.Load(&err, func() (View, error) { return s.view(ctx, l, srv, nil) })
+		t := store.Load(&err, func() ([]Target, error) { return s.Targets(ctx, l.ID) })
+		w := store.Load(&err, func() ([]Warning, error) { return s.warnings(ctx, v) })
+		return Row{List: l, Services: len(v.Members), Domains: v.Result.Count(), Targets: t, Warnings: len(w)}, err
+	})
 }
 
-// fields checks a list's name and description against the other lists.
-func fields(ctx context.Context, q sqlx.QueryerContext, id int64, name, description string) (store.FieldErrors, error) {
+func fields(ctx context.Context, q sqlx.QueryerContext, id int64, name, desc string) error {
 	fe := store.FieldErrors{}
-	if n := utf8.RuneCountInString(name); n < 1 || n > MaxName {
-		fe["name"] = "lists.err.name"
-	} else if taken, err := store.ListNameTaken(ctx, q, name, id); err != nil {
-		return nil, err
-	} else if taken {
-		fe["name"] = "lists.err.name_taken"
-	}
-	if utf8.RuneCountInString(description) > MaxDescription {
+	err := store.CheckName(ctx, q, "routing_lists", "name", name, id, MaxName, fe, "name", "lists.err.name", "lists.err.name_taken")
+	if utf8.RuneCountInString(desc) > MaxDescription {
 		fe["description"] = "lists.err.description"
 	}
-	return fe, nil
+	return store.FieldErr(fe, err)
 }
 
-// Create makes an empty list of owner (store.FieldErrors when refused).
-func (s *Service) Create(ctx context.Context, owner int64, name, description, actor string) (int64, error) {
-	name, description = strings.TrimSpace(name), strings.TrimSpace(description)
-	var id int64
-	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		fe, err := fields(ctx, tx, 0, name, description)
-		if err != nil {
-			return err
+func (s *Service) Create(ctx context.Context, owner int64, name, desc, actor string) (id int64, err error) {
+	name, desc = strings.TrimSpace(name), strings.TrimSpace(desc)
+	err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		if w.Fail(fields(ctx, w.Tx, 0, name, desc)) {
+			return
 		}
-		if len(fe) > 0 {
-			return fe
-		}
-		if id, err = store.InsertList(ctx, tx, store.List{OwnerID: owner, Name: name, Description: description, CreatedAt: db.At(s.d.Now())}); err != nil {
-			return err
-		}
-		return s.record(ctx, tx, "routing.list_created", Subject(id), actor, map[string]any{"name": name})
+		id = w.Insert(`INSERT INTO routing_lists (owner_id, name, description, is_default, created_at) VALUES (?, ?, ?, 0, ?)`, owner, name, desc, db.At(s.d.Now()))
+		s.rec(w, "routing.list_created", Subject(id), actor, map[string]any{"name": name})
 	})
 	return id, err
 }
 
-// Edit renames and describes a list; unchanged records nothing. A name
-// changes nothing targets get, so nothing is marked.
-func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name, description, actor string) (bool, error) {
-	name, description = strings.TrimSpace(name), strings.TrimSpace(description)
-	changed := false
-	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		cur, err := toChange(ctx, tx, id, scope)
-		if err != nil {
-			return err
+func (s *Service) Edit(ctx context.Context, id int64, scope access.Scope, name, desc, actor string) (changed bool, err error) {
+	name, desc = strings.TrimSpace(name), strings.TrimSpace(desc)
+	err = s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+		if w.Fail(fields(ctx, w.Tx, id, name, desc)) {
+			return
 		}
-		fe, err := fields(ctx, tx, id, name, description)
-		if err != nil {
-			return err
-		}
-		if len(fe) > 0 {
-			return fe
-		}
-		var changes []string
-		payload := map[string]any{}
+		changes, payload := []string(nil), map[string]any{}
 		if name != cur.Name {
-			changes = append(changes, "name")
-			payload["from"], payload["to"] = cur.Name, name
+			changes, payload["from"], payload["to"] = append(changes, "name"), cur.Name, name
 		}
-		if description != cur.Description {
+		if desc != cur.Description {
 			changes = append(changes, "description")
 		}
 		if len(changes) == 0 {
-			return nil
+			return
 		}
 		changed = true
-		if err := store.SetListFields(ctx, tx, id, name, description); err != nil {
-			return err
-		}
+		w.Exec(`UPDATE routing_lists SET name = ?, description = ? WHERE id = ?`, name, desc, id)
 		payload["changes"] = strings.Join(changes, ", ")
-		return s.record(ctx, tx, "routing.list_updated", Subject(id), actor, payload)
+		s.rec(w, "routing.list_updated", Subject(id), actor, payload)
 	})
 	return changed, err
 }
 
-// MakeDefault moves the default mark to the list; on the default it changes
-// nothing. The default is every member's (new targets start on it), so only
-// a scope that changes everyone's things moves it.
 func (s *Service) MakeDefault(ctx context.Context, id int64, scope access.Scope, actor string) error {
-	return s.d.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		cur, err := toChange(ctx, tx, id, scope)
-		if err != nil || cur.IsDefault {
-			return err
+	return s.writeList(ctx, id, scope, func(w *store.Tx, cur store.List) {
+		if cur.IsDefault || w.Fail(store.CanWrite(scope, 0)) {
+			return
 		}
-		if !WritesAll(scope) {
-			return access.Forbidden(access.Routing)
-		}
-		if err := store.MakeDefault(ctx, tx, id); err != nil {
-			return err
-		}
-		return s.record(ctx, tx, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "default"})
+		w.Exec(`UPDATE routing_lists SET is_default = 0 WHERE is_default = 1 AND id <> ?`, id)
+		w.Exec(`UPDATE routing_lists SET is_default = 1 WHERE id = ?`, id)
+		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "default"})
 	})
 }
 
-// WritesAll reports whether scope changes everyone's things (routing:
-// manage_all): what the default list and shared services need. A shared
-// service's owner is 0, which only such a scope writes.
-func WritesAll(scope access.Scope) bool { return scope.Writes(0) }
-
-// ListsOf reads the lists within scope that hold a service, by name.
-func (s *Service) ListsOf(ctx context.Context, serviceID int64, scope access.Scope) ([]List, error) {
-	ms, err := s.Memberships(ctx, serviceID, scope)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]List, 0, len(ms))
-	for _, m := range ms {
-		out = append(out, m.List)
-	}
-	return out, nil
+func (s *Service) Delete(ctx context.Context, id, moveTo int64, scope access.Scope, actor string) error {
+	return s.writeList(ctx, id, scope, func(w *store.Tx, l store.List) {
+		if l.IsDefault && w.Fail(ErrDefault) {
+			return
+		}
+		targets := store.Load(&w.Err, func() ([]targetRow, error) { return listTargets(ctx, w.Tx, id) })
+		if w.Err != nil {
+			return
+		}
+		var moved []string
+		if len(targets) > 0 {
+			if moveTo == 0 {
+				w.Fail(&HasTargetsError{Targets: store.Map(targets, func(t targetRow) string { return t.Name + " (" + targetWord[t.Kind] + ")" })})
+				return
+			}
+			to, err := getList(ctx, w.Tx, moveTo, scope.Writable())
+			if errors.Is(err, ErrNotFound) || (err == nil && to.ID == id) {
+				w.Fail(ErrMoveTo)
+				return
+			}
+			if w.Fail(err) {
+				return
+			}
+			var routers []int64
+			for _, t := range targets {
+				moved = append(moved, t.Name)
+				isR := t.Kind == "router"
+				if isR {
+					routers = append(routers, t.ID)
+				}
+				w.SetCol(store.Pick(isR, "routing_routers", "routing_shadowrocket"), "list_id", to.ID, t.ID)
+				s.rec(w, store.Pick(isR, "routing.router_updated", "routing.shadowrocket_updated"), events.IntSubject(t.Kind, t.ID), actor, map[string]any{"changes": "list", "from": l.Name, "to": to.Name})
+			}
+			if len(routers) > 0 {
+				w.Mark(s.d.Marker, change.Change{Routers: routers, Actor: actor, Why: l.Name + " deleted: now " + to.Name})
+			}
+		}
+		w.DeleteByID("routing_lists", id)
+		s.rec(w, "routing.list_deleted", Subject(id), actor, map[string]any{"name": l.Name, "moved": strings.Join(moved, ", ")})
+	})
 }
 
-// Memberships reads the lists within scope that hold a service with its
-// position in each, by name.
-func (s *Service) Memberships(ctx context.Context, serviceID int64, scope access.Scope) ([]Membership, error) {
-	rows, err := store.MembershipsOf(ctx, s.d.DB.R, serviceID, scope)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Membership, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, Membership{List: List{ID: r.ListID, OwnerID: r.OwnerID, Name: r.Name, Default: r.IsDefault}, Position: r.Position})
-	}
-	return out, nil
-}
-
-// Size is the number of services in a list.
-func (s *Service) Size(ctx context.Context, id int64) (int, error) {
-	ms, err := store.Members(ctx, s.d.DB.R, id)
-	return len(ms), err
-}
-
-// Change names what a routing.list_updated event changed, by its payload:
-// added, removed, reordered, default or fields (its name or description).
-// The list page and Activity word each one on its own.
 func Change(p map[string]any) string {
 	switch {
 	case p["added"] != nil:
@@ -351,4 +354,357 @@ func Change(p map[string]any) string {
 		return "default"
 	}
 	return "fields"
+}
+
+func (s *Service) View(ctx context.Context, id int64, exclude map[string]string) (View, error) {
+	var err error
+	l := store.Load(&err, func() (List, error) { return s.Get(ctx, id, access.All) })
+	srv := store.Load(&err, func() ([]own.Server, error) { return s.servers(ctx) })
+	if err != nil {
+		return View{}, err
+	}
+	return s.view(ctx, l, srv, exclude)
+}
+
+func (s *Service) view(ctx context.Context, l List, srv []own.Server, exclude map[string]string) (View, error) {
+	ms, oms, err := loadMembers(ctx, s.d.DB.R, l.ID)
+	if err != nil {
+		return View{}, err
+	}
+	v := View{List: l, Members: ms, Result: own.Compute(oms, srv, exclude)}
+	for i := range v.Members {
+		v.Members[i].Owned = v.Result.Services[i]
+	}
+	return v, nil
+}
+
+func (s *Service) servers(ctx context.Context) ([]own.Server, error) {
+	if s.d.Hostnames == nil {
+		return nil, nil
+	}
+	list, err := s.d.Hostnames.Servers(ctx)
+	return store.Map(list, func(sh servers.ServerHostname) own.Server { return own.Server{Name: sh.Name, Hostnames: sh.Hostnames} }), err
+}
+
+func (s *Service) Add(ctx context.Context, id int64, scope access.Scope, serviceIDs []int64, actor string) error {
+	err := s.d.DB.Write(ctx, func(tx *sqlx.Tx) error { return s.AddTx(ctx, tx, id, scope, serviceIDs, actor) })
+	s.Refused(ctx, err, actor)
+	return err
+}
+func (s *Service) AddTx(ctx context.Context, tx *sqlx.Tx, id int64, scope access.Scope, serviceIDs []int64, actor string) error {
+	return s.addTx(ctx, tx, id, scope, serviceIDs, true, actor)
+}
+func (s *Service) AppendTx(ctx context.Context, tx *sqlx.Tx, id int64, scope access.Scope, serviceIDs []int64, actor string) error {
+	return s.addTx(ctx, tx, id, scope, serviceIDs, false, actor)
+}
+
+func (s *Service) addTx(ctx context.Context, tx *sqlx.Tx, id int64, scope access.Scope, serviceIDs []int64, byTag bool, actor string) error {
+	l, err := getList(ctx, tx, id, scope)
+	if err == nil {
+		err = store.CanWrite(scope, l.OwnerID)
+	}
+	cur := store.Load(&err, func() ([]int64, error) { return memberIDs(ctx, tx, id) })
+	if err != nil {
+		return err
+	}
+	in := make(map[int64]bool, len(cur))
+	for _, sid := range cur {
+		in[sid] = true
+	}
+	var add []store.Service
+	for _, sid := range serviceIDs {
+		if in[sid] {
+			continue
+		}
+		in[sid] = true
+		svc, err := store.GetService(ctx, tx, sid, scope.Writable())
+		if svc, err = store.NotFound(svc, err, services.ErrNotFound); err != nil {
+			return err
+		}
+		add = append(add, svc)
+	}
+	if len(add) == 0 {
+		return nil
+	}
+	if byTag {
+		slices.SortFunc(add, func(a, b store.Service) int { return strings.Compare(a.Tag, b.Tag) })
+	}
+	srv, err := s.servers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, svc := range add {
+		a, err := store.AcceptedSnapshot(ctx, tx, svc.ID)
+		if err != nil {
+			return err
+		}
+		if ge := guard(a.Set(), srv); ge != nil {
+			ge.List, ge.Service, ge.ListIDs = l.Name, svc.Tag, []int64{id}
+			return ge
+		}
+	}
+	w, at, tags := &store.Tx{Ctx: ctx, Tx: tx}, db.At(s.d.Now()), make([]string, len(add))
+	for i, svc := range add {
+		w.Exec(`INSERT INTO routing_list_services (list_id, service_id, position, added_at) VALUES (?, ?, ?, ?)`, id, svc.ID, len(cur)+i+1, at)
+		tags[i] = svc.Tag
+	}
+	joined := strings.Join(tags, ", ")
+	w.Mark(s.d.Marker, change.Change{Lists: []int64{id}, Actor: actor, Why: l.Name + ": added " + joined})
+	s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "services", "added": joined})
+	return w.Err
+}
+
+func (s *Service) Remove(ctx context.Context, id int64, scope access.Scope, serviceID int64, actor string) error {
+	return s.writeList(ctx, id, scope, func(w *store.Tx, l store.List) {
+		svc, err := store.GetService(ctx, w.Tx, serviceID, access.All)
+		if svc, err = store.NotFound(svc, err, ErrNotMember); w.Fail(err) {
+			return
+		}
+		if removed, err := db.ExecChanged(ctx, w.Tx, `DELETE FROM routing_list_services WHERE list_id = ? AND service_id = ?`, id, serviceID); w.Fail(err) || (!removed && w.Fail(ErrNotMember)) {
+			return
+		}
+		if rest, err := memberIDs(ctx, w.Tx, id); !w.Fail(err) {
+			setPositions(w, id, rest)
+			w.Mark(s.d.Marker, change.Change{Lists: []int64{id}, Actor: actor, Why: l.Name + ": removed " + svc.Tag})
+			s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "services", "removed": svc.Tag})
+		}
+	})
+}
+
+func (s *Service) Move(ctx context.Context, id int64, scope access.Scope, serviceID int64, down bool, actor string) (own.Result, own.Result, error) {
+	return s.reorder(ctx, id, scope, actor, func(cur []int64) ([]int64, error) {
+		i := slices.Index(cur, serviceID)
+		if i < 0 {
+			return nil, ErrStaleOrder
+		}
+		j, next := i+store.Pick(down, 1, -1), slices.Clone(cur)
+		if j >= 0 && j < len(next) {
+			next[i], next[j] = next[j], next[i]
+		}
+		return next, nil
+	})
+}
+
+func (s *Service) SetOrder(ctx context.Context, id int64, scope access.Scope, serviceIDs, expect []int64, actor string) (own.Result, own.Result, error) {
+	return s.reorder(ctx, id, scope, actor, func(cur []int64) ([]int64, error) {
+		a, b := slices.Clone(cur), slices.Clone(serviceIDs)
+		slices.Sort(a)
+		slices.Sort(b)
+		if (expect != nil && !slices.Equal(cur, expect)) || !slices.Equal(a, b) {
+			return nil, ErrStaleOrder
+		}
+		return serviceIDs, nil
+	})
+}
+
+func (s *Service) reorder(ctx context.Context, id int64, scope access.Scope, actor string, next func(cur []int64) ([]int64, error)) (before, after own.Result, err error) {
+	srv, err := s.servers(ctx)
+	if err != nil {
+		return before, after, err
+	}
+	err = s.writeList(ctx, id, scope, func(w *store.Tx, l store.List) {
+		_, ms, err := loadMembers(ctx, w.Tx, id)
+		if w.Fail(err) {
+			return
+		}
+		cur, byID := make([]int64, len(ms)), make(map[int64]own.Member, len(ms))
+		for i, m := range ms {
+			cur[i], byID[m.ServiceID] = m.ServiceID, m
+		}
+		order, err := next(cur)
+		if w.Fail(err) {
+			return
+		}
+		before = own.Compute(ms, srv, nil)
+		if slices.Equal(order, cur) {
+			after = before
+			return
+		}
+		after = own.Compute(store.Map(order, func(sid int64) own.Member { return byID[sid] }), srv, nil)
+		setPositions(w, id, order)
+		w.Mark(s.d.Marker, change.Change{Lists: []int64{id}, Actor: actor, Why: l.Name + " reordered"})
+		s.rec(w, "routing.list_updated", Subject(id), actor, map[string]any{"changes": "order", "reordered": true})
+	})
+	return before, after, err
+}
+
+// ---- Server-hostname guard & warnings ---------------------------------------
+
+func guard(set snapshot.Set, srv []own.Server) *GuardError {
+	if len(srv) == 0 {
+		return nil
+	}
+	for _, g := range []struct {
+		names []string
+		exact bool
+	}{{set.Suffix, false}, {set.Exact, true}} {
+		for _, n := range g.names {
+			if server, host, ok := own.Covering(n, g.exact, srv); ok {
+				return &GuardError{Domain: n, Server: server, Hostname: host}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) guardSet(ctx context.Context, set snapshot.Set) (*GuardError, error) {
+	srv, err := s.servers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return guard(set, srv), nil
+}
+
+func (s *Service) CheckService(ctx context.Context, tx *sqlx.Tx, serviceID int64, set snapshot.Set) error {
+	ms, err := membershipsOf(ctx, tx, serviceID, access.All)
+	if err != nil || len(ms) == 0 {
+		return err
+	}
+	ge, err := s.guardSet(ctx, set)
+	if err != nil || ge == nil {
+		return err
+	}
+	svc, err := store.GetService(ctx, tx, serviceID, access.All)
+	if err != nil {
+		return err
+	}
+	ge.List, ge.Service, ge.ListIDs = ms[0].Name, svc.Tag, store.Map(ms, func(m membershipRow) int64 { return m.ListID })
+	return ge
+}
+
+func (s *Service) CheckSet(ctx context.Context, tag string, set snapshot.Set, listIDs []int64) error {
+	if len(listIDs) == 0 {
+		return nil
+	}
+	ge, err := s.guardSet(ctx, set)
+	if err != nil || ge == nil {
+		return err
+	}
+	l, err := s.Get(ctx, listIDs[0], access.All)
+	if err != nil {
+		return err
+	}
+	ge.List, ge.Service, ge.ListIDs = l.Name, tag, listIDs
+	return ge
+}
+
+func (s *Service) addCreated(ctx context.Context, tag string, set snapshot.Set, listIDs []int64, scope access.Scope, actor string, create func(*sqlx.Tx) (int64, error)) (id int64, err error) {
+	if err = s.CheckSet(ctx, tag, set, listIDs); err == nil {
+		err = store.Write(ctx, s.d.DB, func(w *store.Tx) {
+			id, w.Err = create(w.Tx)
+			for _, l := range listIDs {
+				w.Do(func() error { return s.AddTx(ctx, w.Tx, l, scope, []int64{id}, actor) })
+			}
+		})
+	}
+	if err != nil {
+		s.Refused(ctx, err, actor)
+		return 0, err
+	}
+	return id, nil
+}
+
+func (s *Service) AddNew(ctx context.Context, sel string, listIDs []int64, scope access.Scope, actor string) (int64, error) {
+	p, err := s.d.Services.Prepare(ctx, sel)
+	if err != nil {
+		return 0, err
+	}
+	return s.addCreated(ctx, p.Tag, p.Resolved.Set, listIDs, scope, actor, func(tx *sqlx.Tx) (int64, error) { return s.d.Services.CreateTx(ctx, tx, p, actor) })
+}
+
+func (s *Service) AddCustom(ctx context.Context, scope access.Scope, c services.Custom, set snapshot.Set, listIDs []int64, actor string) (int64, error) {
+	return s.addCreated(ctx, cmp.Or(strings.ToLower(strings.TrimSpace(c.Tag)), selector.Slug(c.Name)), set, listIDs, scope, actor, func(tx *sqlx.Tx) (int64, error) {
+		return s.d.Services.CreateCustomTx(ctx, tx, c, set, actor)
+	})
+}
+
+func (s *Service) RecordRefusal(ctx context.Context, ge *GuardError, listIDs []int64, actor string) error {
+	return store.Write(ctx, s.d.DB, func(w *store.Tx) {
+		p := map[string]any{"domain": ge.Domain, "server": ge.Server, "hostname": ge.Hostname, "service": ge.Service}
+		for _, id := range listIDs {
+			s.rec(w, "routing.list_refused_server_hostname", Subject(id), actor, p)
+		}
+	})
+}
+
+func (s *Service) Refused(ctx context.Context, err error, actor string) {
+	if ge, ok := errors.AsType[*GuardError](err); ok {
+		if rerr := s.RecordRefusal(context.WithoutCancel(ctx), ge, ge.ListIDs, actor); rerr != nil {
+			s.d.Log.Error("routing: recording a guard refusal", "err", rerr)
+		}
+	}
+}
+
+func (s *Service) Covering(ctx context.Context, hostnames []string) (out []servers.RoutedName, err error) {
+	if len(hostnames) == 0 {
+		return nil, nil
+	}
+	rows, err := db.Select[struct{ List, Tag, Suffix, Exact string }](ctx, s.d.DB.R, `SELECT l.name AS list, s.tag, a.suffix, a.exact
+		FROM routing_lists l JOIN routing_list_services m ON m.list_id = l.id
+		JOIN routing_services s ON s.id = m.service_id JOIN routing_snapshots a ON a.service_id = s.id AND a.status = 'accepted'
+		ORDER BY l.is_default DESC, l.name, m.position`)
+	if err != nil {
+		return nil, err
+	}
+	found := map[string]bool{}
+	hit := func(names []string, exact bool, tag, list string) {
+		for _, name := range names {
+			for _, h := range hostnames {
+				if !found[h] && (h == name || (!exact && domain.Covers(name, h))) {
+					found[h], out = true, append(out, servers.RoutedName{Hostname: h, Domain: name, Service: tag, List: list})
+				}
+			}
+		}
+	}
+	for _, r := range rows {
+		hit(snapshot.Decode(r.Suffix), false, r.Tag, r.List)
+		hit(snapshot.Decode(r.Exact), true, r.Tag, r.List)
+	}
+	return out, nil
+}
+
+func (s *Service) Warnings(ctx context.Context, id int64) ([]Warning, error) {
+	v, err := s.View(ctx, id, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.warnings(ctx, v)
+}
+
+func (s *Service) warnings(ctx context.Context, v View) ([]Warning, error) {
+	refused, err := events.List(ctx, s.d.DB.R, events.Filter{
+		Type: "routing.list_refused_server_hostname", Subject: Subject(v.List.ID),
+		Since: s.d.Now().Add(-refusalsSince), Limit: refusalsShown,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := store.Map(refused, func(e events.Event) Warning {
+		return Warning{Kind: "refused", At: e.Time.Time, Text: i18n.T(ctx, "lists.warning.refused", i18n.Args(e.Payload)), Href: "/activity?subject=" + Subject(v.List.ID).String()}
+	})
+	var guarded []Warning
+	for _, m := range v.Members {
+		href := "/routing/services/" + strconv.FormatInt(m.Service.ID, 10)
+		if m.Service.Source != "custom" {
+			if w, waiting, err := store.Waiting(ctx, s.d.DB.R, m.Service.ID); err != nil {
+				return nil, err
+			} else if waiting {
+				old, loc := int64(m.Snapshot.Count()), i18n.From(ctx)
+				out = append(out, Warning{
+					Kind: "rejected", At: w.FetchedAt.Time, Href: href,
+					Text: i18n.N(ctx, store.Pick(w.Reason == "empty", "lists.warning.rejected_empty", "lists.warning.rejected"), old,
+						i18n.Args{"source": m.Service.Selector, "old": loc.Number(old), "new": loc.Number(int64(w.SuffixCount + w.ExactCount)), "pct": w.LostPct}),
+				})
+			} else if m.Service.Failures > 0 {
+				out = append(out, Warning{Kind: "failing", Href: href, Text: i18n.N(ctx, "lists.warning.failing", int64(m.Service.Failures), i18n.Args{"source": m.Service.Selector, "error": m.Service.LastError})})
+			}
+		}
+		src := cmp.Or(m.Service.Selector, m.Service.Tag)
+		for _, d := range m.Owned.Dropped {
+			if d.Reason == own.ReasonGuarded {
+				guarded = append(guarded, Warning{Kind: "guarded", Href: href, Text: i18n.T(ctx, "lists.warning.guarded", i18n.Args{"source": src, "domain": d.Name, "hostname": d.Via, "server": d.By})})
+			}
+		}
+	}
+	return append(out, guarded...), nil
 }

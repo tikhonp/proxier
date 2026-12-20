@@ -1,0 +1,500 @@
+package pages
+
+import (
+	"strconv"
+
+	"github.com/tikhonp/proxier/internal/modules/routing/lists"
+	"github.com/tikhonp/proxier/internal/modules/routing/routeros"
+	"github.com/tikhonp/proxier/internal/modules/routing/routers"
+	"github.com/tikhonp/proxier/internal/modules/routing/shadowrocket"
+	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/ui"
+)
+
+templ routersPage(s ui.Shell, rows []routerRow, notice string) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Title: s.Title, Note: tr(ctx, "routers.intro")}) {
+			<div class="actions">@ui.ActionButton(actG("routers.add", routersPath+"/new", "n", ui.Primary, false))</div>
+		}
+		@optBand("pine", notice)
+		if len(rows) == 0 {
+			@ui.EmptyState(tr(ctx, "routers.empty"), tr(ctx, "routers.empty.next"))
+		} else {
+			<div class="tbl">
+				@ui.ColHead("rtr", cols(ctx, "routers.col.", "router", "state", "list", "last", "watch", "")...)
+				for _, r := range rows {
+					{{ addr := addrLine(ctx, r.R); syncAct := actL("routers.sync_now."+i64(r.R.ID), "routers.sync_now", "POST", routerHref(r.R.ID)+"/sync", "s", ui.Ordinary, true); syncAct.RowOnly = true }}
+					<div class="row rtr pc-row" data-row={ i64(r.R.ID) } data-href={ routerHref(r.R.ID) } data-page-keys="e x" data-hint={ tr(ctx, "routers.hints.row", A{"name": r.R.Name}) }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span class="col"><a class="bold" href={ templ.SafeURL(routerHref(r.R.ID)) } title={ r.R.Name }>{ r.R.Name }</a><span class="sm subtle" title={ addr }>{ addr }</span></span>
+						<span class="subtle">{ tr(ctx, "routers.state."+r.R.State) }</span>
+						<span class="subtle" title={ r.R.List }>{ r.R.List }</span>
+						<span class="col">@ui.Status(r.Kind, r.Word)@optSpan("sm subtle", r.Detail)</span>
+						<span class={ "sm", pick(r.Watched, "gold", "subtle") }>{ r.Watch }</span>
+						if scope(ctx).Writes(r.R.OwnerID) {
+							@ui.ActionButton(syncAct)
+						} else {
+							<span></span>
+						}
+					</div>
+				}
+			</div>
+		}
+	}
+}
+templ connEndpoint(idPfx, namePfx, title, help, host, user string, port int, placeholder string, errs map[string]string) {
+	<fieldset class="set-group"><legend>{ title }</legend>@optP("sm subtle", help)<div class="inline-fields">@ui.TextField(ui.FieldView{ID: idPfx + "host", Name: namePfx + "host", Label: tr(ctx, "routers.field.host"), Value: host, Placeholder: placeholder, Err: errs[namePfx+"host"], Autocomplete: "off"})@ui.TextField(ui.FieldView{ID: idPfx + "port", Name: namePfx + "port", Label: tr(ctx, "routers.field.port"), Value: strconv.Itoa(port), Err: errs[namePfx+"port"]})@ui.TextField(ui.FieldView{ID: idPfx + "user", Name: namePfx + "user", Label: tr(ctx, "routers.field.user"), Value: user, Err: errs[namePfx+"user"], Autocomplete: "off"})</div></fieldset>
+}
+templ connFields(f routerForm, errs map[string]string, tailnetUp bool) {
+	@connEndpoint("rt-", "", tr(ctx, "routers.field.router"), "", f.Conn.Host, f.Conn.User, f.Conn.Port, "10.20.1.1", errs)@connEndpoint("rt-j", "jump_", tr(ctx, "routers.field.jump"), tr(ctx, "routers.field.jump.help"), f.Conn.JumpHost, f.Conn.JumpUser, f.Conn.JumpPort, "parents-pi", errs)
+	<fieldset class="set-group"><legend>{ tr(ctx, "routers.field.first_hop") }</legend><label class="check"><input type="radio" name="first_hop" value="direct" checked?={ !f.Conn.Tailnet }/> { tr(ctx, "routers.first_hop.direct") }</label><label class="check"><input type="radio" name="first_hop" value="tailnet" checked?={ f.Conn.Tailnet }/> { tr(ctx, "routers.first_hop.tailnet") }</label>@optP("sm subtle", cond(!tailnetUp, tr(ctx, "routers.first_hop.off")))</fieldset>
+	<fieldset class="set-group"><legend>{ tr(ctx, "routers.field.names") }</legend><div class="inline-fields">@ui.TextField(ui.FieldView{ID: "rt-list-name", Name: "list_name", Label: tr(ctx, "routers.field.list_name"), Value: f.Conn.Names.List, Err: errs["list_name"], Autocomplete: "off"})@ui.TextField(ui.FieldView{ID: "rt-fwd", Name: "forwarder", Label: tr(ctx, "routers.field.forwarder"), Value: f.Conn.Names.Forwarder, Err: errs["forwarder"], Autocomplete: "off"})</div></fieldset>
+}
+templ snippet(id, label, text string) {
+	<div class="snippet"><span class="sm subtle">{ label }</span><pre id={ id } class="preview-out"><code>{ text }</code></pre><button type="button" class="pc-btn pc-sm" data-copy-from={ "#" + id }>{ tr(ctx, "routers.copy") }</button></div>
+}
+templ routerAddPage(s ui.Shell, v rtAddView) {
+	@ui.Layout(s) {
+		@pageHead(routerCrumbs(ctx, 0, "", tr(ctx, "routers.add")), s.Title, tr(ctx, "routers.add.intro"))
+		<div class="subcols">
+			<div class="col-l">
+				<form method="post" action={ templ.SafeURL(routersPath) } class="form" id="router-form">
+					@ui.CSRFInput()<input type="hidden" name="test" value={ i64(v.TestID) }/>@ui.TextField(ui.FieldView{ID: "rt-name", Name: "name", Label: tr(ctx, "routers.field.name"), Value: v.F.Name, Err: v.Errs["name"], Autocomplete: "off", Autofocus: true})@ui.SelectField(ui.FieldView{ID: "rt-list", Name: "list", Label: tr(ctx, "routers.field.list"), Value: i64(v.F.ListID), Err: v.Errs["list"]}, listOpts(v.Lists))@connFields(v.F, v.Errs, v.Tailnet)
+					<div class="form-actions"><button type="submit" class="pc-btn" formaction={ templ.SafeURL(routersPath + "/test") } data-action="routers.test" data-key="t">{ tr(ctx, "routers.test") }</button><button type="submit" class="pc-btn pc-pri" data-action="routers.save">{ tr(ctx, "routers.save") }</button>@ui.CancelLink(routersPath)</div>
+					<p class="sm subtle">{ tr(ctx, "routers.save.note") }</p>
+				</form>
+			</div>
+			<div class="col-r">
+				if v.Test != nil {
+					@testArea(*v.Test, v.F.Name, v.TestListID)
+				}
+				@ui.Area(tr(ctx, "routers.area.key"), "") {
+					<div class="area-body">@snippet("key-line", tr(ctx, "routers.key.public"), v.Key)@snippet("key-jump", tr(ctx, "routers.key.jump"), "echo '"+v.Key+"' >> ~/.ssh/authorized_keys")@snippet("key-jump-user", tr(ctx, "routers.key.jump_user", A{"user": routers.DefaultUser}), routers.JumpUserCommands(routers.DefaultUser, v.Key))@snippet("key-router", tr(ctx, "routers.key.router"), routeros.KeyCommands(routers.DefaultUser, v.Key))<p class="sm subtle">{ tr(ctx, "routers.key.verify") }</p></div>
+				}
+			</div>
+		</div>
+	}
+}
+templ testArea(t routers.Test, name string, listID int64) {
+	<section class="area" id="test-area" aria-label={ tr(ctx, "routers.area.test") } { pollAttrs(t.State == routers.TestRunning, testPollHref(t.ID, name, listID), "1s", "#test-area")... }>
+		<div class="pc-title"><h2>{ tr(ctx, "routers.area.test") }</h2><span class="note">{ tr(ctx, "routers.test.state."+t.State) }</span><span class="flex1"></span></div>
+		<div class="area-body stacked">
+			@optP("subtle", cond(t.State == routers.TestRunning, tr(ctx, "routers.test.running")))
+			if t.State == routers.TestConfirm {
+				<p>{ tr(ctx, "routers.test.confirm", A{"hop": tr(ctx, "routers.test.hop."+t.ConfirmHop), "address": t.ConfirmAddr}) }</p><p><code class="fp">{ t.ConfirmFP }</code></p><p class="sm subtle">{ tr(ctx, "routers.test.confirm.how") }</p>
+				@ui.PostForm(routersPath+"/tests/"+i64(t.ID)+"/confirm", "inline-fields") {
+					<input type="hidden" name="name" value={ name }/><input type="hidden" name="list" value={ i64(listID) }/><button type="submit" name="decision" value="trust" class="pc-btn pc-pri" data-action="routers.trust">{ tr(ctx, "routers.trust") }</button><button type="submit" name="decision" value="stop" class="pc-btn pc-ghost" data-action="routers.stop">{ tr(ctx, "routers.stop") }</button>
+				}
+			}
+			if len(t.Checks) > 0 {
+				<ul class="checks">
+					for _, ch := range t.Checks {
+						<li>@ui.Status(pick(ch.OK, "ok", pick(ch.Warn, "look", "broken")), tr(ctx, ch.Name, A{"forwarder": t.Conn.Names.Forwarder, "list": t.Conn.Names.List}))<span class="sm subtle">{ ch.Detail }</span></li>
+					}
+				</ul>
+			}
+			@optP(cond(t.State == routers.TestFailed, "love"), cond(t.State != routers.TestConfirm, t.Error))
+		</div>
+	</section>
+}
+templ routerPage(s ui.Shell, v routerView) {
+	{{ canChange, loc, base, hasRead := scope(ctx).Writes(v.R.OwnerID), i18n.From(ctx), routerHref(v.R.ID), !v.R.ReadAt.IsZero() }}
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">@ui.Crumbs(routerCrumbs(ctx, v.R.ID, v.R.Name, "")...)<div class="jobtitle"><h1>{ v.R.Name }</h1>@ui.Status(v.Kind, v.Word)</div><p class="subtle">{ v.Line }</p></div>
+			<div class="actions">@optAct(canChange && v.R.State == "active", actP("routers.sync_now", base+"/sync", "s", ui.Primary, false))@optAct(canChange && v.R.State == "active", actP("routers.preview", base+"/preview", "p", ui.Ordinary, false))@optAct(canChange && v.R.State == "active", actP("routers.pause", base+"/pause", "", ui.Ordinary, false))@optAct(canChange && v.R.State == "paused", actP("routers.resume", base+"/resume", "", ui.Primary, false))</div>
+		</div>
+		if v.AwaitingText != "" {
+			@rtrBand("gold", tr(ctx, "routers.state.awaiting")) {
+				<div class="col">
+					<span>{ v.AwaitingText }</span>@optSpan("sm", v.AwaitingErr)
+					if v.AwaitingKey != "" {
+						@snippet("key-awaiting", tr(ctx, "routers.key.public"), v.AwaitingKey)
+					}
+				</div>@testButton(v.R.ID)
+			}
+		}
+		@optBand("iris", cond(v.R.State == routers.StatePaused, tr(ctx, "routers.band.paused")))
+		if v.R.State == routers.StateRemoving {
+			@rtrBand("love", tr(ctx, "routers.state.removing")) {
+				<div class="col"><span class="bold">{ tr(ctx, "routers.band.removing", A{"name": v.R.Name}) }</span>@optSpan("", cond(v.RemovingFailed, tr(ctx, "routers.band.removing_failed")))@optSpan("sm", cond(v.RemovingFailed && v.RemovingJob != 0, v.R.LastError))@optLink("sm", cond(v.RemovingJob != 0, "/jobs/"+i64(v.RemovingJob)), tr(ctx, "routers.band.removing_job"))</div>
+				if v.RemovingFailed && canChange {
+					<div class="inline-fields">@ui.ActionButton(actL("routers.remove_retry", "routers.remove.retry", "POST", base+"/remove/retry", "", ui.Primary, true))@ui.ActionButton(confirmAct("routers.remove_keep", "routers.remove.keep_now", base+"/remove/keep", ui.Danger, true, "", 2, tr(ctx, "routers.remove.title", A{"name": v.R.Name}), tr(ctx, "routers.remove.keep.what")))</div>
+				}
+			}
+		}
+		if v.DriftText != "" {
+			@rtrBand("gold", tr(ctx, "routers.drift")) {
+				<div class="col"><span>{ v.DriftText }</span>@optSpan("sm", cond(!v.DriftRepair, tr(ctx, "routers.band.drift_repairs")))</div>@optAct(v.DriftRepair && canChange, actP("routers.repair", base+"/repair", "", ui.Primary, true))
+			}
+		}
+		if v.R.LastResult == "failed" && v.R.State != routers.StateAwaiting {
+			@rtrBand("love", tr(ctx, "routers.band.failed")) {
+				<div class="col">
+					<span class="bold">{ tr(ctx, "routers.band.failed") } · { trN(ctx, "routers.band.in_a_row", v.R.Failures) }</span><span>{ v.R.LastError }</span>@optSpan("sm", v.FailRetry)
+					if len(v.FailHops) > 0 {
+						<div class="hops" role="table" aria-label={ tr(ctx, "routers.hops") }>
+							for _, hp := range v.FailHops {
+								{{ kind, res := hopStatus(ctx, hp) }}
+								<div class="row hop" role="row"><span role="cell">{ tr(ctx, "routers.hop."+hp.Kind, A{"name": hp.Label}) }</span><span class="col" role="cell">@ui.Status(kind, res)@optSpan("sm", hp.Detail)</span></div>
+							}
+						</div>
+					}
+				</div>@testButton(v.R.ID)
+			}
+		}
+		if !v.R.Connected() && v.R.State == "active" {
+			@ui.Band("gold") {
+				<span>{ tr(ctx, "routers.band.waiting") }</span>@testButton(v.R.ID)
+			}
+		}
+		@optBand("pine", v.Notice)
+		<div class="subcols">
+			<div class="col-l">
+				if v.Preview != nil {
+					@previewArea(*v.Preview, canChange, v.PreviewWait)
+				}
+				@ui.Area(tr(ctx, "routers.area.tags"), v.TagsNote) {
+					@planTable(v.Tags, tr(ctx, "routers.tags.none"))
+				}
+				if len(v.Unmanaged)+len(v.Ignored) > 0 || (hasRead && (v.R.Untagged > 0 || v.R.InfraPins > 0)) {
+					@areaID("unmanaged", tr(ctx, "routers.area.unmanaged"), tr(ctx, "routers.area.unmanaged.note")) {
+						for _, u := range v.Unmanaged {
+							@unmanagedRowView(v.R, u, false, canChange)
+						}
+						@optP("area-body sm subtle", cond(hasRead && v.R.Untagged > 0, trN(ctx, "routers.untagged", v.R.Untagged)))@optP("area-body sm subtle", cond(hasRead && v.R.InfraPins > 0, trN(ctx, "routers.infra", v.R.InfraPins)))
+						if len(v.Ignored) > 0 {
+							<details class="area-body">
+								<summary class="sm subtle">{ tr(ctx, "routers.unmanaged.ignored", A{"n": len(v.Ignored)}) }</summary>
+								for _, u := range v.Ignored {
+									@unmanagedRowView(v.R, u, true, canChange)
+								}
+							</details>
+						}
+					}
+				}
+			</div>
+			<div class="col-r">
+				@areaID("connection", tr(ctx, "routers.area.connection"), "") {
+					<dl class="kv area-body">
+						<dt>{ tr(ctx, "routers.conn.router") }</dt><dd>{ v.R.Conn.User + "@" + v.R.Conn.Address() }<br/><span class="sm subtle fp">{ v.RouterFP }</span></dd>
+						if v.R.Conn.JumpHost != "" {
+							<dt>{ tr(ctx, "routers.conn.jump") }</dt><dd>{ v.R.Conn.JumpUser + "@" + v.R.Conn.JumpAddress() }<br/><span class="sm subtle fp">{ v.JumpFP }</span></dd>
+						}
+						<dt>{ tr(ctx, "routers.conn.first_hop") }</dt><dd>{ tr(ctx, "routers.first_hop."+pick(v.R.Conn.Tailnet, "tailnet", "direct")) }</dd><dt>{ tr(ctx, "routers.conn.list") }</dt><dd>{ v.R.Conn.Names.List }</dd><dt>{ tr(ctx, "routers.conn.forwarder") }</dt><dd>{ v.R.Conn.Names.Forwarder }</dd>
+						if v.DriftCheck != "" {
+							<dt>{ tr(ctx, "routers.conn.drift") }</dt><dd>{ v.DriftCheck }</dd>
+						}
+					</dl>
+					if canChange {
+						<div class="area-body inline-fields">@testButton(v.R.ID)@ui.ActionButton(actG("routers.edit", base+"/edit", "e", ui.Ordinary, true))</div>
+					}
+				}
+				if v.Test != nil {
+					@testArea(*v.Test, "", 0)
+				}
+				@areaID("history", tr(ctx, "routers.area.history"), "") {
+					@optP("subtle area-body", cond(len(v.History) == 0, tr(ctx, "routers.history.none")))
+					for _, sy := range v.History {
+						{{ marker, word, detail := syncStatus(ctx, sy) }}
+						<div class="row rtsync"><span class="sm subtle">{ loc.Time(sy.StartedAt) }</span><span class="sm">{ tr(ctx, "routers.kind."+sy.Kind) }</span><span class="col">@ui.Status(marker, word)@optSpan("sm subtle", detail)</span><span class="sr-acts"><a class="sm" href={ templ.SafeURL(base + "/syncs/" + i64(sy.ID)) }>{ tr(ctx, "routers.history.plan") }</a>@optLink("sm", cond(sy.JobID != 0, "/jobs/"+i64(sy.JobID)), tr(ctx, "routers.history.job"))</span></div>
+					}
+					@optPager("", v.OlderHref)
+				}
+				if canChange {
+					@ui.Area(tr(ctx, "routers.area.actions"), "") {
+						<div class="act-rows">
+							@ui.ActionRow(actG("routers.set_list", base+"/list", "", ui.Ordinary, true), tr(ctx, "routers.set_list.what", A{"list": v.R.List}))
+							if v.R.State != "removing" {
+								@ui.ActionRow(actG("routers.remove", base+"/remove", "x", ui.Danger, true), tr(ctx, "routers.remove.what"))
+							}
+						</div>
+					}
+				}
+				@ui.ActivityArea(tr(ctx, "routers.area.activity"), tr(ctx, "routers.activity.none"), "/activity?subject=router:"+i64(v.R.ID), tr(ctx, "routers.activity.all"), v.Activity)
+			</div>
+		</div>
+	}
+}
+templ unmanagedRowView(r routers.Router, u routers.UnmanagedTag, ignored, canChange bool) {
+	{{ loc, base := i18n.From(ctx), unmanagedHref(r.ID, u.Tag) }}
+	<div class="row unmanaged">
+		<span class="col"><span class="bold">{ u.Tag }</span><span class="sm subtle">{ trN(ctx, "routers.unmanaged.entries", u.Entries) } · { tr(ctx, "routers.unmanaged.since", A{"date": loc.ShortDate(u.FirstSeen)}) }</span>@optSpan("sm", unmanagedHint(ctx, u))</span>
+		<span class="inline-fields">
+			if canChange {
+				if ignored {
+					@ui.ActionButton(actL("routers.unignore."+u.Tag, "routers.unmanaged.unignore", "POST", base+"/unignore", "", ui.Ordinary, true))
+				} else {
+					if routers.Adoptable(u.Tag) {
+						<a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/adopt") } data-action={ "routers.adopt." + u.Tag }>{ tr(ctx, "routers.unmanaged.adopt") }</a>
+					}
+					@ui.ActionButton(actL("routers.ignore."+u.Tag, "routers.unmanaged.ignore", "POST", base+"/ignore", "", ui.Ghost, true))
+				}
+				@optAct(r.State == "active", unmanagedRemoveAction(ctx, r, u, "routers.unmanaged_remove."+u.Tag, true))
+			}
+		</span>
+	</div>
+}
+templ testButton(id int64) {
+	@ui.ActionButton(ui.Action{ID: "routers.test_saved", Label: "routers.test", Method: "POST", Href: routersPath + "/test", Small: true, Key: "t", Fields: map[string]string{"router": i64(id)}})
+}
+templ planTable(rows []routers.TagPlan, empty string) {
+	if len(rows) == 0 {
+		@optP("subtle area-body", empty)
+	} else {
+		{{ loc := i18n.From(ctx) }}
+		<div class="tbl">
+			@ui.ColHead("tagplan", cols(ctx, "routers.plan.col.", "tag", "service", "want", "have", "plan")...)
+			for _, p := range rows {
+				{{ svc := pick(p.Service != "", p.Service, "—") }}
+				<div class="row tagplan"><span class="bold">{ p.Tag }</span><span class="sm subtle" title={ svc }>{ svc }</span><span>{ pick(p.Want >= 0, loc.Number(int64(p.Want)), "—") }</span><span>{ loc.Number(int64(p.Have)) }</span><span class="col">@ui.Status(planKind(p.Action), tr(ctx, "routers.plan."+p.Action))@optSpan("sm subtle wrap", trIf(ctx, p.Why != "", "routers.why."+p.Why))</span></div>
+			}
+		</div>
+	}
+}
+templ previewArea(s routers.Sync, canChange bool, waitJob int64) {
+	{{ running, failed := s.State == "running", s.State == "failed" || s.State == "cancelled" }}
+	<section class="area" id="preview" aria-label={ tr(ctx, "routers.area.preview") } { pollAttrs(running, routerHref(s.RouterID)+"/preview", pick(waitJob != 0, "5s", "1s"), "#preview")... }>
+		<div class="pc-title"><h2>{ tr(ctx, "routers.area.preview") }</h2>@optSpan("note", previewRead(ctx, s))<span class="flex1"></span><a class="sm" href={ templ.SafeURL(routerHref(s.RouterID) + "?closed=" + i64(s.ID)) } data-action="routers.preview_close">{ tr(ctx, "routers.preview.close") }</a></div>
+		if running && waitJob != 0 {
+			<p class="subtle area-body">{ tr(ctx, "routers.preview.waiting") } <a href={ templ.SafeURL("/jobs/" + i64(waitJob)) }>{ tr(ctx, "routers.preview.wait_job", A{"job": i64(waitJob)}) }</a></p>
+		} else if running {
+			<p class="subtle area-body">{ tr(ctx, "routers.preview.running") }</p>
+		} else if failed {
+			<p class="love area-body">{ s.Error }</p>
+		} else {
+			<p class="area-body">{ previewCounts(ctx, s) }</p><p class="sm subtle area-body">{ tr(ctx, "routers.preview.order") }</p>@planTable(s.Plan, "")@optPre("preview-script", s.Script)
+			<div class="area-body inline-fields">
+				if s.Script != "" {
+					<button type="button" class="pc-btn pc-sm" data-copy-from="#preview-script">{ tr(ctx, "routers.copy") }</button><a class="pc-btn pc-sm" href={ templ.SafeURL(routerHref(s.RouterID) + "/syncs/" + i64(s.ID) + "/script.rsc") } download>{ tr(ctx, "routers.preview.download") }</a>
+				}
+				@optAct(s.Pushed() > 0 && canChange, actL("routers.run_preview", "routers.preview.run", "POST", routerHref(s.RouterID)+"/sync", "", ui.Primary, true))
+			</div>
+		}
+	</section>
+}
+templ routerSyncPage(s ui.Shell, r routers.Router, sy routers.Sync, read string) {
+	{{ _, word, detail := syncStatus(ctx, sy) }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: routerCrumbs(ctx, r.ID, r.Name, s.Title), Title: s.Title, Note: joinDot(i18n.From(ctx).Time(sy.StartedAt), word, detail)}) {
+			if sy.JobID != 0 {
+				<div class="actions"><a class="pc-btn" href={ templ.SafeURL("/jobs/" + i64(sy.JobID)) }>{ tr(ctx, "routers.history.job") }</a></div>
+			}
+		}
+		@ui.Area(tr(ctx, "routers.area.plan"), read) {
+			@planTable(sy.Plan, tr(ctx, "routers.plan.none"))
+		}
+		if sy.Script != "" {
+			@ui.Area(tr(ctx, "routers.area.script"), "") {
+				<pre id="sync-script" class="preview-out"><code>{ sy.Script }</code></pre>
+			}
+		}
+	}
+}
+templ routerEditPage(s ui.Shell, r routers.Router, f routerForm, errs map[string]string) {
+	@ui.Layout(s) {
+		@pageHead(routerCrumbs(ctx, r.ID, r.Name, tr(ctx, "routers.edit")), s.Title, tr(ctx, "routers.edit.what"))
+		@ui.PostForm(routerHref(r.ID)+"/edit", "form") {
+			@ui.TextField(ui.FieldView{ID: "rt-name", Name: "name", Label: tr(ctx, "routers.field.name"), Value: f.Name, Err: errs["name"], Autocomplete: "off"})@connFields(f, errs, true)<p class="sm subtle">{ tr(ctx, "routers.edit.names_note") }</p>@ui.FormActions(tr(ctx, "routers.save_edit"), "routers.save_edit", routerHref(r.ID), ui.Primary)
+		}
+	}
+}
+templ routerListPage(s ui.Shell, r routers.Router, all []lists.List, errMsg string) {
+	@ui.Layout(s) {
+		@pageHead(routerCrumbs(ctx, r.ID, r.Name, tr(ctx, "routers.set_list")), s.Title, tr(ctx, "routers.list.what"))
+		@ui.PostForm(routerHref(r.ID)+"/list", "form") {
+			@ui.SelectField(ui.FieldView{ID: "rt-list", Name: "list", Label: tr(ctx, "routers.field.list"), Value: i64(r.ListID), Err: errMsg}, listOpts(all))@ui.FormActions(tr(ctx, "routers.save_edit"), "routers.save_list", routerHref(r.ID), ui.Primary)
+		}
+	}
+}
+templ adoptPage(s ui.Shell, r routers.Router, u routers.UnmanagedTag, intro, errMsg string, offers [][3]string) {
+	{{ base := unmanagedHref(r.ID, u.Tag) }}
+	@ui.Layout(s) {
+		@pageHead(routerCrumbs(ctx, r.ID, r.Name, s.Title), s.Title, "")@ui.OptAlert("love", "alert", errMsg)
+		<div class="form">
+			<p>{ intro }</p>
+			for _, o := range offers {
+				@ui.PostForm(base+"/adopt", "row adopt") {
+					<input type="hidden" name="how" value={ o[0] }/><span class="col"><span class="bold">{ o[1] }</span><span class="sm subtle">{ o[2] }</span></span><button type="submit" class="pc-btn pc-sm pc-pri" data-action={ "routers.adopt_" + o[0] }>{ tr(ctx, "routers.adopt") }</button>
+				}
+			}
+			<div class="form-actions">@optAct(r.State == "active", unmanagedRemoveAction(ctx, r, u, "routers.adopt_remove", false))@ui.ActionButton(actL("routers.adopt_ignore", "routers.unmanaged.ignore", "POST", base+"/ignore", "", ui.Ordinary, false))@ui.CancelLink(routerHref(r.ID) + "#unmanaged")</div>
+		</div>
+	}
+}
+templ routerRemovePage(s ui.Shell, r routers.Router, applied int) {
+	@ui.Layout(s) {
+		@pageHead(routerCrumbs(ctx, r.ID, r.Name, tr(ctx, "routers.remove")), s.Title, "")
+		@ui.PostForm(routerHref(r.ID)+"/remove", "form") {
+			<p>{ tr(ctx, "routers.remove.intro", A{"name": r.Name}) }</p><label class="choice"><input type="radio" name="clean" value="0" checked/><span class="col"><span class="bold">{ tr(ctx, "routers.remove.keep") }</span><span class="sm subtle">{ tr(ctx, "routers.remove.keep.what") }</span></span></label><label class="choice"><input type="radio" name="clean" value="1" disabled?={ r.State == "awaiting" || !r.Connected() }/><span class="col"><span class="bold">{ tr(ctx, "routers.remove.clean") }</span><span class="sm subtle">{ trN(ctx, "routers.remove.clean.what", applied) }</span></span></label>@ui.FormActions(tr(ctx, "routers.remove.do"), "routers.remove_confirm", routerHref(r.ID), ui.Danger)
+		}
+	}
+}
+// DashboardRouting is the dashboard's Routing area.
+templ DashboardRouting(v DashView) {
+	for _, r := range v.Routers {
+		<a href={ templ.SafeURL(routerHref(r.ID)) } class="row dashrtr pc-row"><span class="bold">{ r.Name }</span>@ui.Status(r.Kind, r.Word)</a>
+	}
+	if len(v.Snapshots) > 0 {
+		<div class="area-sub">{ tr(ctx, "routers.dash.snapshots") }</div>
+		for _, s := range v.Snapshots {
+			<a href={ templ.SafeURL(svcHref(s.ID)) } class="row dashrtr pc-row"><span class="bold">{ s.Tag }</span><span class="sm gold">{ tr(ctx, "routers.dash.drop", A{"pct": int64(s.Pct)}) }</span><span class="sm">{ tr(ctx, "routers.dash.review") }</span></a>
+		}
+	}
+	<div class="foot"><span>{ tr(ctx, "routers.dash.refresh") }: { v.Digest }</span>@optSpan("", cond(len(v.Snapshots) == 0, " · "+tr(ctx, "routers.dash.snapshots")+": "+tr(ctx, "routers.dash.snapshots.none")))</div>
+}
+
+templ srListPage(s ui.Shell, rows []shadowrocket.Config) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Title: s.Title, Note: tr(ctx, "shadowrocket.intro")}) {
+			<div class="actions">@ui.ActionButton(actG("shadowrocket.new", srPath+"/new", "n", ui.Primary, false))</div>
+		}
+		if len(rows) == 0 {
+			@ui.EmptyState(tr(ctx, "shadowrocket.empty"), tr(ctx, "shadowrocket.empty.next"))
+		} else {
+			<div class="tbl">
+				@ui.ColHead("srcfg", cols(ctx, "shadowrocket.col.", "config", "list", "policy", "url", "last")...)
+				for _, r := range rows {
+					{{ masked := "…/r/••••••/" + r.File() }}
+					<a href={ templ.SafeURL(srHref(r.ID)) } class="row srcfg pc-row" data-row={ i64(r.ID) } data-href={ srHref(r.ID) } data-page-keys="e x" data-hint={ tr(ctx, "shadowrocket.hints.row", A{"name": r.Name}) }>
+						<span class="caret" aria-hidden="true">›</span>
+						<span class="col"><span class="bold" title={ r.Name }>{ r.Name }</span><span class="sm subtle">{ trN(ctx, "shadowrocket.row.sub", r.Rules, A{"version": r.Version}) }</span></span>
+						<span class="subtle">{ r.List }</span>
+						<span class="subtle">{ r.Policy }</span>
+						<span class="sm muted" title={ masked }>{ masked }</span>
+						<span class="sm subtle">
+							if !r.Enabled {
+								@ui.Status("off", tr(ctx, "shadowrocket.disabled"))
+							}
+							{ lastFetch(ctx, r) }
+						</span>
+					</a>
+				}
+			</div>
+		}
+	}
+}
+templ srListPolicyFields(all []lists.List, listID int64, policy string, errs map[string]string) {
+	@ui.SelectField(ui.FieldView{ID: "sr-list", Name: "list", Label: tr(ctx, "shadowrocket.field.list"), Value: i64(listID), Err: errs["list"]}, listOpts(all))@ui.TextField(ui.FieldView{ID: "sr-policy", Name: "policy", Label: tr(ctx, "shadowrocket.field.policy"), Value: policy, Help: tr(ctx, "shadowrocket.field.policy.help"), Err: errs["policy"], Autocomplete: "off"})
+}
+templ srFormPage(s ui.Shell, v srFormView) {
+	{{ crumb, action, submit, submitID, cancel := tr(ctx, "shadowrocket.new"), srPath, tr(ctx, "shadowrocket.create"), "shadowrocket.create", srPath }}
+	{{ if v.C.ID != 0 { crumb, action, submit, submitID, cancel = tr(ctx, "shadowrocket.base.crumb"), srHref(v.C.ID)+"/base", tr(ctx, "shadowrocket.save"), "shadowrocket.save", srHref(v.C.ID) } }}
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: srCrumbs(ctx, v.C.ID, v.C.Name, crumb), Title: s.Title}) {
+			<div class="actions"><button type="submit" form="sr-form" class="pc-btn pc-pri" data-action={ submitID } data-code-save disabled?={ v.Stale }>{ submit }</button>@ui.CancelLink(cancel)</div>
+		}
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+		}
+		if v.Stale {
+			@srStaleBand(ctx, v.C.ID)
+		} else if v.Agent != nil {
+			@ui.DraftPoller(srHref(v.C.ID) + "/base/version")
+		}
+		<form id="sr-form" method="post" action={ templ.SafeURL(action) } enctype="multipart/form-data" class="sr-form code-fill">
+			@ui.CSRFInput()<input type="hidden" name="config" value={ i64(v.C.ID) }/>
+			if v.C.ID != 0 {
+				<input type="hidden" id="ed-revision" name="version" value={ strconv.Itoa(v.Version) }/>
+			} else {
+				<div class="sr-strip top"><div class="field"><label class="lbl" for="sr-name">{ tr(ctx, "shadowrocket.field.name") }</label><input id="sr-name" class="pc-inp" name="name" value={ v.Name } maxlength="63" autocomplete="off" autofocus aria-invalid?={ v.Errs["name"] != "" }/><p class="sm subtle">{ tr(ctx, "shadowrocket.field.name.help") } <span class="text" data-slug-of="sr-name" data-slug-keep={ shadowrocket.NameShape } data-slug-empty="iphone">{ fileStem(v.Name) }</span>.conf</p>@ui.FieldErr(v.Errs["name"])</div>@srListPolicyFields(v.Lists, v.ListID, v.Policy, v.Errs)</div>
+			}
+			<section class="code-frame" aria-labelledby="sr-base-label"><div class="pc-title"><label id="sr-base-label" for="sr-base" class="pc-label">{ tr(ctx, "shadowrocket.field.base") }</label><span class="flex1"></span>@ui.CodeTools()</div>@optErr("code-err", v.Errs["base"])<textarea id="sr-base" class="pc-inp sr-base" name="base" rows="24" spellcheck="false" data-code="shadowrocket" aria-invalid?={ v.Errs["base"] != "" }>{ v.Base }</textarea></section>
+			<div class="sr-strip bottom"><div class="field"><label class="lbl" for="sr-file">{ tr(ctx, "shadowrocket.field.file") }</label><input id="sr-file" type="file" name="base_file" accept=".conf,.txt,text/plain"/></div><div class="field wide"><label class="lbl" for="sr-import">{ tr(ctx, "shadowrocket.field.import_url") }</label><div class="inline-fields"><input id="sr-import" class="pc-inp flex1" name="import_url" value={ v.ImportURL } placeholder="https://…/base.conf" autocomplete="off" aria-invalid?={ v.Errs["import_url"] != "" }/><button type="submit" class="pc-btn pc-sm" formaction={ templ.SafeURL(srPath + "/import-base") } formenctype="application/x-www-form-urlencoded" data-action="shadowrocket.import_base">{ tr(ctx, "shadowrocket.import_base") }</button></div>@ui.FieldErr(v.Errs["import_url"])</div>@ui.TextField(ui.FieldView{ID: "sr-note", Name: "note", Label: tr(ctx, "shadowrocket.field.note"), Value: v.Note, Err: v.Errs["note"], Autocomplete: "off"})</div>
+		</form>
+	}
+}
+templ srPage(s ui.Shell, v srView) {
+	{{ canChange, base, loc := scope(ctx).Writes(v.C.OwnerID), srHref(v.C.ID), i18n.From(ctx) }}
+	@ui.Layout(s) {
+		<div class="titleblock">
+			<div class="head">
+				@ui.Crumbs(srCrumbs(ctx, v.C.ID, v.C.Name, "")...)
+				<div class="jobtitle">
+					<h1>{ v.C.Name }</h1>
+					if !v.C.Enabled {
+						@ui.Status("off", tr(ctx, "shadowrocket.disabled"))
+					}
+				</div><p class="subtle">{ v.Line }</p>
+			</div>
+			<div class="actions">@optAct(canChange, actG("shadowrocket.edit_base", base+"/base", "e", ui.Primary, false))@optAct(canChange, actL("sr.handoff", "agent.handoff", "GET", srAgentHref(v.C.ID), "", ui.Ordinary, false))<button type="button" class="pc-btn" data-copy={ v.URL } data-action="shadowrocket.copy" data-key="y">{ tr(ctx, "shadowrocket.url.copy") }</button></div>
+		</div>
+		@optBand(v.Kind, v.Band)
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+		}
+		@ui.Area(tr(ctx, "shadowrocket.area.url"), "") {
+			<div class="area-body stacked">@ui.SecretURL(srURLView(ctx, v.C.ID, v.URL, v.Masked, false))@ui.QRSlot(srQRView(ctx, v.C, "", false))<p class="sm subtle">{ tr(ctx, "shadowrocket.url.note") }</p></div>
+		}
+		<div class="subcols sr-cols">
+			<div class="col-l">
+				<section class="area" aria-label={ tr(ctx, "shadowrocket.area.preview") }>
+					<div class="pc-title"><h2>{ tr(ctx, "shadowrocket.area.preview") }</h2><span class="note">{ tr(ctx, "shadowrocket.area.preview.note") }</span><span class="flex1"></span><a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/output") } download data-action="shadowrocket.download">{ tr(ctx, "shadowrocket.download", A{"file": v.C.File()}) }</a></div>
+					<div class="sr-preview">
+						for _, l := range v.Preview {
+							<div class={ "sr-line", templ.KV("sr-ours", l.Ours) }><span class="ln">{ l.N }</span><span class="tx">{ l.Text }</span></div>
+						}
+					</div>
+				</section>
+			</div>
+			<div class="col-r">
+				@ui.Area(tr(ctx, "shadowrocket.area.versions"), "") {
+					for _, ver := range v.Versions {
+						{{ num, cur := strconv.Itoa(ver.Number), ver.Number == v.C.Version }}
+						<div class="row srver">
+							<span class="bold">
+								v{ num }
+								if cur {
+									<span class="pine normal">· { tr(ctx, "shadowrocket.version.current") }</span>
+								}
+							</span>
+							<span class="col"><span class="sm subtle">{ loc.Time(ver.CreatedAt) }</span>@optTitleSpan("sm cut", ver.Note)</span>
+							<span class="sr-acts"><a class="pc-btn pc-sm" href={ templ.SafeURL(base + "/versions/" + num) }>{ tr(ctx, "shadowrocket.version.view") }</a>@optLink("pc-btn pc-sm", cond(ver.Number > 1, base+"/versions/"+num+"/diff"), tr(ctx, "shadowrocket.version.diff"))@optAct(!cur && canChange, confirmAct("shadowrocket.restore."+num, "shadowrocket.version.restore", base+"/versions/"+num+"/restore", ui.Ordinary, true, "", 1, tr(ctx, "shadowrocket.restore.title", A{"version": ver.Number}), tr(ctx, "shadowrocket.restore.body", A{"version": ver.Number})))</span>
+						</div>
+					}
+				}
+				@ui.Area(tr(ctx, "shadowrocket.area.fetches"), tr(ctx, "shadowrocket.fetches.kept")) {
+					@optP("subtle area-body", cond(len(v.Fetches) == 0, tr(ctx, "shadowrocket.fetches.none")))
+					for _, f := range v.Fetches {
+						<div class="row srfetch"><span class="subtle cut">{ loc.Time(f.At) }</span><span class="cut" title={ f.IP }>{ f.IP }</span>@optTitleSpan("ua subtle cut", f.UserAgent)</div>
+					}
+					@optPager("", v.OlderHref)
+				}
+				if canChange {
+					@ui.Area(tr(ctx, "shadowrocket.area.actions"), "") {
+						<div class="act-rows">
+							@ui.ActionRow(actG("shadowrocket.edit", base+"/edit", "", ui.Ordinary, true), tr(ctx, "shadowrocket.edit.what"))
+							@ui.ActionRow(confirmAct("shadowrocket.regenerate", "shadowrocket.regenerate", base+"/token", ui.Ordinary, true, "", 2, tr(ctx, "shadowrocket.regenerate.title", A{"name": v.C.Name}), tr(ctx, "shadowrocket.regenerate.body")), tr(ctx, "shadowrocket.regenerate.what"))
+							@ui.ActionRow(pick(v.C.Enabled, confirmAct("shadowrocket.disable", "shadowrocket.disable", base+"/disable", ui.Ordinary, true, "", 2, tr(ctx, "shadowrocket.disable.title", A{"name": v.C.Name}), tr(ctx, "shadowrocket.disable.body")), actP("shadowrocket.enable", base+"/enable", "", ui.Ordinary, true)), tr(ctx, pick(v.C.Enabled, "shadowrocket.disable.what", "shadowrocket.enable.what")))
+							@ui.ActionRow(confirmAct("shadowrocket.delete", "shadowrocket.delete", base+"/delete", ui.Danger, true, "x", 2, tr(ctx, "shadowrocket.delete.title", A{"name": v.C.Name}), tr(ctx, "shadowrocket.delete.body", A{"name": v.C.Name})), tr(ctx, "shadowrocket.delete.what"))
+						</div>
+					}
+				}
+				@ui.ActivityArea(tr(ctx, "shadowrocket.area.activity"), tr(ctx, "shadowrocket.activity.none"), "/activity?subject=shadowrocket:"+i64(v.C.ID), tr(ctx, "shadowrocket.activity.all"), v.Activity)
+			</div>
+		</div>
+	}
+}
+templ srVersionPage(s ui.Shell, c shadowrocket.Config, ver shadowrocket.Version, lines []ui.CodeLine) {
+	@ui.Layout(s) {
+		@pageHead(srCrumbs(ctx, c.ID, c.Name, "v"+strconv.Itoa(ver.Number)), s.Title, ver.Note)@ui.Code("base", lines)
+	}
+}
+templ srDiffPage(s ui.Shell, c shadowrocket.Config, d ui.DiffView) {
+	@ui.Layout(s) {
+		@pageHead(srCrumbs(ctx, c.ID, c.Name, tr(ctx, "shadowrocket.version.diff")), s.Title, "")@ui.Diff(d)
+	}
+}
+templ srEditPage(s ui.Shell, c shadowrocket.Config, listID int64, policy string, all []lists.List, errs map[string]string) {
+	@ui.Layout(s) {
+		@pageHead(srCrumbs(ctx, c.ID, c.Name, tr(ctx, "shadowrocket.edit")), s.Title, tr(ctx, "shadowrocket.edit.what"))
+		@ui.PostForm(srHref(c.ID)+"/edit", "form") {
+			@srListPolicyFields(all, listID, policy, errs)@ui.FormActions(tr(ctx, "shadowrocket.save"), "shadowrocket.save_edit", srHref(c.ID), ui.Primary)
+		}
+	}
+}
+templ srAgentFormPage(s ui.Shell, v ui.AgentFormView, hidden string) {
+	@ui.AgentFormPage(s, v) {
+		<p class="help">{ tr(ctx, "shadowrocket.agent.ctx") }</p>@optP("help", cond(hidden != "", tr(ctx, "shadowrocket.agent.hidden", A{"names": hidden})))
+	}
+}

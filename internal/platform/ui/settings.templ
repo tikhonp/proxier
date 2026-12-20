@@ -51,6 +51,33 @@ func visiblePages(g access.Grant, pages []SettingsPage) []SettingsPage {
 	return out
 }
 
+// SettingsSectionPage draws a standard single-section settings page inside SettingsLayout.
+templ SettingsSectionPage(s Shell, pages []SettingsPage, v SettingsSectionView) {
+	@SettingsLayout(s, pages, v.Slug) {
+		<div class="set-head">
+			<h2>{ i18n.T(ctx, v.TitleKey) }</h2>
+			if v.NoteKey != "" {
+				<p class="subtle">{ i18n.T(ctx, v.NoteKey) }</p>
+			}
+		</div>
+		if v.Saved {
+			<div class="form">
+				@Alert("pine", "status") {
+					{ i18n.T(ctx, "ui.saved") }
+				}
+			</div>
+		}
+		if v.Alert != nil {
+			@v.Alert
+		}
+		if len(v.Groups) > 0 {
+			@SettingsGroups(v.Groups, v.Values, v.Errors, v.Action)
+		} else {
+			@SettingsForm(v.Section, v.Values, v.Errors, v.Action)
+		}
+	}
+}
+
 // SettingsForm is the generic form of one settings section, drawn from its
 // fields. Labels come from settings.field.<key>, help from
 // settings.field.<key>.help.

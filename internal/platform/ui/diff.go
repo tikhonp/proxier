@@ -36,6 +36,14 @@ type DiffView struct {
 	Files []DiffFile
 }
 
+// SingleFileDiff builds a DiffView for one changed file's unified diff.
+func SingleFileDiff(path, unified string, split bool) DiffView {
+	if unified == "" {
+		return DiffView{Split: split}
+	}
+	return DiffView{Split: split, Files: []DiffFile{{Path: path, Change: "changed", Hunks: ParseUnified(unified)}}}
+}
+
 // ParseUnified reads the hunks of a unified diff (as go-udiff writes it).
 // The ---/+++ header lines are skipped.
 func ParseUnified(s string) []DiffHunk {

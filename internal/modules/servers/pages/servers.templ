@@ -1,278 +1,202 @@
 package pages
 
 import (
+	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 
+	"github.com/tikhonp/proxier/internal/modules/servers/aicheck"
+	"github.com/tikhonp/proxier/internal/modules/servers/provision"
+	"github.com/tikhonp/proxier/internal/modules/servers/retire"
+	"github.com/tikhonp/proxier/internal/modules/servers/store"
+	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/ui"
 )
 
-// ---------------------------------------------------------- new server
+templ serverSubPage(s ui.Shell, srv store.Server, crumb, title, note string) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: serverCrumbs(ctx, srv, crumb), Title: title, Note: note})
+		{ children... }
+	}
+}
+templ titleBlock(crumbs []ui.Crumb, title, stKind, stWord, note string) {
+	<div class="titleblock">
+		<div class="head">@ui.Crumbs(crumbs...)<div class="jobtitle"><h1>{ title }</h1>@optStatus(stKind, stWord)</div>@optP("subtle", note)</div>
+		<div class="actions">{ children... }</div>
+	</div>
+}
+templ actBtns(acts ...ui.Action) {
+	for _, a := range acts {
+		@ui.ActionButton(a)
+	}
+}
+templ fieldHelp(errMsg, help string) {
+	if errMsg != "" {
+		@ui.FieldErr(errMsg)
+	} else {
+		@optP("help", help)
+	}
+}
+templ checkHelp(name, label, help string, checked bool) {
+	<div class="field">@ui.CheckField(name, label, "", checked)<p class="help">{ help }</p></div>
+}
+templ optBand(kind, text string) {
+	if text != "" {
+		@ui.Band(kind) {
+			{ text }
+		}
+	}
+}
+templ optBandText(kind, title, body string) {
+	if title != "" {
+		@ui.BandText(kind, title, body)
+	}
+}
+templ optStatus(kind, word string) {
+	if word != "" {
+		@ui.Status(kind, word)
+	}
+}
+templ optSpan(cls, text string) {
+	if text != "" {
+		<span class={ cls }>{ text }</span>
+	}
+}
+templ optDiv(cls, text string) {
+	if text != "" {
+		<div class={ cls }>{ text }</div>
+	}
+}
+templ optP(cls, text string) {
+	if text != "" {
+		<p class={ cls }>{ text }</p>
+	}
+}
+templ optLink(href, cls, text string) {
+	if href != "" {
+		<a href={ templ.SafeURL(href) } class={ cls }>{ text }</a>
+	}
+}
+templ optTag(show bool) {
+	if show {
+		<span class="sm subtle">· { T(ctx, "servers.new.optional") }</span>
+	}
+}
+templ selOpts(opts []ui.FilterOption, sel string) {
+	for _, o := range opts {
+		<option value={ o.Value } selected?={ o.Value == sel }>{ o.Label }</option>
+	}
+}
+templ strRows(items []string) {
+	for _, x := range items {
+		<div class="row"><span class="bold">{ x }</span></div>
+	}
+}
+templ axisRow(axis []string) {
+	<div class="axis">
+		for _, a := range axis {
+			<span>{ a }</span>
+		}
+	</div>
+}
+templ maybePoll(id, href string) {
+	if href != "" {
+		@ui.Poll(id, href, "2s") {
+			{ children... }
+		}
+	} else {
+		<div id={ id }>{ children... }</div>
+	}
+}
+templ pauseRadios() {
+	<fieldset class="pause-opts">
+		<legend class="sm subtle">{ T(ctx, "health.pause.for") }</legend>
+		for i, o := range pauseChoices {
+			<label class="pc-opt"><input type="radio" name="d" value={ o[0] } checked?={ i == 0 }/> { T(ctx, o[1]) }</label>
+		}
+	</fieldset>
+}
+
+// ---- new server -------------------------------------------------------------
 
 templ newServerPage(s ui.Shell, v newView) {
 	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<nav class="crumbs" aria-label="Breadcrumb"><a href="/servers">{ i18n.T(ctx, "servers.title") }</a><span aria-hidden="true">/</span><span>{ i18n.T(ctx, "servers.new") }</span></nav>
-				<h1>{ i18n.T(ctx, "servers.new") }</h1>
-				<p class="subtle">{ i18n.T(ctx, "servers.new.note") }</p>
-			</div>
-		</div>
+		@ui.PageHead(ui.PageHeadView{Crumbs: []ui.Crumb{{Label: T(ctx, "servers.title"), Href: "/servers"}, {Label: T(ctx, "servers.new")}}, Title: T(ctx, "servers.new"), Note: T(ctx, "servers.new.note")})
 		if v.NoTemplates {
-			@ui.EmptyState(i18n.T(ctx, "servers.new.no_templates"), i18n.T(ctx, "servers.new.no_templates_next"))
+			@ui.EmptyState(T(ctx, "servers.new.no_templates"), T(ctx, "servers.new.no_templates_next"))
 		} else {
-			<form
-				method="post"
-				action="/servers"
-				class="newcols"
-				hx-post="/servers/new/summary"
-				hx-trigger="input delay:300ms, change"
-				hx-target="#summary"
-				hx-swap="innerHTML"
-				hx-params="not root_password"
-			>
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
+			<form method="post" action="/servers" class="newcols" hx-post="/servers/new/summary" hx-trigger="input delay:300ms, change" hx-target="#summary" hx-swap="innerHTML" hx-params="not root_password">
+				@ui.CSRFInput()
 				<div class="newform form">
-					if len(v.Errs) > 0 {
-						@ui.Alert("love", "alert") {
-							{ i18n.T(ctx, "servers.new.refused") }
-						}
-					}
-					<h2 class="grp">{ i18n.T(ctx, "servers.new.access") }</h2>
-					<div class="field">
-						<label for="srv-ip">{ i18n.T(ctx, "servers.new.ip") }</label>
-						<input id="srv-ip" class="pc-inp" name="ip" value={ v.IP } autocomplete="off" spellcheck="false" inputmode="decimal" placeholder="203.0.113.24" aria-invalid?={ v.Errs["ip"] != "" }/>
-						if v.Errs["ip"] != "" {
-							<p class="err" role="alert">{ v.Errs["ip"] }</p>
-						}
-						<p class="help">{ i18n.T(ctx, "servers.new.ip.help") }</p>
-					</div>
-					<details open?={ v.SSHIP != "" || v.Errs["ssh_ip"] != "" }>
-						<summary>{ i18n.T(ctx, "servers.new.network") }</summary>
-						<div class="field">
-							<label for="srv-ssh-ip">{ i18n.T(ctx, "servers.new.ssh_ip") }</label>
-							<input id="srv-ssh-ip" class="pc-inp" name="ssh_ip" value={ v.SSHIP } placeholder="100.64.0.10" autocomplete="off" spellcheck="false" aria-invalid?={ v.Errs["ssh_ip"] != "" }/>
-							if v.Errs["ssh_ip"] != "" {
-								<p class="err" role="alert">{ v.Errs["ssh_ip"] }</p>
-							}
-							<p class="help">{ i18n.T(ctx, "servers.new.ssh_ip.help") }</p>
-						</div>
-					</details>
-					<div class="field">
-						<label for="srv-access">{ i18n.T(ctx, "servers.new.access.how") }</label>
-						<select id="srv-access" class="pc-inp" name="access" aria-invalid?={ v.Errs["access"] != "" }>
-							<option value="password" selected?={ v.Access != "key" }>{ i18n.T(ctx, "servers.new.access.password") }</option>
-							<option value="key" selected?={ v.Access == "key" }>{ i18n.T(ctx, "servers.new.access.key") }</option>
-						</select>
-						if v.Errs["access"] != "" {
-							<p class="err" role="alert">{ v.Errs["access"] }</p>
-						}
-					</div>
-					<div class={ "field", templ.KV("hidden", v.Access == "key") } data-depends="access" data-when="password">
-						<label for="srv-pw">{ i18n.T(ctx, "servers.new.password") }</label>
-						<input id="srv-pw" class="pc-inp" type="password" name="root_password" autocomplete="new-password" disabled?={ v.Access == "key" } aria-invalid?={ v.Errs["root_password"] != "" }/>
-						if v.Errs["root_password"] != "" {
-							<p class="err" role="alert">{ v.Errs["root_password"] }</p>
-						} else {
-							<p class="help">{ i18n.T(ctx, "servers.new.password.help") }</p>
-						}
-					</div>
-					<div class={ "field", templ.KV("hidden", v.Access != "key") } data-depends="access" data-when="key">
-						<label for="srv-user">{ i18n.T(ctx, "servers.new.ssh_user") }</label>
-						<input id="srv-user" class="pc-inp" name="ssh_user" value={ v.SSHUser } disabled?={ v.Access != "key" } autocomplete="off" spellcheck="false" autocapitalize="none" aria-invalid?={ v.Errs["ssh_user"] != "" }/>
-						if v.Errs["ssh_user"] != "" {
-							<p class="err" role="alert">{ v.Errs["ssh_user"] }</p>
-						} else {
-							<p class="help">{ i18n.T(ctx, "servers.new.ssh_user.help") }</p>
-						}
-					</div>
+					@ui.OptAlert("love", "alert", pick(len(v.Errs) > 0, T(ctx, "servers.new.refused"), ""))
+					<h2 class="grp">{ T(ctx, "servers.new.access") }</h2>
+					<div class="field"><label for="srv-ip">{ T(ctx, "servers.new.ip") }</label><input id="srv-ip" class="pc-inp" name="ip" value={ v.IP } autocomplete="off" spellcheck="false" inputmode="decimal" placeholder="203.0.113.24" aria-invalid?={ v.Errs["ip"] != "" }/>@ui.FieldErr(v.Errs["ip"])<p class="help">{ T(ctx, "servers.new.ip.help") }</p></div>
+					<details open?={ v.SSHIP != "" || v.Errs["ssh_ip"] != "" }><summary>{ T(ctx, "servers.new.network") }</summary><div class="field"><label for="srv-ssh-ip">{ T(ctx, "servers.new.ssh_ip") }</label><input id="srv-ssh-ip" class="pc-inp" name="ssh_ip" value={ v.SSHIP } placeholder="100.64.0.10" autocomplete="off" spellcheck="false" aria-invalid?={ v.Errs["ssh_ip"] != "" }/>@ui.FieldErr(v.Errs["ssh_ip"])<p class="help">{ T(ctx, "servers.new.ssh_ip.help") }</p></div></details>
+					@ui.SelectField(ui.FieldView{ID: "srv-access", Name: "access", Label: T(ctx, "servers.new.access.how"), Value: pick(v.AccessMode == "key", "key", "password"), Err: v.Errs["access"]}, []ui.FilterOption{{Value: "password", Label: T(ctx, "servers.new.access.password")}, {Value: "key", Label: T(ctx, "servers.new.access.key")}})
+					<div class={ "field", templ.KV("hidden", v.AccessMode == "key") } data-depends="access" data-when="password"><label for="srv-pw">{ T(ctx, "servers.new.password") }</label><input id="srv-pw" class="pc-inp" type="password" name="root_password" autocomplete="new-password" disabled?={ v.AccessMode == "key" } aria-invalid?={ v.Errs["root_password"] != "" }/>@fieldHelp(v.Errs["root_password"], T(ctx, "servers.new.password.help"))</div>
+					<div class={ "field", templ.KV("hidden", v.AccessMode != "key") } data-depends="access" data-when="key"><label for="srv-user">{ T(ctx, "servers.new.ssh_user") }</label><input id="srv-user" class="pc-inp" name="ssh_user" value={ v.SSHUser } disabled?={ v.AccessMode != "key" } autocomplete="off" spellcheck="false" autocapitalize="none" aria-invalid?={ v.Errs["ssh_user"] != "" }/>@fieldHelp(v.Errs["ssh_user"], T(ctx, "servers.new.ssh_user.help"))</div>
 					<details class="srv-options" open?={ v.Setup == "minimal" || v.Port != "" && v.Port != "22" || v.Errs["setup"] != "" || v.Errs["ssh_port"] != "" }>
-						<summary>
-							{ i18n.T(ctx, "servers.new.options") }
-							<span class={ "sm subtle", templ.KV("hidden", v.Setup == "minimal") } data-depends="setup" data-when="full"> · { i18n.T(ctx, "servers.setup.full") }</span>
-							<span class={ "sm subtle", templ.KV("hidden", v.Setup != "minimal") } data-depends="setup" data-when="minimal"> · { i18n.T(ctx, "servers.new.setup.minimal") }</span>
-						</summary>
-						<div class="field">
-							<label for="srv-setup">{ i18n.T(ctx, "servers.new.setup") }</label>
-							<select id="srv-setup" class="pc-inp" name="setup" aria-invalid?={ v.Errs["setup"] != "" }>
-								<option value="full" selected?={ v.Setup != "minimal" }>{ i18n.T(ctx, "servers.new.setup.full") }</option>
-								<option value="minimal" selected?={ v.Setup == "minimal" }>{ i18n.T(ctx, "servers.new.setup.minimal") }</option>
-							</select>
-							if v.Errs["setup"] != "" {
-								<p class="err" role="alert">{ v.Errs["setup"] }</p>
-							}
-							<p class={ "help", templ.KV("hidden", v.Setup == "minimal") } data-depends="setup" data-when="full">{ i18n.T(ctx, "servers.new.setup.full.help") }</p>
-							<p class={ "help", templ.KV("hidden", v.Setup != "minimal") } data-depends="setup" data-when="minimal">{ i18n.T(ctx, "servers.new.setup.minimal.help") }</p>
-						</div>
-						<div class="field">
-							<label for="srv-port">{ i18n.T(ctx, "servers.new.port") }</label>
-							<input id="srv-port" class="pc-inp" name="ssh_port" value={ v.Port } placeholder="22" inputmode="numeric" autocomplete="off" aria-invalid?={ v.Errs["ssh_port"] != "" }/>
-							if v.Errs["ssh_port"] != "" {
-								<p class="err" role="alert">{ v.Errs["ssh_port"] }</p>
-							}
-						</div>
+						<summary>{ T(ctx, "servers.new.options") }<span class={ "sm subtle", templ.KV("hidden", v.Setup == "minimal") } data-depends="setup" data-when="full"> · { T(ctx, "servers.setup.full") }</span><span class={ "sm subtle", templ.KV("hidden", v.Setup != "minimal") } data-depends="setup" data-when="minimal"> · { T(ctx, "servers.new.setup.minimal") }</span></summary>
+						<div class="field"><label for="srv-setup">{ T(ctx, "servers.new.setup") }</label><select id="srv-setup" class="pc-inp" name="setup" aria-invalid?={ v.Errs["setup"] != "" }><option value="full" selected?={ v.Setup != "minimal" }>{ T(ctx, "servers.new.setup.full") }</option><option value="minimal" selected?={ v.Setup == "minimal" }>{ T(ctx, "servers.new.setup.minimal") }</option></select>@ui.FieldErr(v.Errs["setup"])<p class={ "help", templ.KV("hidden", v.Setup == "minimal") } data-depends="setup" data-when="full">{ T(ctx, "servers.new.setup.full.help") }</p><p class={ "help", templ.KV("hidden", v.Setup != "minimal") } data-depends="setup" data-when="minimal">{ T(ctx, "servers.new.setup.minimal.help") }</p></div>
+						@ui.TextField(ui.FieldView{ID: "srv-port", Name: "ssh_port", Label: T(ctx, "servers.new.port"), Value: v.Port, Placeholder: "22", Err: v.Errs["ssh_port"], Autocomplete: "off"})
 					</details>
-					<h2 class="grp">{ i18n.T(ctx, "servers.new.country") }</h2>
+					<h2 class="grp">{ T(ctx, "servers.new.country") }</h2>
 					@countryPick(v, false)
 					<datalist id="countries">
 						for _, label := range v.Countries {
 							<option value={ label }></option>
 						}
 					</datalist>
-					<div class="field">
-						<label for="srv-host">
-							{ i18n.T(ctx, "servers.new.hostname") }
-							<span class="sm subtle">· { i18n.T(ctx, "servers.new.optional") }</span>
-						</label>
-						<input id="srv-host" class="pc-inp" name="hostname" value={ v.Hostname } placeholder="vpn.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-invalid?={ v.Errs["hostname"] != "" }/>
-						if v.Errs["hostname"] != "" {
-							<p class="err" role="alert">{ v.Errs["hostname"] }</p>
-						} else {
-							<p class="help">{ i18n.T(ctx, "servers.new.hostname.help") }</p>
-						}
-					</div>
+					<div class="field"><label for="srv-host">{ T(ctx, "servers.new.hostname") } @optTag(true)</label><input id="srv-host" class="pc-inp" name="hostname" value={ v.Hostname } placeholder="vpn.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-invalid?={ v.Errs["hostname"] != "" }/>@fieldHelp(v.Errs["hostname"], T(ctx, "servers.new.hostname.help"))</div>
 					<details class="srv-options" open?={ v.hasAddresses() }>
-						<summary>{ i18n.T(ctx, "servers.new.addresses") } <span class="sm subtle">· { i18n.T(ctx, "servers.new.optional") }</span></summary>
+						<summary>{ T(ctx, "servers.new.addresses") } @optTag(true)</summary>
 						<div class="field">
 							<div id="addr-rows">
 								for i, a := range v.Addresses {
-									<div data-addr-entry>
-										<div class="inline" data-addr-row>
-											<input class="pc-inp" name="add_ip" value={ a.IP } placeholder="203.0.113.25" autocomplete="off" spellcheck="false" inputmode="decimal" aria-label={ i18n.T(ctx, "servers.new.addr.ip") } aria-invalid?={ v.Errs["addr_ip_" + strconv.Itoa(i)] != "" }/>
-											<input class="pc-inp" name="add_host" value={ a.Hostname } placeholder="alt.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-label={ i18n.T(ctx, "servers.new.addr.hostname") } aria-invalid?={ v.Errs["addr_host_" + strconv.Itoa(i)] != "" }/>
-											<button type="button" class="pc-btn pc-sm pc-ghost" data-addr-remove>{ i18n.T(ctx, "servers.new.addr.remove") }</button>
-										</div>
-										if err := v.Errs["addr_ip_" + strconv.Itoa(i)]; err != "" {
-											<p class="err" role="alert">{ err }</p>
-										}
-										if err := v.Errs["addr_host_" + strconv.Itoa(i)]; err != "" {
-											<p class="err" role="alert">{ err }</p>
-										}
-									</div>
+									<div data-addr-entry><div class="inline" data-addr-row><input class="pc-inp" name="add_ip" value={ a.IP } placeholder="203.0.113.25" autocomplete="off" spellcheck="false" inputmode="decimal" aria-label={ T(ctx, "servers.new.addr.ip") } aria-invalid?={ v.Errs["addr_ip_"+itoa(i)] != "" }/><input class="pc-inp" name="add_host" value={ a.Hostname } placeholder="alt.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-label={ T(ctx, "servers.new.addr.hostname") } aria-invalid?={ v.Errs["addr_host_"+itoa(i)] != "" }/><button type="button" class="pc-btn pc-sm pc-ghost" data-addr-remove>{ T(ctx, "servers.new.addr.remove") }</button></div>@ui.FieldErr(v.Errs["addr_ip_"+itoa(i)])@ui.FieldErr(v.Errs["addr_host_"+itoa(i)])</div>
 								}
 							</div>
-							<button type="button" class="pc-btn pc-sm" data-addr-add>{ i18n.T(ctx, "servers.new.addr.add") }</button>
-							<p class="help">{ i18n.T(ctx, "servers.new.addresses.help") }</p>
+							<button type="button" class="pc-btn pc-sm" data-addr-add>{ T(ctx, "servers.new.addr.add") }</button><p class="help">{ T(ctx, "servers.new.addresses.help") }</p>
 						</div>
 					</details>
-					<h2 class="grp">{ i18n.T(ctx, "servers.new.template") }</h2>
-					<div class="field">
-						<label for="srv-tpl">{ i18n.T(ctx, "servers.new.template") }</label>
-						<div class="inline">
-							<select id="srv-tpl" class="pc-inp" name="template">
-								for _, t := range v.Templates {
-									<option value={ strconv.FormatInt(t.ID, 10) } selected?={ t.Selected }>{ t.Name }</option>
-								}
-							</select>
-							@versionPick(v, false)
-						</div>
-						for _, k := range []string{"template", "version"} {
-							if v.Errs[k] != "" {
-								<p class="err" role="alert">{ v.Errs[k] }</p>
-							}
-						}
-					</div>
+					<h2 class="grp">{ T(ctx, "servers.new.template") }</h2>
+					<div class="field"><label for="srv-tpl">{ T(ctx, "servers.new.template") }</label><div class="inline"><select id="srv-tpl" class="pc-inp" name="template">@selOpts(v.Templates, i64(v.TemplateID))</select>@versionPick(v, false)</div>@ui.FieldErr(v.Errs["template"])@ui.FieldErr(v.Errs["version"])</div>
 					@paramsArea(v, false)
-					<div class="field">
-						<label for="srv-notes">{ i18n.T(ctx, "servers.new.notes") }</label>
-						<textarea id="srv-notes" class="pc-inp" name="notes" rows="3" placeholder={ i18n.T(ctx, "servers.new.notes.placeholder") }>{ v.Notes }</textarea>
-						if v.Errs["notes"] != "" {
-							<p class="err" role="alert">{ v.Errs["notes"] }</p>
-						}
-					</div>
-					<div class="form-actions">
-						<button type="submit" class="pc-btn pc-pri">{ v.CreateLabel }</button>
-						<a href="/servers" class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-						<span class="sm subtle">{ i18n.T(ctx, "servers.new.create.note") }</span>
-					</div>
+					@ui.TextareaField(ui.FieldView{ID: "srv-notes", Name: "notes", Label: T(ctx, "servers.new.notes"), Value: v.Notes, Placeholder: T(ctx, "servers.new.notes.placeholder"), Err: v.Errs["notes"]}, 3)
+					<div class="form-actions"><button type="submit" class="pc-btn pc-pri">{ v.CreateLabel }</button>@ui.CancelLink("/servers")<span class="sm subtle">{ T(ctx, "servers.new.create.note") }</span></div>
 				</div>
 				<aside class="newsum" aria-labelledby="sum-h">
-					<div class="stick">
-						<h2 id="sum-h">{ i18n.T(ctx, "servers.new.summary") }</h2>
-						<div id="summary">
-							@summaryBody(v)
-						</div>
-						if v.Errs["dns"] != "" {
-							<p class="err" role="alert">{ v.Errs["dns"] }</p>
-						}
-					</div>
+					<div class="stick"><h2 id="sum-h">{ T(ctx, "servers.new.summary") }</h2><div id="summary">@summaryBody(v)</div>@ui.FieldErr(v.Errs["dns"])</div>
 				</aside>
 			</form>
 		}
 	}
 }
-
-// countryPick is the country picker: a field that searches the list of
-// countries (the datalist beside it, left out of the swap so the summary's
-// answer stays small), the country the IP suggested last and the hint. As the
-// answer to the summary it swaps itself out of band (oob), and only when the
-// IP suggests another country into a field the admin hasn't chosen in.
 templ countryPick(v newView, oob bool) {
-	<div id="country-pick" class="field" if oob { hx-swap-oob="true" }>
-		<label for="srv-country">{ i18n.T(ctx, "servers.new.country") }</label>
-		<input
-			id="srv-country"
-			class="pc-inp"
-			name="country"
-			list="countries"
-			value={ v.Country }
-			placeholder={ i18n.T(ctx, "servers.new.country.placeholder") }
-			autocomplete="off"
-			spellcheck="false"
-			aria-describedby="country-hint"
-			aria-invalid?={ v.Errs["country"] != "" }
-		/>
-		<input type="hidden" name="country_auto" value={ v.Auto }/>
-		@countryHint(v, false)
-	</div>
+	<div id="country-pick" class="field" if oob { hx-swap-oob="true" }><label for="srv-country">{ T(ctx, "servers.new.country") }</label><input id="srv-country" class="pc-inp" name="country" list="countries" value={ v.Country } placeholder={ T(ctx, "servers.new.country.placeholder") } autocomplete="off" spellcheck="false" aria-describedby="country-hint" aria-invalid?={ v.Errs["country"] != "" }/><input type="hidden" name="country_auto" value={ v.Auto }/>@countryHint(v, false)</div>
 }
-
-// countryHint is the line under the picker: an error, the IP's suggestion
-// while it stands, or the help. The summary swaps it alone when it keeps the
-// field, so a suggestion the admin has since overridden no longer shows.
 templ countryHint(v newView, oob bool) {
 	if v.Errs["country"] != "" {
 		<p class="err" role="alert" id="country-hint" if oob { hx-swap-oob="true" }>{ v.Errs["country"] }</p>
-	} else if v.Hint != "" {
-		<p class="help" id="country-hint" if oob { hx-swap-oob="true" }>{ v.Hint }</p>
 	} else {
-		<p class="help" id="country-hint" if oob { hx-swap-oob="true" }>{ i18n.T(ctx, "servers.new.country.help") }</p>
+		<p class="help" id="country-hint" if oob { hx-swap-oob="true" }>{ pick(v.Hint != "", v.Hint, T(ctx, "servers.new.country.help")) }</p>
 	}
 }
-
 templ versionPick(v newView, oob bool) {
-	<select id="srv-ver" class="pc-inp" name="version" aria-label={ i18n.T(ctx, "servers.new.version") } if oob { hx-swap-oob="true" }>
-		for _, ver := range v.Versions {
-			<option value={ strconv.Itoa(ver.Number) } selected?={ ver.Selected }>{ ver.Label }</option>
-		}
-	</select>
+	<select id="srv-ver" class="pc-inp" name="version" aria-label={ T(ctx, "servers.new.version") } if oob { hx-swap-oob="true" }>@selOpts(v.Versions, itoa(v.Version))</select>
 }
-
-// paramsArea holds the parameters of the chosen version, and the key that says
-// for which version they were made.
 templ paramsArea(v newView, oob bool) {
-	<div id="params" if oob { hx-swap-oob="true" }>
-		<input type="hidden" id="params_for" name="params_for" value={ v.ParamsFor }/>
-		@paramInputs(v.Params)
-	</div>
+	<div id="params" if oob { hx-swap-oob="true" }><input type="hidden" id="params_for" name="params_for" value={ v.ParamsFor }/>@paramInputs(v.Params)</div>
 }
-
-// paramInputs are the fields of a version's parameters.
 templ paramInputs(fields []paramField) {
 	for _, p := range fields {
 		<div class="field">
-			<label for={ "p-" + p.Name }>
-				{ p.Label }
-				if !p.Required {
-					<span class="sm subtle">· { i18n.T(ctx, "servers.new.optional") }</span>
-				}
-			</label>
+			<label for={ "p-" + p.Name }>{ p.Label } @optTag(!p.Required)</label>
 			switch p.Type {
 				case "bool":
-					<select id={ "p-" + p.Name } class="pc-inp" name={ p.Name }>
-						<option value="false" selected?={ p.Value != "true" }>{ i18n.T(ctx, "servers.no") }</option>
-						<option value="true" selected?={ p.Value == "true" }>{ i18n.T(ctx, "servers.yes") }</option>
-					</select>
+					<select id={ "p-" + p.Name } class="pc-inp" name={ p.Name }><option value="false" selected?={ p.Value != "true" }>{ T(ctx, "servers.no") }</option><option value="true" selected?={ p.Value == "true" }>{ T(ctx, "servers.yes") }</option></select>
 				case "choice":
 					<select id={ "p-" + p.Name } class="pc-inp" name={ p.Name }>
 						for _, o := range p.Options {
@@ -282,102 +206,62 @@ templ paramInputs(fields []paramField) {
 				case "text":
 					<textarea id={ "p-" + p.Name } class="pc-inp" name={ p.Name } rows="4" aria-invalid?={ p.Err != "" }>{ p.Value }</textarea>
 				default:
-					<input
-						id={ "p-" + p.Name }
-						class="pc-inp"
-						name={ p.Name }
-						value={ p.Value }
-						type={ p.inputType() }
-						inputmode={ p.inputMode() }
-						autocomplete="off"
-						spellcheck="false"
-						aria-invalid?={ p.Err != "" }
-					/>
+					<input id={ "p-" + p.Name } class="pc-inp" name={ p.Name } value={ p.Value } type={ p.inputType() } inputmode={ p.inputMode() } autocomplete="off" spellcheck="false" aria-invalid?={ p.Err != "" }/>
 			}
-			if p.Err != "" {
-				<p class="err" role="alert">{ p.Err }</p>
-			} else if p.Help != "" {
-				<p class="help">{ p.Help }</p>
-			}
+			@fieldHelp(p.Err, p.Help)
 		</div>
 	}
 }
-
 templ summaryBody(v newView) {
 	if v.Sum.Name == "" {
-		<p class="subtle">{ i18n.T(ctx, "servers.new.summary.empty") }</p>
+		<p class="subtle">{ T(ctx, "servers.new.summary.empty") }</p>
 	} else {
 		<dl class="kv">
-			<dt>{ i18n.T(ctx, "servers.new.sum.name") }</dt>
-			<dd>
-				<span class="bold">{ v.Sum.Name }</span>
-				<div class="sm subtle">{ i18n.T(ctx, "servers.new.sum.name.note") }</div>
-			</dd>
+			<dt>{ T(ctx, "servers.new.sum.name") }</dt><dd><span class="bold">{ v.Sum.Name }</span><div class="sm subtle">{ T(ctx, "servers.new.sum.name.note") }</div></dd>
 			if v.Sum.SSHIP != "" {
-				<dt>{ i18n.T(ctx, "servers.new.ssh_ip") }</dt>
-				<dd>{ v.Sum.SSHIP }</dd>
+				<dt>{ T(ctx, "servers.new.ssh_ip") }</dt><dd>{ v.Sum.SSHIP }</dd>
 			}
-			<dt>{ i18n.T(ctx, "servers.new.sum.host") }</dt>
-			<dd>
-				{ v.Sum.ManagementHostname }
-				<div class="sm subtle">{ i18n.T(ctx, "servers.new.sum.host.note") }</div>
-			</dd>
-			<dt>{ i18n.T(ctx, "servers.new.sum.dns") }</dt>
+			<dt>{ T(ctx, "servers.new.sum.host") }</dt><dd>{ v.Sum.ManagementHostname }<div class="sm subtle">{ T(ctx, "servers.new.sum.host.note") }</div></dd>
+			<dt>{ T(ctx, "servers.new.sum.dns") }</dt>
 			<dd>
 				{ v.Sum.DNSRecord }
 				if v.Sum.ManualDNS {
-					<div class="sm subtle">{ i18n.T(ctx, "servers.new.sum.dns.manual") }</div>
+					<div class="sm subtle">{ T(ctx, "servers.new.sum.dns.manual") }</div>
 					if v.Sum.DNSFound != "" {
-						<div class="sm" role="status">{ i18n.T(ctx, "servers.new.sum.dns.found", i18n.Args{"said": v.Sum.DNSFound}) }</div>
+						<div class="sm" role="status">{ T(ctx, "servers.new.sum.dns.found", A{"said": v.Sum.DNSFound}) }</div>
 					}
-					<button
-						type="button"
-						disabled?={ v.SkipDNS }
-						class="pc-btn pc-sm"
-						hx-post="/servers/new/summary"
-						hx-vals='{"check_dns": "1"}'
-						hx-params="not root_password"
-						hx-target="#summary"
-						hx-swap="innerHTML"
-						data-action="srv.check_dns"
-					>{ i18n.T(ctx, "servers.new.sum.dns.check") }</button>
-					<div class="field">
-						<label class="check"><input type="checkbox" name="skip_dns" value="1" checked?={ v.SkipDNS } aria-describedby="skip-dns-help"/> <span>{ i18n.T(ctx, "servers.new.skip_dns") }</span></label>
-						<p id="skip-dns-help" class="help">{ i18n.T(ctx, "servers.new.skip_dns.help") }</p>
-					</div>
+					<button type="button" disabled?={ v.SkipDNS } class="pc-btn pc-sm" hx-post="/servers/new/summary" hx-vals='{"check_dns": "1"}' hx-params="not root_password" hx-target="#summary" hx-swap="innerHTML" data-action="srv.check_dns">{ T(ctx, "servers.new.sum.dns.check") }</button>
+					<div class="field"><label class="check"><input type="checkbox" name="skip_dns" value="1" checked?={ v.SkipDNS } aria-describedby="skip-dns-help"/> <span>{ T(ctx, "servers.new.skip_dns") }</span></label><p id="skip-dns-help" class="help">{ T(ctx, "servers.new.skip_dns.help") }</p></div>
 				} else {
 					<div class="sm subtle">proxier:{ v.Sum.Name }</div>
 				}
 			</dd>
 			if len(v.Sum.Addresses) > 0 {
-				<dt>{ i18n.T(ctx, "servers.new.sum.addresses") }</dt>
+				<dt>{ T(ctx, "servers.new.sum.addresses") }</dt>
 				<dd>
 					for _, a := range v.Sum.Addresses {
 						<div>{ a }</div>
 					}
-					<div class="sm subtle">{ i18n.T(ctx, "servers.new.sum.addresses.note") }</div>
+					<div class="sm subtle">{ T(ctx, "servers.new.sum.addresses.note") }</div>
 				</dd>
 			}
-			<dt>{ i18n.T(ctx, "servers.new.sum.endpoints") }</dt>
+			<dt>{ T(ctx, "servers.new.sum.endpoints") }</dt>
 			<dd>
 				for _, e := range v.Sum.Endpoints {
-					<div>{ i18n.T(ctx, "servers.new.sum.shown_as") } “{ e }”</div>
+					<div>{ T(ctx, "servers.new.sum.shown_as") } “{ e }”</div>
 				}
 			</dd>
 		</dl>
 	}
 	if len(v.SumErrors) > 0 {
-		<h3 class="grp">{ i18n.T(ctx, "servers.new.sum.look") }</h3>
+		<h3 class="grp">{ T(ctx, "servers.new.sum.look") }</h3>
 		<ul class="warnlist">
-			for _, e := range v.SumErrors {
-				<li>{ e }</li>
+			for _, item := range v.SumErrors {
+				<li>{ item }</li>
 			}
 		</ul>
 	}
 }
-
-// summaryFragment is the live summary's answer: the panel, and, out of band,
-// the fields the new state changes.
 templ summaryFragment(v newView, params, country bool) {
 	@summaryBody(v)
 	if country {
@@ -386,454 +270,775 @@ templ summaryFragment(v newView, params, country bool) {
 		@countryHint(v, true)
 	}
 	if params {
-		@versionPick(v, true)
-		@paramsArea(v, true)
+		@versionPick(v, true)@paramsArea(v, true)
 	}
 }
 
-// --------------------------------------------------------- the server page
+// ---- server overview --------------------------------------------------------
 
-templ serverTabs(v serverView, tab string) {
-	<nav class="tabs" aria-label={ i18n.T(ctx, "servers.tabs") }>
-		<a href={ templ.SafeURL(serverHref(v.S.ID)) } if tab == "overview" { aria-current="page" }>{ i18n.T(ctx, "servers.tab.overview") }</a>
-		if v.S.State == "active" && !v.Retiring {
-			<a href={ templ.SafeURL(serverHref(v.S.ID) + "/health") } if tab == "health" { aria-current="page" }>{ i18n.T(ctx, "servers.tab.health") }</a>
-			<a href={ templ.SafeURL(serverHref(v.S.ID) + "/stats") } if tab == "stats" { aria-current="page" }>{ i18n.T(ctx, "servers.tab.stats") }</a>
-		}
-		if v.S.State != "provisioning" {
-			<a href={ templ.SafeURL(serverHref(v.S.ID) + "/stack") } if tab == "stack" { aria-current="page" }>{ i18n.T(ctx, "servers.tab.stack") }</a>
-		}
-		<a href={ templ.SafeURL("/jobs?subject=server:" + strconv.FormatInt(v.S.ID, 10)) }>{ i18n.T(ctx, "servers.tab.jobs") }</a>
-		<a href={ templ.SafeURL("/activity?subject=server:" + strconv.FormatInt(v.S.ID, 10)) }>{ i18n.T(ctx, "servers.tab.activity") }</a>
-	</nav>
-}
-
-// serverHead is the title block and the tabs every tab of a server shares.
-templ serverHead(v serverView, tab string) {
+templ serverHead(s store.Server, retireFailed bool, tab string) {
+	{{ k, w := stateKind(ctx, s) }}
 	<div class="titleblock">
 		<div class="head">
-			<nav class="crumbs" aria-label="Breadcrumb"><a href="/servers">{ i18n.T(ctx, "servers.title") }</a><span aria-hidden="true">/</span><span>{ v.S.Name }</span></nav>
-			<div class="jobtitle">
-				<h1>{ v.Flag } { v.S.Name }</h1>
-				@ui.Status(v.Kind, v.Word)
-				if v.Reason != "" {
-					<span class="sm subtle">{ v.Reason }</span>
-				}
-			</div>
-			<p class="subtle facts"><span>{ countryName(ctx, v.S.Country) }</span> · <span>{ v.S.IP }</span> · <span title={ v.S.ManagementHostname }>{ v.S.ManagementHostname }</span></p>
-			if v.S.SSHIP != "" {
-				<p class="sm subtle">{ i18n.T(ctx, "servers.new.ssh_ip") }: { v.S.SSHIP }</p>
-			}
+			@ui.Crumbs(serverCrumbs(ctx, s, "")...)
+			<div class="jobtitle"><h1>{ flag(s.Country) } { s.Name }</h1>@ui.Status(k, w)@optSpan("sm subtle", reasonText(ctx, s.HealthReason))</div>
+			<p class="subtle facts"><span>{ countryName(ctx, s.Country) }</span> · <span>{ s.IP }</span> · <span title={ s.ManagementHostname }>{ s.ManagementHostname }</span></p>
+			@optP("sm subtle", pick(s.SSHIP != "", T(ctx, "servers.new.ssh_ip")+": "+s.SSHIP, ""))
 		</div>
-		<div class="actions">
-			if v.CanCancel {
-				@ui.ActionButton(ui.Action{
-					ID: "server.cancel", Label: "servers.cancel", Method: "POST", Href: serverHref(v.S.ID) + "/cancel",
-					Confirm: &ui.Confirm{Strength: 1, Title: i18n.T(ctx, "servers.cancel"), Body: i18n.T(ctx, "servers.cancel.body")},
-				})
-			}
-			if v.CanRetry {
-				@ui.ActionButton(ui.Action{ID: "server.retry", Label: "servers.retry", Method: "GET", Href: serverHref(v.S.ID) + "/retry", Kind: ui.Primary, Key: "r"})
-			}
-			if v.CanActivateAnyway {
-				@ui.ActionButton(ui.Action{
-					ID: "server.activate", Label: "servers.activate", Method: "POST", Href: serverHref(v.S.ID) + "/activate",
-					Confirm: &ui.Confirm{
-						Strength: 2, Title: i18n.T(ctx, "servers.activate.title", i18n.Args{"name": v.S.Name}), Body: v.S.FailedError,
-						Consequences: []string{i18n.T(ctx, "servers.activate.c1"), i18n.T(ctx, "servers.activate.c2")},
-					},
-				})
-			}
-			if v.RetireFailed {
-                @ui.ActionButton(ui.Action{ID: "server.retire.skip_stack", Label: "servers.retire.skip_stack", Method: "POST", Href: serverHref(v.S.ID) + "/retire/retry?skip_stack=1", Confirm: &ui.Confirm{Strength: 2, Title: i18n.T(ctx, "servers.retire.skip_stack"), Body: i18n.T(ctx, "servers.retire.skip_stack.body")}})
-				@ui.ActionButton(ui.Action{ID: "server.retire.retry", Label: "servers.retire.retry", Method: "POST", Href: serverHref(v.S.ID) + "/retire/retry", Kind: ui.Primary, Key: "r"})
-			}
-			if v.S.State == "active" && !v.Retiring {
-				@ui.ActionButton(ui.Action{ID: "health.run", Label: "health.run", Method: "POST", Href: serverHref(v.S.ID) + "/checks/run", Key: "r"})
-				@ui.ActionButton(ui.Action{ID: "server.redeploy", Label: "servers.act.redeploy", Method: "GET", Href: serverHref(v.S.ID) + "/redeploy", Kind: ui.Primary, Key: "d"})
-			}
-			if !v.Retiring && !v.Retired {
-				@ui.ActionButton(ui.Action{ID: "server.retire", Label: "servers.retire", Method: "GET", Href: serverHref(v.S.ID) + "/retire", Kind: ui.Danger, Key: "x"})
-			}
-		</div>
+		<div class="actions">@actBtns(serverHeadActions(ctx, s, retireFailed)...)</div>
 	</div>
-	@serverTabs(v, tab)
+	<nav class="tabs" aria-label={ T(ctx, "servers.tabs") }>
+		for _, tb := range serverTabs(ctx, s) {
+			<a href={ templ.SafeURL(tb[1]) } if tb[0] != "" && tab == tb[0] { aria-current="page" }>{ tb[2] }</a>
+		}
+	</nav>
 }
-
-// jobPanel is the steps and the live log of a job on the server's page.
 templ jobPanel(j *jobSide, title string) {
-	<div class="jobcols">
-		<aside class="jobside">
-			<section>
-				<div class="pc-title"><h2>{ title }</h2></div>
-				@ui.JobSteps(j.Steps)
-			</section>
-		</aside>
-		<section class="jobmain" aria-labelledby="srv-log-h">
-			<div class="pc-title">
-				<h2 id="srv-log-h">{ i18n.T(ctx, "job.log") }</h2>
-				<span class="flex1"></span>
-				@ui.LogTools(j.Stream != "")
-				<a class="pc-btn pc-sm" href={ templ.SafeURL(j.Href) }>{ i18n.T(ctx, "servers.provision.open_job") }</a>
-			</div>
-			@ui.JobLog(j.Stream, j.Reload, j.Lines)
-		</section>
-	</div>
+	if j != nil {
+		<div class="jobcols">
+			<aside class="jobside"><section><div class="pc-title"><h2>{ title }</h2></div>@ui.JobSteps(j.Steps)</section></aside>
+			<section class="jobmain" aria-labelledby="srv-log-h"><div class="pc-title"><h2 id="srv-log-h">{ T(ctx, "job.log") }</h2><span class="flex1"></span>@ui.LogTools(j.Stream != "")<a class="pc-btn pc-sm" href={ templ.SafeURL(j.Href) }>{ T(ctx, "servers.provision.open_job") }</a></div>@ui.JobLog(j.Stream, j.Reload, j.Lines)</section>
+		</div>
+	}
 }
-
 templ serverOverviewPage(s ui.Shell, v serverView) {
+	{{ k, w := stateKind(ctx, v.S) }}
 	@ui.Layout(s) {
-		@serverHead(v, "overview")
-		if v.Saved {
-			@ui.Alert("pine", "status") {
-				{ i18n.T(ctx, "servers.notes.saved") }
-			}
-		}
-		if v.Retired {
-			@ui.Band("iris") {
-				<span class="bold">{ i18n.T(ctx, "servers.retired.on", i18n.Args{"date": v.RetiredOn}) }</span>
-				<span>{ i18n.T(ctx, "servers.retired.note") }</span>
-			}
-		}
-		if v.Retiring && !v.RetireFailed {
-			@ui.Band("gold") {
-				<span class="bold">{ i18n.T(ctx, "servers.retiring.title") }</span>
-				<span>{ i18n.T(ctx, "servers.retiring.note") }</span>
-			}
-		}
+		@serverHead(v.S, v.RetireFailed, "overview")
+		@ui.OptAlert("pine", "status", pick(v.Saved, T(ctx, "servers.notes.saved"), ""))
+		@optBandText("iris", pick(v.S.State == "retired", T(ctx, "servers.retired.on", A{"date": pick(!v.S.RetiredAt.IsZero(), fmtTime(ctx, v.S.RetiredAt.Time), "")}), ""), T(ctx, "servers.retired.note"))
+		@optBandText("gold", pick(v.S.Retiring() && !v.RetireFailed, T(ctx, "servers.retiring.title"), ""), T(ctx, "servers.retiring.note"))
 		if v.RetireFailed {
-			@ui.Band("love") {
-				<span class="bold">{ i18n.T(ctx, "servers.retire.failed_at", i18n.Args{"step": v.RetireStep}) }</span>
-				<span>{ v.RetireErr }</span>
-				<span class="subtle">{ i18n.T(ctx, "servers.retire.failed_note") }</span>
+			@ui.BandText("love", T(ctx, "servers.retire.failed_at", A{"step": v.RetireStep}), v.RetireErr) {
+				<span class="subtle">{ T(ctx, "servers.retire.failed_note") }</span>
 			}
 		}
-		if v.RetireJob != nil {
-			@jobPanel(v.RetireJob, i18n.T(ctx, "servers.retire.steps"))
-		}
-		if v.S.State == "failed" && !v.Retiring {
-			@ui.Band("love") {
-				<span class="bold">{ i18n.T(ctx, "servers.failed.at", i18n.Args{"step": i18n.T(ctx, "job.servers.provision.step."+v.S.FailedStep)}) }</span>
-				<span>{ v.S.FailedError }</span>
-			}
+		@jobPanel(v.RetireJob, T(ctx, "servers.retire.steps"))
+		if v.S.State == "failed" && !v.S.Retiring() {
+			@ui.BandText("love", T(ctx, "servers.failed.at", A{"step": T(ctx, "job.servers.provision.step."+v.S.FailedStep)}), v.S.FailedError)
 		}
 		if v.Rollback != nil {
-			@ui.Band("gold") {
-				<span class="bold">{ i18n.T(ctx, "servers.rollback.band", i18n.Args{"kind": v.Rollback.Kind}) }</span>
-				<span>{ v.Rollback.Error }</span>
-				<a class="pc-btn pc-sm" href={ templ.SafeURL(v.Rollback.JobHref) }>{ i18n.T(ctx, "servers.provision.open_job") }</a>
+			@ui.BandText("gold", T(ctx, "servers.rollback.band", A{"kind": v.Rollback.Kind}), v.Rollback.Error) {
+				<a class="pc-btn pc-sm" href={ templ.SafeURL(v.Rollback.JobHref) }>{ T(ctx, "servers.provision.open_job") }</a>
 			}
 		}
-		if v.S.State == "active" && !v.Retiring && (v.S.Health == "degraded" || v.S.Health == "blocked" || v.S.Health == "down") {
-			@ui.Band(overviewBandKind(v.Kind)) {
-				@ui.Status(v.Kind, v.Word)
-				if v.Reason != "" {
-					<span>{ v.Reason }</span>
-				}
-				<span class="flex1"></span>
-				<a class="pc-btn pc-sm" href={ templ.SafeURL(serverHref(v.S.ID) + "/health") }>{ i18n.T(ctx, "servers.tab.health") } →</a>
+		if v.S.State == "active" && !v.S.Retiring() && (v.S.Health == "degraded" || v.S.Health == "blocked" || v.S.Health == "down") {
+			@ui.Band(pick(k == "broken", "love", pick(k == "blocked", "iris", pick(k == "look", "gold", "pine")))) {
+				@ui.Status(k, w)@optSpan("", reasonText(ctx, v.S.HealthReason))<span class="flex1"></span><a class="pc-btn pc-sm" href={ templ.SafeURL(serverHref(v.S.ID) + "/health") }>{ T(ctx, "servers.tab.health") } →</a>
 			}
 		}
-		if v.Job != nil {
-			@jobPanel(v.Job, i18n.T(ctx, "servers.provision.steps"))
-		}
-		if v.Change != nil {
-			@jobPanel(v.Change, i18n.T(ctx, "servers.change.steps"))
-		}
-		@ui.Area(i18n.T(ctx, "servers.area.identity"), "") {
+		@jobPanel(v.Job, T(ctx, "servers.provision.steps"))@jobPanel(v.Change, T(ctx, "servers.change.steps"))
+		@ui.Area(T(ctx, "servers.area.identity"), "") {
 			<dl class="kv area-body">
-				<dt>{ i18n.T(ctx, "servers.kv.country") }</dt>
-				<dd>{ v.Flag } { countryName(ctx, v.S.Country) } · { v.S.Country }</dd>
-				<dt>{ i18n.T(ctx, "servers.kv.ip") }</dt>
-				<dd>{ v.S.IP }:{ strconv.Itoa(v.S.SSHPort) }</dd>
-				<dt>{ i18n.T(ctx, "servers.kv.access") }</dt>
-				<dd>
-					if v.S.KeyAccess() {
-						{ i18n.T(ctx, "servers.access.key", i18n.Args{"user": v.S.LoginUser()}) }
-					} else {
-						{ i18n.T(ctx, "servers.access.password") }
-					}
-					<span class="sm subtle">· { i18n.T(ctx, "servers.setup." + v.S.Setup) }</span>
-				</dd>
+				<dt>{ T(ctx, "servers.kv.country") }</dt><dd>{ flag(v.S.Country) } { countryName(ctx, v.S.Country) } · { v.S.Country }</dd>
+				<dt>{ T(ctx, "servers.kv.ip") }</dt><dd>{ v.S.IP }:{ itoa(v.S.SSHPort) }</dd>
+				<dt>{ T(ctx, "servers.kv.access") }</dt><dd>{ pick(v.S.KeyAccess(), T(ctx, "servers.access.key", A{"user": v.S.LoginUser()}), T(ctx, "servers.access.password")) } <span class="sm subtle">· { T(ctx, "servers.setup."+v.S.Setup) }</span></dd>
 				if len(v.Previous) > 0 {
-					<dt>{ i18n.T(ctx, "servers.kv.previous") }</dt>
+					<dt>{ T(ctx, "servers.kv.previous") }</dt>
 					<dd>
 						for i, p := range v.Previous {
-							if i > 0 {
-								<span>, </span>
-							}
-							<a href={ templ.SafeURL(serverHref(v.S.ID) + "/health") }>{ p.IP }</a> <span class="sm subtle">{ i18n.T(ctx, "servers.previous.state." + p.State) }</span>
+							@optSpan("", pick(i > 0, ", ", ""))<a href={ templ.SafeURL(serverHref(v.S.ID) + "/health") }>{ p.IP }</a> <span class="sm subtle">{ T(ctx, "servers.previous.state."+p.State) }</span>
 						}
 					</dd>
 				}
-				<dt>{ i18n.T(ctx, "servers.kv.hosts") }</dt>
-				<dd>
-					{ v.S.ManagementHostname }
-					if v.S.ProxyHostname != v.S.ManagementHostname {
-						· { v.S.ProxyHostname }
-					}
-				</dd>
+				<dt>{ T(ctx, "servers.kv.hosts") }</dt><dd>{ v.S.ManagementHostname }{ pick(v.S.ProxyHostname != v.S.ManagementHostname, " · "+v.S.ProxyHostname, "") }</dd>
 				if len(v.Addresses) > 0 {
-					<dt>{ i18n.T(ctx, "servers.kv.addresses") }</dt>
+					<dt>{ T(ctx, "servers.kv.addresses") }</dt>
 					<dd>
 						for _, a := range v.Addresses {
 							<div>{ a.IP } · { a.Hostname }</div>
 						}
 					</dd>
 				}
-				<dt>{ i18n.T(ctx, "servers.kv.template") }</dt>
+				<dt>{ T(ctx, "servers.kv.template") }</dt>
 				<dd>
 					<a href={ templ.SafeURL(tplHref(v.S.TemplateID)) }>{ v.S.TemplateName }</a> { vlabel(v.S.TemplateVersion) }
 					if v.UpdateTo > 0 {
-						<span class="sm subtle">· <a href={ templ.SafeURL(serverHref(v.S.ID) + "/upgrade?version=" + strconv.Itoa(v.UpdateTo)) }>{ i18n.T(ctx, "servers.update_available", i18n.Args{"version": vlabel(v.UpdateTo)}) }</a></span>
+						<span class="sm subtle">· <a href={ templ.SafeURL(serverHref(v.S.ID) + "/upgrade?version=" + itoa(v.UpdateTo)) }>{ T(ctx, "servers.update_available", A{"version": vlabel(v.UpdateTo)}) }</a></span>
 					}
 				</dd>
-				<dt>{ i18n.T(ctx, "servers.kv.subscriptions") }</dt>
-				<dd>{ v.Usage }</dd>
-				<dt>{ i18n.T(ctx, "servers.kv.created") }</dt>
-				<dd>{ v.Created }</dd>
-				if v.Active != "" {
-					<dt>{ i18n.T(ctx, "servers.kv.activated") }</dt>
-					<dd>{ v.Active }</dd>
+				<dt>{ T(ctx, "servers.kv.subscriptions") }</dt><dd>{ v.Usage }</dd>
+				<dt>{ T(ctx, "servers.kv.created") }</dt><dd>{ fmtTime(ctx, v.S.CreatedAt.Time) }</dd>
+				if !v.S.ActivatedAt.IsZero() {
+					<dt>{ T(ctx, "servers.kv.activated") }</dt><dd>{ fmtTime(ctx, v.S.ActivatedAt.Time) }</dd>
 				}
 			</dl>
 		}
 		if len(v.Endpoints) > 0 {
-			@ui.Area(i18n.T(ctx, "servers.area.endpoints"), i18n.T(ctx, "servers.area.endpoints.note")) {
+			@ui.Area(T(ctx, "servers.area.endpoints"), T(ctx, "servers.area.endpoints.note")) {
 				for _, e := range v.Endpoints {
-					<div class="row ep" id={ "ep-" + e.Key }>
-						<span class="bold">{ e.Display }</span>
-						<span class="subtle facts"><span>{ e.Key }</span> · <span>{ e.Type }</span> · <span title={ e.Address }>{ e.Address }</span></span>
-						<span class="uri" id={ "uri-" + e.Key }>
-							<code class="masked">vless://••••••••@{ e.Address }</code>
-							<button type="button" class="pc-btn pc-sm" hx-get={ e.URIHref } hx-target={ "#uri-" + e.Key } hx-swap="innerHTML">{ i18n.T(ctx, "servers.ep.reveal") }</button>
-							<button type="button" class="pc-btn pc-sm" hx-get={ e.QRHref } hx-target="#qr-slot" hx-swap="innerHTML">{ i18n.T(ctx, "servers.ep.qr") }</button>
-						</span>
-					</div>
+					{{ addr, base := e.Host+":"+itoa(e.Port), serverHref(v.S.ID)+"/endpoints/"+e.Key }}
+					<div class="row ep" id={ "ep-" + e.Key }><span class="bold">{ e.DisplayName }</span><span class="subtle facts"><span>{ e.Key }</span> · <span>{ e.Type }</span> · <span title={ addr }>{ addr }</span></span><span class="uri" id={ "uri-" + e.Key }><code class="masked">vless://••••••••@{ addr }</code><button type="button" class="pc-btn pc-sm" hx-get={ base + "/uri" } hx-target={ "#uri-" + e.Key } hx-swap="innerHTML">{ T(ctx, "servers.ep.reveal") }</button><button type="button" class="pc-btn pc-sm" hx-get={ base + "/qr" } hx-target="#qr-slot" hx-swap="innerHTML">{ T(ctx, "servers.ep.qr") }</button></span></div>
 				}
 				<div id="qr-slot"></div>
 			}
 		}
 		if len(v.Actions) > 0 {
-			@ui.Area(i18n.T(ctx, "servers.area.actions"), "") {
-				<div class="area-body actions-row">
-					for _, a := range v.Actions {
-						@ui.ActionButton(a)
-					}
-				</div>
+			@ui.Area(T(ctx, "servers.area.actions"), "") {
+				<div class="area-body actions-row">@actBtns(v.Actions...)</div>
 			}
 		}
-		@ui.Area(i18n.T(ctx, "servers.area.notes"), "") {
-			if v.Retired {
+		@ui.Area(T(ctx, "servers.area.notes"), "") {
+			if v.S.State == "retired" {
 				<p class="area-body">{ v.S.Notes }</p>
 			} else {
-			<form method="post" action={ serverHref(v.S.ID) + "/notes" } class="form area-body">
-				<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-				<div class="field">
-					<textarea class="pc-inp" name="notes" rows="3" aria-label={ i18n.T(ctx, "servers.area.notes") } placeholder={ i18n.T(ctx, "servers.new.notes.placeholder") }>{ v.S.Notes }</textarea>
-					if v.Err != "" {
-						<p class="err" role="alert">{ v.Err }</p>
-					}
-				</div>
-				<div class="form-actions">
-					<button type="submit" class="pc-btn pc-sm">{ i18n.T(ctx, "servers.notes.save") }</button>
-				</div>
-			</form>
-			}
-		}
-		@ui.Area(i18n.T(ctx, "servers.area.events"), "") {
-			if len(v.Events) == 0 {
-				<p class="subtle area-body">{ i18n.T(ctx, "servers.events.none") }</p>
-			}
-			for _, e := range v.Events {
-				<div class="row evt"><span class="subtle">{ e.Time }</span><span>{ e.Text }</span></div>
-			}
-		}
-	}
-}
-
-// uriRevealed replaces the masked URI after Reveal: the URI, a copy button
-// holding it and the QR button. The answer is never cached.
-templ uriRevealed(v uriView) {
-	<code class="uri-full" id={ "uri-text-" + v.Key }>{ v.URI }</code>
-	<button type="button" class="pc-btn pc-sm" data-copy={ v.URI }>{ i18n.T(ctx, "servers.copy") }</button>
-	<button type="button" class="pc-btn pc-sm" hx-get={ v.QRHref } hx-target="#qr-slot" hx-swap="innerHTML">{ i18n.T(ctx, "servers.ep.qr") }</button>
-}
-
-// qrDialog is the QR code of an endpoint's URI in a dialog that opens itself.
-templ qrDialog(name, uri string) {
-	<dialog id="qr-dialog" class="pc-dialog" data-autoopen="true" aria-labelledby="qr-dialog-h">
-		<div class="dlg-title">
-			<h2 id="qr-dialog-h">{ name }</h2>
-			<button type="button" class="pc-seg pc-close" data-dialog-close aria-label={ i18n.T(ctx, "ui.close") }>×</button>
-		</div>
-		<div class="dlg-body">
-			@ui.QR(uri, i18n.T(ctx, "servers.ep.qr.label", i18n.Args{"name": name}))
-			<p class="sm subtle">{ i18n.T(ctx, "servers.ep.qr.note") }</p>
-		</div>
-	</dialog>
-}
-
-// -------------------------------------------------------------------- retry
-
-templ retryPage(s ui.Shell, v retryView) {
-	@ui.Layout(s) {
-		<div class="titleblock">
-			<div class="head">
-				<nav class="crumbs" aria-label="Breadcrumb"><a href="/servers">{ i18n.T(ctx, "servers.title") }</a><span aria-hidden="true">/</span><a href={ templ.SafeURL(serverHref(v.S.ID)) }>{ v.S.Name }</a><span aria-hidden="true">/</span><span>{ i18n.T(ctx, "servers.retry") }</span></nav>
-				<h1>{ i18n.T(ctx, "servers.retry.title", i18n.Args{"name": v.S.Name}) }</h1>
-				<p class="subtle">{ i18n.T(ctx, "servers.retry.note", i18n.Args{"step": i18n.T(ctx, "job.servers.provision.step."+v.S.FailedStep)}) }</p>
-			</div>
-		</div>
-		@ui.Band("love") {
-			<span class="bold">{ i18n.T(ctx, "servers.failed.at", i18n.Args{"step": i18n.T(ctx, "job.servers.provision.step."+v.S.FailedStep)}) }</span>
-			<span>{ v.S.FailedError }</span>
-		}
-		<form method="post" action={ serverHref(v.S.ID) + "/retry" } class="form">
-			<input type="hidden" name="_csrf" value={ ui.CSRF(ctx) }/>
-			if v.NeedsPassword {
-				<div class="field">
-					<label for="rt-pw">{ i18n.T(ctx, "servers.new.password") }</label>
-					<input id="rt-pw" class="pc-inp" type="password" name="root_password" autocomplete="new-password" autofocus aria-invalid?={ v.Errs["root_password"] != "" }/>
-					if v.Errs["root_password"] != "" {
-						<p class="err" role="alert">{ v.Errs["root_password"] }</p>
-					} else {
-						<p class="help">{ i18n.T(ctx, "servers.retry.password.help") }</p>
-					}
-				</div>
-			}
-			if v.Conflict {
-				<div class="field">
-					<label class="check"><input type="checkbox" name="overwrite_dns" value="1"/> { i18n.T(ctx, "servers.retry.overwrite") }</label>
-					<p class="help">{ i18n.T(ctx, "servers.retry.overwrite.help") }</p>
-				</div>
-			}
-			<div class="form-actions">
-				<button type="submit" class="pc-btn pc-pri">{ i18n.T(ctx, "servers.retry") }</button>
-				<a href={ templ.SafeURL(serverHref(v.S.ID)) } class="pc-btn pc-ghost" data-cancel>{ i18n.T(ctx, "ui.cancel") }</a>
-				<span class="sm subtle">{ i18n.T(ctx, "servers.retry.keeps_version", i18n.Args{"version": v.S.TemplateVersion}) }</span>
-			</div>
-		</form>
-	}
-}
-
-// dashboardServers is the servers area of the dashboard: home's banner, the
-// fleet by health, the servers that need a look, updates and the top lists.
-templ dashboardServers(v DashboardView) {
-	if v.Home == "offline" {
-		@ui.Band("love") {
-			<span class="bold">{ i18n.T(ctx, "health.dash.home_offline") }</span>
-			if v.HomeSince != "" {
-				<span class="subtle">{ i18n.T(ctx, "servers.since", i18n.Args{"ago": v.HomeSince}) }</span>
-			}
-			<span>{ i18n.T(ctx, "health.dash.home_offline_body") }</span>
-		}
-	} else if v.Home == "foreign-unreachable" {
-		@ui.Band("gold") {
-			<span class="bold">{ i18n.T(ctx, "health.dash.foreign") }</span>
-			if v.HomeSince != "" {
-				<span class="subtle">{ i18n.T(ctx, "servers.since", i18n.Args{"ago": v.HomeSince}) }</span>
-			}
-			<span>{ i18n.T(ctx, "health.dash.foreign_body") }</span>
-		}
-	}
-	if v.Total == 0 && len(v.Checklist) > 0 {
-		for _, c := range v.Checklist {
-			<a href={ templ.SafeURL(c.Href) } class="row dashsrv pc-row">
-				if c.Done {
-					@ui.Status("ok", c.Label)
-				} else {
-					@ui.Status("off", c.Label)
+				@ui.PostForm(serverHref(v.S.ID)+"/notes", "form area-body") {
+					<div class="field"><textarea class="pc-inp" name="notes" rows="3" aria-label={ T(ctx, "servers.area.notes") } placeholder={ T(ctx, "servers.new.notes.placeholder") }>{ v.S.Notes }</textarea>@ui.FieldErr(v.Err)</div>
+					<div class="form-actions"><button type="submit" class="pc-btn pc-sm">{ T(ctx, "servers.notes.save") }</button></div>
 				}
-			</a>
+			}
+		}
+		@ui.ActivityArea(T(ctx, "servers.area.events"), T(ctx, "servers.events.none"), "", "", v.Events)
+	}
+}
+templ uriRevealed(key, uri, qrHref string) {
+	<code class="uri-full" id={ "uri-text-" + key }>{ uri }</code><button type="button" class="pc-btn pc-sm" data-copy={ uri }>{ T(ctx, "servers.copy") }</button><button type="button" class="pc-btn pc-sm" hx-get={ qrHref } hx-target="#qr-slot" hx-swap="innerHTML">{ T(ctx, "servers.ep.qr") }</button>
+}
+templ qrDialog(name, uri string) {
+	@ui.AutoDialog("qr-dialog", name) {
+		<div class="dlg-body">@ui.QR(uri, T(ctx, "servers.ep.qr.label", A{"name": name}))<p class="sm subtle">{ T(ctx, "servers.ep.qr.note") }</p></div>
+	}
+}
+
+// ---- retry, retire, IP change, addresses ------------------------------------
+
+templ retryPage(s ui.Shell, srv store.Server, errs map[string]string) {
+	@serverSubPage(s, srv, T(ctx, "servers.retry"), T(ctx, "servers.retry.title", A{"name": srv.Name}), T(ctx, "servers.retry.note", A{"step": T(ctx, "job.servers.provision.step."+srv.FailedStep)})) {
+		@ui.BandText("love", T(ctx, "servers.failed.at", A{"step": T(ctx, "job.servers.provision.step."+srv.FailedStep)}), srv.FailedError)
+		@ui.PostForm(serverHref(srv.ID)+"/retry", "form") {
+			if provision.NeedsPassword(srv) {
+				@ui.TextField(ui.FieldView{ID: "rt-pw", Name: "root_password", Type: "password", Label: T(ctx, "servers.new.password"), Help: T(ctx, "servers.retry.password.help"), Err: errs["root_password"], Autocomplete: "new-password", Autofocus: true})
+			}
+			if srv.FailedStep == provision.StepDNS && strings.Contains(srv.FailedError, "already points to") {
+				@checkHelp("overwrite_dns", T(ctx, "servers.retry.overwrite"), T(ctx, "servers.retry.overwrite.help"), false)
+			}
+			<div class="form-actions"><button type="submit" class="pc-btn pc-pri">{ T(ctx, "servers.retry") }</button>@ui.CancelLink(serverHref(srv.ID))<span class="sm subtle">{ T(ctx, "servers.retry.keeps_version", A{"version": srv.TemplateVersion}) }</span></div>
 		}
 	}
-	if v.Total > 0 {
+}
+templ retirePageView(s ui.Shell, c retire.Consequences, typed, errMsg string, remove bool) {
+	@serverSubPage(s, c.Server, T(ctx, "servers.retire"), T(ctx, "servers.retire.title", A{"name": c.Server.Name}), T(ctx, "servers.retire.note")) {
+		@ui.OptAlert("love", "alert", errMsg)
+		@ui.PostForm(serverHref(c.Server.ID)+"/retire", "form") {
+			@ui.Area(T(ctx, "servers.retire.links"), "") {
+				<p class="area-body">{ pick(c.UsageKnown && (c.Links > 0 || len(c.Subscriptions) > 0), T(ctx, "servers.retire.usage", A{"links": c.Links, "subs": len(c.Subscriptions)}), T(ctx, "servers.retire.usage_unknown")) }</p>
+			}
+			@ui.Area(T(ctx, "servers.retire.dns"), "") {
+				<div class="area-body">
+					@optP("subtle", pick(c.Server.ManualDNS, T(ctx, "servers.retire.dns_manual", A{"host": c.Server.ManagementHostname}), pick(len(c.DNS) == 0, T(ctx, "servers.retire.dns_none"), "")))
+					for _, r := range c.DNS {
+						<div class="row"><span class="bold">{ r.Name } → { r.Content }</span></div>
+					}
+				</div>
+			}
+			<div class="field"><label class="check"><input type="checkbox" name="remove_stack" value="1" checked?={ remove } disabled?={ !c.StackPossible }/> { T(ctx, "servers.retire.stack") }</label><p class="help">{ T(ctx, pick(c.StackPossible, "servers.retire.stack.help", "servers.retire.stack.none")) }</p></div>
+			@optBand("gold", T(ctx, "servers.retire.warning"))
+			<div class="field"><label for="retire-name">{ T(ctx, "ui.type_name", A{"name": c.Server.Name}) }</label><input id="retire-name" class="pc-inp" name="name" value={ typed } autocomplete="off" spellcheck="false" autofocus data-confirm-name={ c.Server.Name } aria-invalid?={ errMsg != "" }/></div>
+			<div class="form-actions"><button type="submit" class="pc-btn pc-dng" disabled data-confirm-submit>{ T(ctx, "servers.retire") }</button>@ui.CancelLink(serverHref(c.Server.ID))<span class="sm subtle">{ T(ctx, "servers.retire.irreversible") }</span></div>
+		}
+	}
+}
+templ ipPageView(s ui.Shell, v ipView) {
+	@serverSubPage(s, v.S, T(ctx, "servers.act.ip"), T(ctx, "servers.ip.title", A{"name": v.S.Name}), T(ctx, "servers.ip.note", A{"name": v.S.Name})) {
+		@ui.PostForm(serverHref(v.S.ID)+"/ip", "form") {
+			@ui.Area(T(ctx, "servers.ip.first"), "") {
+				<ol class="area-body plan-steps">
+					<li>{ T(ctx, "servers.ip.first.provider") }</li><li>{ T(ctx, "servers.ip.first.vps") }</li>
+					if v.S.ManualDNS {
+						<li>{ T(ctx, "servers.ip.first.manual_dns", A{"host": v.S.ManagementHostname}) }</li>
+					}
+				</ol>
+			}
+			@ui.Area(T(ctx, "servers.ip.what"), "") {
+				<ol class="area-body plan-steps"><li>{ T(ctx, "servers.ip.what.ssh") }</li><li>{ T(ctx, "servers.ip.what.proxy") }</li><li>{ pick(v.S.ManualDNS, T(ctx, "servers.ip.what.dns_manual", A{"host": v.S.ManagementHostname}), T(ctx, "servers.ip.what.dns")) }</li><li>{ T(ctx, "servers.ip.what.checks") }</li></ol>
+				<div class="area-body">
+					for _, r := range v.DNS {
+						<div class="row"><span class="bold">{ r.Name } → { r.Content }</span></div>
+					}
+				</div>
+			}
+			@optBand("gold", pick(v.NamesIP, T(ctx, "servers.ip.names_ip", A{"name": v.S.Name}), ""))
+			@ui.TextField(ui.FieldView{ID: "ip-new", Name: "ip", Label: T(ctx, "servers.ip.new"), Value: v.IP, Help: T(ctx, "servers.ip.new.help", A{"ip": v.S.IP}), Err: v.Errs["ip"], Autocomplete: "off", List: "ip-previous", Autofocus: true})
+			if len(v.Previous) > 0 {
+				<datalist id="ip-previous">
+					for _, p := range v.Previous {
+						<option value={ p.IP }></option>
+					}
+				</datalist>
+			}
+			@checkHelp("keep", T(ctx, "servers.ip.keep", A{"ip": v.S.IP}), T(ctx, "servers.ip.keep.help"), v.Keep)
+			@checkHelp("force", T(ctx, "servers.ip.force"), T(ctx, "servers.ip.force.help"), v.Force)
+			@ui.FormActions(T(ctx, "servers.ip.start"), "", serverHref(v.S.ID), ui.Primary)
+		}
+	}
+}
+templ serverAddressPage(s ui.Shell, v addressView) {
+	@serverSubPage(s, v.S, T(ctx, "servers.act.addresses"), T(ctx, "servers.addr.title", A{"name": v.S.Name}), T(ctx, "servers.addr.note")) {
+		if v.RedeployErr != "" {
+			@ui.Alert("gold", "alert") {
+				{ T(ctx, "servers.addr.not_redeployed", A{"error": v.RedeployErr}) } <a href={ templ.SafeURL(serverHref(v.S.ID) + "/redeploy") }>{ T(ctx, "servers.act.redeploy") }</a>
+			}
+		} else {
+			@ui.OptAlert("pine", "status", pick(v.Saved, T(ctx, "servers.addr.saved"), ""))
+		}
+		@ui.Area(T(ctx, "servers.addr.list"), "") {
+			<div class="area-body">
+				@optP("subtle", pick(len(v.Addresses) == 0, T(ctx, "servers.addr.none"), ""))
+				for i, a := range v.Addresses {
+					<div class="row addr">
+						<span class="bold">{ a.IP }</span><span class="subtle">{ a.Hostname }</span>
+						if i == len(v.Addresses)-1 {
+							@ui.ActionButton(ui.Action{ID: "addr.delete." + i64(a.ID), Label: "servers.addr.remove", Method: "POST", Href: serverHref(v.S.ID) + "/addresses/" + i64(a.ID) + "/delete", Kind: ui.Danger, Small: true, Confirm: confirm2(T(ctx, "servers.addr.remove.title", A{"ip": a.IP}), T(ctx, "servers.addr.remove.body", A{"ip": a.IP, "host": a.Hostname}))})
+						}
+					</div>
+				}
+			</div>
+		}
+		@ui.PostForm(serverHref(v.S.ID)+"/addresses", "form") {
+			<h2 class="grp">{ T(ctx, "servers.addr.add") }</h2>
+			@ui.TextField(ui.FieldView{ID: "addr-ip", Name: "ip", Label: T(ctx, "servers.new.addr.ip"), Value: v.IP, Placeholder: "203.0.113.25", Err: v.Errs["ip"], Autocomplete: "off"})
+			@ui.TextField(ui.FieldView{ID: "addr-host", Name: "hostname", Label: T(ctx, "servers.new.addr.hostname"), Value: v.Host, Placeholder: "alt.example.com", Help: T(ctx, "servers.addr.help"), Err: v.Errs["hostname"], Autocomplete: "off"})
+			<div class="form-actions"><button type="submit" class="pc-btn pc-pri">{ T(ctx, "servers.addr.add") }</button>@ui.CancelLink(serverHref(v.S.ID))<span class="sm subtle">{ T(ctx, "servers.addr.redeploy") }</span></div>
+		}
+	}
+}
+
+// ---- deploy, rollout, rotate, stack -----------------------------------------
+
+templ planPage(s ui.Shell, v planView) {
+	@serverSubPage(s, v.S, T(ctx, "servers.plan.crumb."+v.Kind), v.Title, v.Note) {
+		@ui.OptAlert("love", "alert", v.Err)
+		if v.Form {
+			@ui.Area(T(ctx, "servers.plan.target"), "") {
+				@ui.PostForm(serverHref(v.S.ID)+"/plan", "form area-body") {
+					<input type="hidden" name="kind" value={ v.Kind }/>
+					if v.Kind == "upgrade" {
+						@ui.SelectField(ui.FieldView{ID: "plan-version", Name: "version", Label: T(ctx, "servers.plan.version"), Value: itoa(v.Version), Help: T(ctx, "servers.plan.version.help")}, v.Versions)
+					} else {
+						<input type="hidden" name="version" value={ itoa(v.Version) }/>
+					}
+					@ui.OptAlert("gold", "status", pick(v.Plan != nil && len(v.Plan.MissingParams) > 0, T(ctx, "servers.plan.missing"), ""))
+					@optP("subtle", pick(len(v.Fields) == 0, T(ctx, "servers.plan.no_params"), ""))@paramInputs(v.Fields)
+					<div class="form-actions"><button type="submit" class="pc-btn">{ T(ctx, "servers.plan.show") }</button></div>
+				}
+			}
+		}
+		if v.Plan != nil && !v.Missing {
+			if len(v.Summary) > 0 {
+				<p class="plan-sum">
+					for i, s := range v.Summary {
+						@optSpan("subtle", pick(i > 0, " · ", ""))<span class="bold">{ s }</span>
+					}
+				</p>
+			}
+			@optBandText("pine", pick(v.Plan.Empty, T(ctx, "servers.plan.nothing"), ""), T(ctx, "servers.plan.nothing.note"))
+			if len(v.Plan.Warnings) > 0 {
+				@ui.Band("gold") {
+					<ul class="warnlist">
+						for _, w := range v.Plan.Warnings {
+							<li>{ T(ctx, w.Key, w.Args) }</li>
+						}
+					</ul>
+				}
+			}
+			if len(v.Plan.ParamsAdded)+len(v.Plan.ParamsRemoved)+len(v.Plan.ParamsChanged) > 0 {
+				@ui.Area(T(ctx, "servers.plan.params"), "") {
+					<div class="area-body">@paramDiffRows(v.Plan.ParamsAdded, T(ctx, "servers.plan.param.added"))@paramDiffRows(v.Plan.ParamsChanged, T(ctx, "servers.plan.param.changed"))@paramDiffRows(v.Plan.ParamsRemoved, T(ctx, "servers.plan.param.removed"))</div>
+				}
+			}
+			if len(v.Diff.Files) > 0 {
+				@ui.Area(T(ctx, "servers.plan.files"), T(ctx, "servers.plan.files.note")) {
+					@ui.Diff(v.Diff)
+				}
+			}
+			if len(v.Plan.NewGenerated) > 0 {
+				@ui.Area(T(ctx, "servers.plan.generated"), "") {
+					<div class="area-body"><p class="subtle">{ T(ctx, "servers.plan.generated.note") }</p>@strRows(v.Plan.NewGenerated)</div>
+				}
+			}
+			if len(v.Plan.Endpoints) > 0 {
+				@ui.Area(T(ctx, "servers.plan.endpoints"), "") {
+					<div class="area-body">
+						for _, e := range v.Plan.Endpoints {
+							{{ kind, text := epChange(ctx, e) }}
+							<div class="row">@ui.Status(kind, e.Key)<span>{ text }</span></div>
+						}
+					</div>
+				}
+			}
+			@ui.Area(T(ctx, "servers.plan.steps"), T(ctx, "servers.plan.steps.note")) {
+				<ol class="area-body plan-steps">
+					for _, st := range v.Plan.Steps {
+						<li>{ pick(st == "upload-files", TN(ctx, "servers.plan.step.upload", int64(v.Plan.UploadCount)), T(ctx, "job.servers.deploy.step."+st)) }</li>
+					}
+				</ol>
+			}
+			<div class="form-actions plan-actions">
+				if v.Act != nil {
+					@ui.ActionButton(*v.Act)
+				}
+				@ui.CancelLink(serverHref(v.S.ID))@optSpan("sm subtle", pick(v.Kind == "rollback" || !v.Plan.Empty, T(ctx, "servers.plan.failure_note"), ""))
+			</div>
+		}
+	}
+}
+templ paramDiffRows(keys []string, label string) {
+	for _, k := range keys {
+		<div class="row"><span class="bold">{ k }</span><span class="subtle">{ label }</span></div>
+	}
+}
+templ rolloutPlanPage(s ui.Shell, v rolloutPlanView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: []ui.Crumb{{Label: T(ctx, "servers.title"), Href: "/servers"}, {Label: T(ctx, "servers.rollout.crumb")}}, Title: T(ctx, "servers.rollout.plan.title", A{"n": len(v.Items), "to": vlabel(v.To)}), Note: T(ctx, "servers.rollout.plan.note")})
+		@ui.OptAlert("love", "alert", v.Err)
+		if len(v.Items) > 0 {
+			@ui.PostForm("/servers/rollout/plan", "form") {
+				for _, id := range v.ServerIDs {
+					<input type="hidden" name="server" value={ i64(id) }/>
+				}
+				@ui.Area(T(ctx, "servers.rollout.servers"), T(ctx, "servers.rollout.servers.note")) {
+					for i, it := range v.Items {
+						<div class="row rollout-plan">
+							<span class="subtle">{ itoa(i + 1) }</span><span class="bold">{ it.Flag } { it.Name }</span><span>{ vlabel(it.From) } → { vlabel(it.To) }</span>
+							if it.Skip != "" {
+								<span class="subtle">{ T(ctx, "servers.rollout.skipped") + ": " + T(ctx, it.Skip) }</span>
+							} else if it.Problem != "" {
+								<span class="err">{ it.Problem }</span>
+							} else {
+								<span class="subtle">{ TN(ctx, "servers.plan.sum.files", int64(it.FilesChanged)) }</span>
+							}
+						</div>
+						if len(it.Fields) > 0 {
+							<div class="area-body rollout-params"><p class="sm subtle">{ T(ctx, "servers.rollout.needs", A{"name": it.Name}) }</p>@paramInputs(it.Fields)</div>
+						}
+					}
+				}
+				<div class="form-actions plan-actions">
+					if v.CanStart {
+						<button type="submit" class="pc-btn pc-pri" formaction="/servers/rollout" data-action="rollout.start">{ T(ctx, "servers.rollout.start") }</button>
+					} else {
+						<button type="button" class="pc-btn pc-pri" disabled data-action="rollout.start">{ T(ctx, "servers.rollout.start") }</button><button type="submit" class="pc-btn">{ T(ctx, "servers.rollout.check") }</button>
+					}
+					@ui.CancelLink("/servers")<span class="sm subtle">{ T(ctx, "servers.rollout.stops_at_first") }</span>
+				</div>
+			}
+		}
+	}
+}
+templ rolloutProgressPage(s ui.Shell, ro store.Rollout, rows []rolloutRow, counts map[string]int) {
+	@ui.Layout(s) {
+		@titleBlock([]ui.Crumb{{Label: T(ctx, "servers.title"), Href: "/servers"}, {Label: T(ctx, "servers.rollout.crumb")}}, T(ctx, "servers.rollout.title", A{"to": vlabel(ro.ToVersion)}), rolloutKinds[ro.State], T(ctx, "servers.rollout.state."+ro.State), T(ctx, "servers.rollout.note")) {
+			if ro.State == "running" {
+				@ui.ActionButton(ui.Action{ID: "rollout.stop", Label: "servers.rollout.stop", Method: "POST", Href: "/servers/rollouts/" + i64(ro.ID) + "/stop", Confirm: confirm1(T(ctx, "servers.rollout.stop"), T(ctx, "servers.rollout.stop.body"))})
+			}
+		}
+		@maybePoll("rollout", pick(ro.State == "running" || ro.FinishedAt.IsZero(), "/servers/rollouts/"+i64(ro.ID), "")) {
+			<p class="foot">{ T(ctx, "servers.rollout.summary", A{"done": counts["done"], "failed": counts["failed"], "waiting": counts["waiting"], "skipped": counts["skipped"]}) }</p>
+			<div class="tbl">
+				@ui.ColHead("rollout", ts(ctx, "", "servers.col.name", "servers.col.status", "servers.rollout.col.version", "servers.rollout.col.step")...)
+				for _, r := range rows {
+					<div class={ "row", "rollout", templ.KV("pc-cur", r.State == "running") }><span class="subtle">{ itoa(r.Position + 1) }</span><a href={ templ.SafeURL(serverHref(r.ServerID)) } class="bold" title={ r.Name }>{ r.Flag } { r.Name }</a><span>@ui.Status(rolloutItemKinds[r.State], T(ctx, "servers.rollout.item."+r.State))</span><span>{ vlabel(r.FromVersion) } → { vlabel(ro.ToVersion) }</span><span class={ "wrap", templ.KV("err", r.State == "failed"), templ.KV("subtle", r.State != "failed") }>{ r.Step }@optLink(pick(r.JobID.Valid, "/jobs/"+i64(r.JobID.Int64), ""), "sm", "→")</span></div>
+				}
+			</div>
+			@optP("foot", pick(!ro.FinishedAt.IsZero(), T(ctx, "servers.rollout.finished_at", A{"time": fmtTime(ctx, ro.FinishedAt.Time)}), ""))
+		}
+	}
+}
+templ rotatePageView(s ui.Shell, srv store.Server, keys []string, usage string) {
+	@serverSubPage(s, srv, T(ctx, "servers.act.rotate"), T(ctx, "servers.rotate.title", A{"name": srv.Name}), T(ctx, "servers.rotate.note")) {
+		if len(keys) == 0 {
+			@optBand("gold", T(ctx, "servers.rotate.none"))
+		} else {
+			@ui.Area(T(ctx, "servers.rotate.changes"), "") {
+				<div class="area-body">@strRows(keys)</div>
+			}
+			@ui.Area(T(ctx, "servers.rotate.links"), "") {
+				<p class="area-body">{ usage }</p>
+			}
+			@optBand("gold", T(ctx, "servers.rotate.warning"))
+			<div class="form-actions plan-actions">@ui.ActionButton(ui.Action{ID: "server.rotate.start", Label: "servers.rotate.start", Method: "POST", Href: serverHref(srv.ID) + "/rotate", Kind: ui.Primary})@ui.CancelLink(serverHref(srv.ID))<span class="sm subtle">{ T(ctx, "servers.rotate.restore_note") }</span></div>
+		}
+	}
+}
+templ stackPage(s ui.Shell, v stackView) {
+	@ui.Layout(s) {
+		@serverHead(v.S, false, "stack")
+		if v.S.State == "retired" {
+			@optBand("iris", T(ctx, "servers.stack.retired"))
+		} else if v.Dep == nil {
+			@ui.EmptyState(T(ctx, "servers.stack.empty"), T(ctx, "servers.stack.empty_next"))
+		} else {
+			@ui.Area(T(ctx, "servers.stack.files"), v.DepNote) {
+				<div class="stack-cols area-body">
+					<nav class="stack-tree" aria-label={ T(ctx, "servers.stack.files") }>
+						for _, f := range v.Files {
+							if f.Dir {
+								<div class={ "row", "tree-dir", depthClass(f.Depth) }><span class="subtle">{ f.Name }</span></div>
+							} else {
+								<a href={ templ.SafeURL(serverHref(v.S.ID) + "/stack?file=" + url.QueryEscape(f.Path)) } class={ "row", "pc-row", depthClass(f.Depth), templ.KV("pc-cur", f.Path == v.Selected) }><span class="bold">{ f.Name }</span>@optSpan("sm subtle", pick(v.Secrets[f.Path], T(ctx, "servers.stack.secrets"), ""))</a>
+							}
+						}
+					</nav>
+					<div class="stack-file">@stackCode(v.Selected, v.Code, v.RevealHref)</div>
+				</div>
+			}
+		}
+		@ui.Area(T(ctx, "servers.stack.history"), T(ctx, "servers.stack.history.note")) {
+			@optP("subtle area-body", pick(len(v.History) == 0, T(ctx, "servers.stack.history.none"), ""))
+			for _, d := range v.History {
+				<div class={ "row", "dep", templ.KV("pc-cur", d.Current) }><span class="subtle">{ fmtTime(ctx, d.StartedAt.Time) }</span><span class="bold">{ T(ctx, "servers.dep.kind."+d.Kind) }</span><span class={ templ.KV("err", d.State == "failed") }>{ d.Result }</span><span>{ vlabel(d.TemplateVersion) }</span><span class="actions">@optLink(pick(d.JobID.Valid, "/jobs/"+i64(d.JobID.Int64), ""), "pc-btn pc-sm", T(ctx, "servers.stack.job"))@optLink(d.DiffHref, "pc-btn pc-sm", T(ctx, "servers.stack.diff"))</span>@optSpan("err sm dep-error", d.Error)</div>
+			}
+			if v.CanRoll {
+				<div class="area-body"><a href={ templ.SafeURL(serverHref(v.S.ID) + "/rollback") } class="pc-btn pc-sm" data-action="server.rollback">{ T(ctx, "servers.act.rollback") }</a></div>
+			}
+		}
+	}
+}
+templ stackCode(p string, code []ui.CodeLine, revealHref string) {
+	<div id="stack-code">
+		<div class="row stack-file-head">
+			<span class="bold">{ p }</span>
+			if revealHref != "" {
+				<span class="sm subtle">{ T(ctx, "servers.stack.masked") }</span><button type="button" class="pc-btn pc-sm" hx-get={ revealHref } hx-target="#stack-code" hx-swap="outerHTML">{ T(ctx, "servers.stack.reveal") }</button>
+			}
+		</div>
+		@ui.Code("filecode", code)
+	</div>
+}
+templ stackDiffPage(s ui.Shell, sv store.Server, prev, dep store.Deployment, diff ui.DiffView) {
+	@ui.Layout(s) {
+		@serverHead(sv, false, "stack")
+		@ui.Area(T(ctx, "servers.stack.diff.heading", A{"a": T(ctx, "servers.dep.kind."+prev.Kind) + " " + vlabel(prev.TemplateVersion), "b": T(ctx, "servers.dep.kind."+dep.Kind) + " " + vlabel(dep.TemplateVersion)}), T(ctx, "servers.stack.diff.note")) {
+			if len(diff.Files) == 0 {
+				<p class="subtle area-body">{ T(ctx, "servers.stack.diff.same") }</p>
+			} else {
+				@ui.Diff(diff)
+			}
+		}
+		<p class="foot"><a href={ templ.SafeURL(serverHref(sv.ID) + "/stack") }>{ T(ctx, "servers.stack.back") }</a> · { i64(prev.ID) } → { i64(dep.ID) }</p>
+	}
+}
+
+// ---- health, pause, stats, AI IP reputation ---------------------------------
+
+templ healthPage(s ui.Shell, v healthView) {
+	{{ hk, reason := healthKind(v.HR.Health), reasonText(ctx, v.HR.Reason) }}
+	@ui.Layout(s) {
+		@serverHead(v.S, false, "health")
+		if v.Msg == "busy" || v.Msg == "over_budget" || v.Msg == "queued" {
+			@ui.OptAlert(pick(v.Msg == "queued", "pine", "gold"), "status", T(ctx, "health.run."+v.Msg))
+		}
+		if v.Home != store.HomeOnline {
+			@ui.BandText("gold", T(ctx, "health.frozen."+v.Home), tIf(ctx, v.HomeSince != "", "servers.since", A{"ago": v.HomeSince}))
+		}
+		<section class={ "verdict", "v-" + hk } aria-labelledby="verdict-h">
+			<div class="verdict-head">
+				<h2 id="verdict-h">@ui.Status(hk, T(ctx, "servers.health."+v.HR.Health))</h2>
+				if !v.HR.Since.IsZero() {
+					<span class="sm subtle" title={ fmtTime(ctx, v.HR.Since.Time) }>{ T(ctx, "servers.since", A{"ago": i18n.From(ctx).Ago(v.HR.Since.Time)}) }</span>
+				}
+				<span class="flex1"></span>
+				<div class="actions">
+					if v.paused() {
+						@ui.ActionButton(ui.Action{ID: "health.resume", Label: "health.resume", Method: "POST", Href: serverHref(v.S.ID) + "/resume", Key: "p"})
+					} else {
+						<button type="button" class="pc-btn" data-action="health.pause" data-key="p" hx-get={ serverHref(v.S.ID) + "/pause" } hx-target="#pause-slot" hx-swap="innerHTML">{ T(ctx, "health.pause") }</button>
+					}
+				</div>
+			</div>
+			if reason != "" || v.paused() || v.Pending != "" {
+				<div class="verdict-body">
+					@optP("", pick(!v.paused(), reason, ""))
+					@optP("subtle", pick(v.paused(), pick(v.HR.PausedUntil.Before(store.PausedForever.Time), T(ctx, "health.paused_until", A{"until": fmtTime(ctx, v.HR.PausedUntil.Time)}), T(ctx, "health.paused_forever")), ""))
+					@optP("subtle", v.Pending)
+				</div>
+			}
+		</section>
+		<div id="pause-slot"></div>
+		if v.AI.Enabled {
+			@aiArea(v.AI, true, s.Grant.Can(access.Settings, access.LevelManage))
+		}
+		@maybePoll("matrix", v.PollHref) {
+			@ui.Area(T(ctx, "health.matrix"), T(ctx, "health.matrix.note")) {
+				<div class="tbl">
+					@ui.ColHead("mx", ts(ctx, "health.col.check", "health.col.result", "health.col.detail", "health.col.when", "health.col.history")...)
+					for _, r := range v.Matrix {
+						if r.Group != "" {
+							<div class="mx-group">{ r.Group }</div>
+						} else {
+							<div class={ "row", "mx", templ.KV("mx-sub", r.Indent) }>
+								<span class="bold" title={ r.Label }>{ r.Label }@optSpan("sm subtle", r.Sub)</span><span class="wrap">@ui.Status(r.Kind, r.Result)</span><span class="subtle wrap">{ r.Detail }</span><span class="sm subtle" title={ r.At }>{ r.When }</span>
+								<span>
+									if len(r.Strip) > 0 {
+										@ui.Strip(r.Strip, T(ctx, "health.m.strip"))
+									}
+								</span>
+							</div>
+						}
+					}
+				</div>
+			}
+		}
+		if !v.AI.Enabled {
+			@aiArea(v.AI, false, s.Grant.Can(access.Settings, access.LevelManage))
+		}
+		if len(v.Previous) > 0 {
+			@previousArea(v)
+		}
+		@ui.Area(T(ctx, "health.timeline"), "") {
+			<div class="area-body">
+				@ui.FilterBar(v.Ranges, nil, "")@ui.Timeline(v.Segments, v.TimelineFrom, v.TimelineTo, T(ctx, "health.timeline.label"))@axisRow(v.Axis)
+				<div class="legend">
+					for _, l := range v.Legend {
+						<span>@ui.Status(l.Kind, l.Word) <span class="subtle">{ l.Duration }</span></span>
+					}
+				</div>
+			</div>
+			@optP("subtle area-body", pick(len(v.Changes) == 0, T(ctx, "health.timeline.none"), ""))
+			for _, ch := range v.Changes {
+				<div class="row chg"><span class="subtle">{ ch.Time }</span><span><span class="subtle">{ ch.From }</span> → <span class="bold">{ ch.To }</span></span><span>{ ch.Reason }</span></div>
+			}
+		}
+	}
+}
+templ previousArea(v healthView) {
+	@ui.Area(T(ctx, "servers.previous"), T(ctx, "servers.previous.note")) {
+		<div class="tbl">
+			@ui.ColHead("mx", ts(ctx, "servers.previous.col.ip", "health.col.result", "health.col.detail", "health.col.when", "health.col.history")...)
+			for _, p := range v.Previous {
+				<div class="row mx"><span class="bold" title={ p.IP }>{ p.IP }<span class="sm subtle">{ T(ctx, "servers.previous.left", A{"at": p.Left}) }</span></span><span class="wrap" title={ T(ctx, "servers.previous.since", A{"since": p.Since}) }>@ui.Status(p.Kind, p.Word)</span><span class="subtle wrap" title={ p.Detail }>{ p.Detail }</span><span class="sm subtle" title={ p.At }>{ p.When }</span><span>@ui.Strip(p.Strip, T(ctx, "health.m.strip"))</span></div>
+			}
+		</div>
+		<div class="act-rows">
+			for _, p := range v.Previous {
+				{{ back, forget := previousActions(ctx, v.S, p) }}
+				@ui.ActionRow(back, T(ctx, "servers.previous.back.note", A{"ip": p.IP, "name": v.S.Name}))@ui.ActionRow(forget, T(ctx, "servers.previous.forget.note", A{"ip": p.IP}))
+			}
+		</div>
+	}
+}
+templ pauseBody(srv store.Server, every, errMsg string) {
+	@ui.PostForm(serverHref(srv.ID)+"/pause", "form") {
+		<div class="dlg-body">
+			<p class="sm subtle">{ T(ctx, "health.pause.sub", A{"state": T(ctx, "servers.health."+srv.Health), "since": pick(!srv.HealthSince.IsZero(), fmtTime(ctx, srv.HealthSince.Time), ""), "every": every}) }</p>
+			@pauseRadios()@ui.FieldErr(errMsg)
+			<ul class="plain"><li>{ T(ctx, "health.pause.c1", A{"name": srv.Name}) }</li><li>{ T(ctx, "health.pause.c2") }</li><li>{ T(ctx, "health.pause.c3") }</li></ul>
+		</div>
+		<div class="dlg-foot"><button type="submit" class="pc-btn pc-pri">{ T(ctx, "health.pause.confirm") }</button><a class="pc-btn pc-ghost" href={ templ.SafeURL(serverHref(srv.ID) + "/health") } data-dialog-close>{ T(ctx, "ui.cancel") }</a></div>
+	}
+}
+templ pauseDialog(srv store.Server, every, errMsg string) {
+	@ui.AutoDialog("pause-dialog", T(ctx, "health.pause.title", A{"name": srv.Name})) {
+		@pauseBody(srv, every, errMsg)
+	}
+}
+templ pausePage(s ui.Shell, srv store.Server, every, errMsg string) {
+	@serverSubPage(s, srv, T(ctx, "health.pause"), T(ctx, "health.pause.title", A{"name": srv.Name}), "") {
+		@pauseBody(srv, every, errMsg)
+	}
+}
+templ statsPage(s ui.Shell, v statsView) {
+	@ui.Layout(s) {
+		@serverHead(v.S, false, "stats")@ui.FilterBar(v.Ranges, nil, "")
+		if len(v.Now) == 0 {
+			@ui.EmptyState(T(ctx, "stats.empty"), T(ctx, "stats.empty_next"))
+		} else {
+			<div class="now">
+				for _, n := range v.Now {
+					<div class="now-cell"><div class="sm subtle">{ n.Label }</div><div class="now-v">{ n.Value }</div>@optDiv("sm subtle", n.Sub)</div>
+				}
+			</div>
+			<p class="sm subtle area-pad">{ T(ctx, "stats.sample_at", A{"ago": v.SampleAt}) }</p>
+			<div class="charts">
+				for _, ch := range v.Charts {
+					<section class="area chart-box" id={ "chart-" + ch.ID } aria-label={ ch.Title }>
+						<div class="pc-title">
+							<h2>{ ch.Title }</h2>@optSpan("note", ch.Last)<span class="flex1"></span>
+							for _, l := range ch.Legend {
+								<span class="sm subtle">{ l }</span>
+							}
+						</div>
+						@ui.TimeSeries(ch.Series, ch.Range)@axisRow(ch.Axis)@optP("sm subtle area-pad", pick(ch.Gaps, T(ctx, "stats.gaps"), ""))
+					</section>
+				}
+			</div>
+			@ui.Area(T(ctx, "stats.containers"), T(ctx, "stats.containers.note", A{"ago": v.SampleAt})) {
+				<div class="tbl">
+					@ui.ColHead("ct", ts(ctx, "stats.col.service", "stats.col.state", "stats.col.restarts", "stats.col.image")...)
+					@optP("subtle area-body", pick(len(v.Containers) == 0, T(ctx, "stats.containers.none"), ""))
+					for _, ct := range v.Containers {
+						<div class="row ct"><span class="bold">{ ct.Name }</span><span>@ui.Status(containerKind(ct.State), ct.State)</span><span>{ itoa(ct.Restarts) }</span><span class="subtle" title={ ct.Image }>{ ct.Image }</span></div>
+					}
+				</div>
+			}
+		}
+	}
+}
+templ aiRankingPage(s ui.Shell, v aiView) {
+	@ui.Layout(s) {
+		@ui.PageHead(ui.PageHeadView{Crumbs: []ui.Crumb{{Label: T(ctx, "servers.title"), Href: "/servers"}, {Label: T(ctx, "ai.ranking")}}, Title: T(ctx, "ai.ranking"), Note: T(ctx, "ai.note")})
+		if v.Enabled {
+			@ui.FilterBar(v.Chips, nil, "")
+		}
+		@aiArea(v, false, s.Grant.Can(access.Settings, access.LevelManage))
+	}
+}
+templ aiArea(v aiView, showNote, canSettings bool) {
+	@maybePoll("ai-results", v.PollHref) {
+		@ui.Area(T(ctx, "ai.title"), pick(v.Enabled && showNote, T(ctx, "ai.note"), "")) {
+			if !v.Enabled {
+				<div class="row dashsrv"><span class="subtle">{ T(ctx, pick(canSettings, "ai.disabled", "ai.disabled_view")) }</span>@optSpan("flex1", pick(canSettings, " ", ""))@optLink(pick(canSettings, "/settings/servers", ""), "pc-btn pc-sm", T(ctx, "nav.settings")+" →")</div>
+			} else {
+				if v.ServerID > 0 || v.PollHref != "" {
+					<div class="area-body">
+						if v.ServerID > 0 {
+							<div class="actions">@actBtns(act("ai.run", "ai.run", "POST", serverHref(v.ServerID)+"/ai/run"), act("ai.ranking", "ai.ranking", "GET", "/servers/ai"))</div>
+						}
+						if v.PollHref != "" {
+							<p class="subtle" role="status">{ T(ctx, "ai.queued") }</p>
+						}
+					</div>
+				}
+				<div class="tbl">
+					@ui.ColHead("ai-row", ts(ctx, "ai.col.endpoint", "ai.col.ip", "ai.col.score", "ai.col.policy", "ai.col.reachability", "ai.col.when")...)
+					for _, row := range v.Rows {
+						{{ loc, ok := i18n.From(ctx), row.okSuccess() }}
+						<div class="row ai-row">
+							<div class="wrap">@optLink(row.Href, "bold", row.Server)<div>{ row.EndpointKey } · { T(ctx, "ai.service."+row.Service) }</div></div>
+							<div class="wrap mono">{ row.CurrentIP }</div>
+							<div>
+								<div class="bold">{ row.Score }</div><div class="sm subtle">{ row.State }</div>
+								if ok {
+									<div class="sm subtle">{ T(ctx, "ai.raw", A{"score": strconv.FormatFloat(*row.Success.RawScore, 'f', -1, 64)}) }</div>
+								}
+							</div>
+							<div class="wrap sm">
+								if ok {
+									<div>{ row.Success.Country }</div><div>{ T(ctx, "ai.eligibility."+aicheck.Eligibility(row.Success.Country)) }</div>
+								}
+								if row.Flags != "" {
+									<details><summary>{ T(ctx, "ai.flags") }</summary><p>{ row.Flags }</p></details>
+								}
+							</div>
+							<div class="wrap sm"><div>{ row.reachability(ctx) }</div>@optP("gold", pick(row.Attempt.ID > 0 && row.Attempt.Error != "", aiError(ctx, row.Attempt.Error), ""))</div>
+							<div class="wrap sm subtle">
+								if ok {
+									<div>{ T(ctx, "ai.observed", A{"at": loc.Time(row.Success.ObservedAt.Time)}) }</div><div>{ T(ctx, "ai.lookup", A{"at": loc.Time(row.Success.LookupAt.Time)}) }</div>
+								}
+								if row.Attempt.ID > 0 {
+									<div>{ T(ctx, "ai.attempt", A{"at": loc.Time(row.Attempt.AttemptedAt.Time)}) }</div>
+								}
+							</div>
+						</div>
+					}
+				</div>
+				<p class="help area-body"><a href="https://ip.net.coffee/" rel="noreferrer">Net.Coffee</a> · { T(ctx, "ai.policy_note") }</p>
+			}
+		}
+	}
+}
+
+// ---- dashboard & settings ---------------------------------------------------
+
+templ dashboardServers(v DashboardView) {
+	if v.Home == "offline" || v.Home == "foreign-unreachable" {
+		{{ hk := pick(v.Home == "offline", "health.dash.home_offline", "health.dash.foreign") }}
+		@ui.BandText(pick(v.Home == "offline", "love", "gold"), T(ctx, hk), pick(v.HomeSince != "", T(ctx, "servers.since", A{"ago": v.HomeSince}), "")) {
+			<span>{ T(ctx, hk+"_body") }</span>
+		}
+	}
+	if v.Total == 0 {
+		for _, c := range v.Checklist {
+			<a href={ templ.SafeURL(c.Href) } class="row dashsrv pc-row">@ui.Status(pick(c.Done, "ok", "off"), c.Label)</a>
+		}
+	} else {
 		if v.Counts["active"]+v.Counts["provisioning"]+v.Counts["failed"]+v.Counts["retiring"] > 0 {
 			<div class="row dashcnt">
-				// A count of zero is noise: show only lifecycle and health states that have servers.
 				if v.Counts["active"] > 0 {
-					<a href="/servers?state=active">
-						<span class="bold">{ strconv.Itoa(v.Counts["active"]) }</span>
-						<span class="subtle">{ i18n.T(ctx, "servers.state.active") }</span>
-					</a>
+					<a href="/servers?state=active"><span class="bold">{ itoa(v.Counts["active"]) }</span><span class="subtle">{ T(ctx, "servers.state.active") }</span></a>
 				}
-				for _, st := range []string{"healthy", "degraded", "blocked", "down", "unknown", "paused"} {
+				for _, st := range listHealths {
 					if v.Health[st] > 0 {
-						<a href={ templ.SafeURL("/servers?state=active&health=" + st) }>
-							@ui.Status(healthKind(st), i18n.T(ctx, "servers.health."+st))
-							<span class="bold">{ strconv.Itoa(v.Health[st]) }</span>
-						</a>
+						<a href={ templ.SafeURL("/servers?state=active&health=" + st) }>@ui.Status(healthKind(st), T(ctx, "servers.health."+st))<span class="bold">{ itoa(v.Health[st]) }</span></a>
 					}
 				}
 				for _, st := range []string{"provisioning", "failed", "retiring"} {
 					if v.Counts[st] > 0 {
-						<a href={ templ.SafeURL("/servers?state=" + st) }>
-							if st == "failed" {
-								@ui.Status("broken", i18n.T(ctx, "servers.state."+st))
-							} else {
-								@ui.Status("running", i18n.T(ctx, "servers.state."+st))
-							}
-							<span class="bold">{ strconv.Itoa(v.Counts[st]) }</span>
-						</a>
+						<a href={ templ.SafeURL("/servers?state=" + st) }>@ui.Status(pick(st == "failed", "broken", "running"), T(ctx, "servers.state."+st))<span class="bold">{ itoa(v.Counts[st]) }</span></a>
 					}
 				}
 			</div>
 		}
 		for _, r := range v.NotHealthy {
-			<a href={ templ.SafeURL(serverHref(r.ID)) } class="row dashsick pc-row">
-				@ui.Status(r.Kind, r.Word)
-				<span class="bold">{ r.Flag } { r.Name }</span>
-				<span class="subtle">{ r.Reason }</span>
-				<span class="sm subtle">{ r.Note }</span>
-			</a>
+			<a href={ templ.SafeURL(serverHref(r.ID)) } class="row dashsick pc-row">@ui.Status(r.Kind, r.Word)<span class="bold">{ r.Flag } { r.Name }</span><span class="subtle">{ r.Reason }</span><span class="sm subtle">{ r.Note }</span></a>
 		}
 		for _, s := range v.Failed {
-			<a href={ templ.SafeURL(serverHref(s.ID)) } class="row dashsick pc-row">
-				@ui.Status("broken", i18n.T(ctx, "servers.state.failed"))
-				<span class="bold">{ s.Flag } { s.Name }</span>
-				<span class="subtle">{ s.Reason }</span>
-				<span></span>
-			</a>
+			<a href={ templ.SafeURL(serverHref(s.ID)) } class="row dashsick pc-row">@ui.Status("broken", T(ctx, "servers.state.failed"))<span class="bold">{ s.Flag } { s.Name }</span><span class="subtle">{ s.Reason }</span><span></span></a>
 		}
 		if len(v.Updates) > 0 {
-			<div class="mx-group">{ i18n.T(ctx, "health.dash.updates") }</div>
+			<div class="mx-group">{ T(ctx, "health.dash.updates") }</div>
 			for _, r := range v.Updates {
-				<a href={ templ.SafeURL(serverHref(r.ID)) } class="row dashrank pc-row">
-					<span class="bold">{ r.Flag } { r.Name }</span>
-					<span class="subtle">{ r.Note }</span>
-				</a>
+				<a href={ templ.SafeURL(serverHref(r.ID)) } class="row dashrank pc-row"><span class="bold">{ r.Flag } { r.Name }</span><span class="subtle">{ r.Note }</span></a>
 			}
 		}
-		if len(v.TopDisk) > 0 {
-			<div class="mx-group">{ i18n.T(ctx, "health.dash.top_disk") }</div>
-			for _, r := range v.TopDisk {
-				<a href={ templ.SafeURL(serverHref(r.ID) + "/stats") } class="row dashrank pc-row">
-					<span class="bold">{ r.Name }</span>
-					<span class="subtle">{ r.Value }</span>
-				</a>
-			}
-		}
-		if len(v.TopTraffic) > 0 {
-			<div class="mx-group">{ i18n.T(ctx, "health.dash.top_traffic") }</div>
-			for _, r := range v.TopTraffic {
-				<a href={ templ.SafeURL(serverHref(r.ID) + "/stats") } class="row dashrank pc-row">
-					<span class="bold">{ r.Name }</span>
-					<span class="subtle">{ r.Value }</span>
-				</a>
-			}
-		}
+		@dashRankGroup(T(ctx, "health.dash.top_disk"), v.TopDisk)@dashRankGroup(T(ctx, "health.dash.top_traffic"), v.TopTraffic)
 		if len(v.Checklist) > 0 {
 			<details class="dash-setup">
-				<summary>{ i18n.T(ctx, "health.dash.setup") }</summary>
+				<summary>{ T(ctx, "health.dash.setup") }</summary>
 				for _, c := range v.Checklist {
 					if !c.Done {
-						<a href={ templ.SafeURL(c.Href) } class="row dashsrv pc-row">
-							@ui.Status("off", c.Label)
-						</a>
+						<a href={ templ.SafeURL(c.Href) } class="row dashsrv pc-row">@ui.Status("off", c.Label)</a>
 					}
 				}
 			</details>
 		}
 	}
+}
+templ dashRankGroup(title string, rows []DashRank) {
+	if len(rows) > 0 {
+		<div class="mx-group">{ title }</div>
+		for _, r := range rows {
+			<a href={ templ.SafeURL(serverHref(r.ID) + "/stats") } class="row dashrank pc-row"><span class="bold">{ r.Name }</span><span class="subtle">{ r.Value }</span></a>
+		}
+	}
+}
+templ patternWarningAlert(warning string, zoneLink bool) {
+	<div class="form">
+		@ui.Alert("gold", "alert") {
+			<span>
+				{ warning }
+				if zoneLink {
+					{ " " }<a href="/settings/integrations/cloudflare">{ T(ctx, "servers.settings.zone_warning_link") }</a>
+				}
+			</span>
+		}
+	</div>
+}
+templ cloudflarePage(s ui.Shell, pages []ui.SettingsPage, v cfView) {
+	@ui.SettingsLayout(s, pages, "integrations") {
+		@ui.SetHead("Cloudflare", T(ctx, "servers.cloudflare.note"))
+		if v.Saved == "token" || v.Saved == "zones" {
+			@ui.SavedAlert(true, T(ctx, "servers.cloudflare.saved."+v.Saved))
+		}
+		@ui.PostForm("/settings/integrations/cloudflare/token", "form") {
+			<div class="field"><label for="cf-token" class="lbl">{ T(ctx, "servers.cloudflare.token") }</label><input id="cf-token" name="token" type="password" class="pc-inp" autocomplete="off" aria-invalid?={ v.TokenErr != "" }/>@fieldHelp(v.TokenErr, T(ctx, pick(v.TokenSet, "servers.cloudflare.token_set", "servers.cloudflare.token_help")))<div class="help"><a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer">{ T(ctx, "servers.cloudflare.token_link") }</a></div></div>
+			@ui.FormActions(T(ctx, "servers.cloudflare.token_save"), "", "", ui.Primary)
+		}
+		if v.TokenSet {
+			@ui.PostForm("/settings/integrations/cloudflare/zones", "form") {
+				<div class="field">
+					<span class="lbl">{ T(ctx, "servers.cloudflare.zones") }</span>@ui.FieldErr(v.ListErr)@optDiv("help", pick(len(v.Listed) == 0 && v.ListErr == "", T(ctx, "servers.cloudflare.zones_none"), ""))
+					for _, z := range v.Listed {
+						<label class="check"><input type="checkbox" name="zone" value={ z.Name } checked?={ slices.Contains(v.Allowed, z.Name) }/><span>{ z.Name }</span></label>
+					}
+					@optDiv("help", pick(len(v.Listed) > 0, T(ctx, "servers.cloudflare.zones_help"), ""))
+				</div>
+				<div class="form-actions"><button type="submit" class="pc-btn" disabled?={ len(v.Listed) == 0 }>{ T(ctx, "servers.cloudflare.zones_save") }</button></div>
+			}
+		}
+		<div class="form"><div class="form-actions"><button type="button" class="pc-btn" data-action="cloudflare.test" hx-post="/settings/integrations/cloudflare/test" hx-target="#cf-test" hx-swap="innerHTML" disabled?={ !v.TokenSet }>{ T(ctx, "servers.cloudflare.test") }</button></div><div id="cf-test" aria-live="polite"></div></div>
+	}
+}
+templ cloudflareTestFragment(count int, errMsg string) {
+	@ui.OptAlert(pick(errMsg != "", "gold", "pine"), pick(errMsg != "", "alert", "status"), pick(errMsg != "", errMsg, T(ctx, "servers.cloudflare.test_ok", A{"n": itoa(count)})))
 }

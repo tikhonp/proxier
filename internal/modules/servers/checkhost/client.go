@@ -1,10 +1,10 @@
 // Package checkhost is the client of check-host.net, the external checker
 // (docs/integrations/check-host.md): which nodes exist, and whether a TCP
-// port answers from a set of them. The response shapes were observed on the
-// real API on 2026-10-08 (docs/integrations/check-host.md#api-as-observed).
+// port answers from a set of them.
 package checkhost
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,58 +13,38 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
 
-// DefaultBaseURL is the public service.
 const DefaultBaseURL = "https://check-host.net"
 
-// Node is a check-host node: its name is what a request names.
-type Node struct {
-	Name    string
-	Country string // ISO alpha-2, lower case as the service writes it
-	City    string
-}
+type (
+	Node       struct{ Name, Country, City string }
+	NodeResult struct {
+		Node      string
+		OK        bool
+		ConnectMS int
+		Error     string
+	}
+	Route struct {
+		Name  string
+		HTTP  *http.Client
+		Close func() error
+	}
+	Client struct {
+		BaseURL    string
+		HTTP       *http.Client
+		Poll, Wait time.Duration
+		Via        func(ctx context.Context) (Route, error)
+		route      *Route
+		viaTried   bool
+	}
+)
 
-// NodeResult is one node's answer to a TCP check.
-type NodeResult struct {
-	Node      string
-	OK        bool
-	ConnectMS int
-	// Error is the node's reason ("Connection timed out", "Connection
-	// refused") or "no answer" when it had not answered when the wait ended.
-	Error string
-}
+var ErrUnavailable = errors.New("check-host is unavailable")
 
-// Client talks to check-host.net. Zero values use the defaults: the public
-// base URL, a 2 s poll and a 30 s wait. A client serves one check: it
-// remembers the route it switched to, and Close ends that route.
-type Client struct {
-	BaseURL string
-	HTTP    *http.Client
-	Poll    time.Duration
-	Wait    time.Duration
-	// Via opens a way around the direct one. From home the service's own
-	// addresses can get no answer at all while its site works on others
-	// (docs/integrations/check-host.md#reaching-it). It is called at most
-	// once, by the first request that fails before any HTTP answer; that
-	// request and every later one go through the route. Nil: direct only.
-	Via func(ctx context.Context) (Route, error)
-
-	route    *Route
-	viaTried bool
-}
-
-// Route is a way to the service other than the direct one.
-type Route struct {
-	Name  string // what it goes through, for the log
-	HTTP  *http.Client
-	Close func() error
-}
-
-// Through names the route the client switched to; "" while it goes direct.
 func (c *Client) Through() string {
 	if c.route == nil {
 		return ""
@@ -72,7 +52,6 @@ func (c *Client) Through() string {
 	return c.route.Name
 }
 
-// Close ends the route the client switched to, if any.
 func (c *Client) Close() error {
 	if c.route == nil || c.route.Close == nil {
 		return nil
@@ -80,32 +59,8 @@ func (c *Client) Close() error {
 	return c.route.Close()
 }
 
-// ErrUnavailable wraps every failure to get an answer from the service.
-var ErrUnavailable = errors.New("check-host is unavailable")
-
-func (c *Client) base() string {
-	if c.BaseURL != "" {
-		return strings.TrimRight(c.BaseURL, "/")
-	}
-	return DefaultBaseURL
-}
-
-func (c *Client) poll() time.Duration {
-	if c.Poll > 0 {
-		return c.Poll
-	}
-	return 2 * time.Second
-}
-
-func (c *Client) wait() time.Duration {
-	if c.Wait > 0 {
-		return c.Wait
-	}
-	return 30 * time.Second
-}
-
 func (c *Client) get(ctx context.Context, path string, q url.Values, into any) error {
-	u := c.base() + path
+	u := strings.TrimRight(cmp.Or(c.BaseURL, DefaultBaseURL), "/") + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
@@ -127,21 +82,24 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, into any) e
 	return nil
 }
 
-// send makes the request on the client's current route, switching to Via
-// when the direct way fails before an answer.
 func (c *Client) send(ctx context.Context, u string) (*http.Response, error) {
+	do := func(hc *http.Client) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		return hc.Do(req)
+	}
 	if c.route != nil {
-		resp, err := do(ctx, c.route.HTTP, u)
+		resp, err := do(c.route.HTTP)
 		if err != nil {
 			return nil, fmt.Errorf("%w: through %s: %v", ErrUnavailable, c.route.Name, err)
 		}
 		return resp, nil
 	}
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
-	}
-	resp, err := do(ctx, hc, u)
+	hc := cmp.Or(c.HTTP, &http.Client{Timeout: 15 * time.Second})
+	resp, err := do(hc)
 	if err == nil {
 		return resp, nil
 	}
@@ -154,24 +112,13 @@ func (c *Client) send(ctx context.Context, u string) (*http.Response, error) {
 		return nil, fmt.Errorf("%w: %v; no way around it: %v", ErrUnavailable, err, verr)
 	}
 	c.route = &r
-	resp, rerr := do(ctx, r.HTTP, u)
-	if rerr != nil {
+	if resp, rerr := do(r.HTTP); rerr != nil {
 		return nil, fmt.Errorf("%w: %v; through %s: %v", ErrUnavailable, err, r.Name, rerr)
+	} else {
+		return resp, nil
 	}
-	return resp, nil
 }
 
-func do(ctx context.Context, hc *http.Client, u string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	return hc.Do(req)
-}
-
-// Nodes lists the nodes, sorted by name. The service answers
-// {"nodes": {"ru1.node.check-host.net": {"asn", "ip", "location": [cc, country, city]}}}.
 func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	var resp struct {
 		Nodes map[string]struct {
@@ -192,30 +139,23 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 		}
 		out = append(out, node)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b Node) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
-// CheckTCP asks the nodes to connect to hostPort and polls until each has
-// answered or the wait is over. A node that has not answered by then gets a
-// result with Error "no answer". The service answers a check with
-// {"ok": 1, "request_id": "…"}; the result is {"<node>": null} while the node
-// works and {"<node>": [{"address", "time"}]} (seconds) or
-// {"<node>": [{"error": "Connection timed out"}]} afterwards.
 func (c *Client) CheckTCP(ctx context.Context, hostPort string, nodes []string) ([]NodeResult, error) {
-	q := url.Values{"host": {hostPort}, "node": nodes}
 	var start struct {
 		OK        int    `json:"ok"`
 		RequestID string `json:"request_id"`
 		Error     string `json:"error"`
 	}
-	if err := c.get(ctx, "/check-tcp", q, &start); err != nil {
+	if err := c.get(ctx, "/check-tcp", url.Values{"host": {hostPort}, "node": nodes}, &start); err != nil {
 		return nil, err
 	}
 	if start.RequestID == "" || (start.OK != 1 && start.Error != "") {
 		return nil, fmt.Errorf("%w: the check was refused: %s", ErrUnavailable, start.Error)
 	}
-	deadline := time.Now().Add(c.wait())
+	poll, deadline := cmp.Or(c.Poll, 2*time.Second), time.Now().Add(cmp.Or(c.Wait, 30*time.Second))
 	var res map[string]json.RawMessage
 	for {
 		res = nil
@@ -228,13 +168,13 @@ func (c *Client) CheckTCP(ctx context.Context, hostPort string, nodes []string) 
 				pending++
 			}
 		}
-		if pending == 0 || !time.Now().Add(c.poll()).Before(deadline) {
+		if pending == 0 || !time.Now().Add(poll).Before(deadline) {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(c.poll()):
+		case <-time.After(poll):
 		}
 	}
 	out := make([]NodeResult, 0, len(nodes))
@@ -244,7 +184,6 @@ func (c *Client) CheckTCP(ctx context.Context, hostPort string, nodes []string) 
 	return out, nil
 }
 
-// nodeAnswer reads one node's entry: connected when any entry has a time.
 func nodeAnswer(node string, raw json.RawMessage) NodeResult {
 	r := NodeResult{Node: node, Error: "no answer"}
 	if len(raw) == 0 || string(raw) == "null" {
@@ -263,10 +202,6 @@ func nodeAnswer(node string, raw json.RawMessage) NodeResult {
 			return NodeResult{Node: node, OK: true, ConnectMS: int(math.Round(*e.Time * 1000))}
 		}
 	}
-	if msg := entries[0].Error; msg != "" {
-		r.Error = msg
-	} else {
-		r.Error = "no answer"
-	}
+	r.Error = cmp.Or(entries[0].Error, "no answer")
 	return r
 }

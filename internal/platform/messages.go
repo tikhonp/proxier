@@ -457,8 +457,6 @@ var messages = i18n.Messages{
 
 	"settings.field.telegram.bot_token":    {EN: "Bot token", RU: "Токен бота"},
 	"settings.field.telegram.bot_username": {EN: "Bot", RU: "Бот"},
-	"settings.field.telegram.chat_id":      {EN: "Chat", RU: "Чат"},
-	"settings.field.telegram.chat_title":   {EN: "Chat name", RU: "Название чата"},
 
 	"telegram.note":                {EN: "Notifications go out through one Telegram bot, your own.", RU: "Уведомления уходят через одного бота Telegram, вашего собственного."},
 	"telegram.chats_are_members":   {EN: "Each member chooses the chat their notifications go to in", RU: "Каждый участник выбирает чат для своих уведомлений в разделе"},
