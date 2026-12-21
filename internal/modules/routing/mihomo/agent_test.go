@@ -117,7 +117,7 @@ func TestAgentMaskProvider(t *testing.T) {
 	mh := h.Mod.Mihomo
 	const src = `proxy-providers:
   private: {url: "https://provider.test/private-value", header: {Authorization: ["Bearer hidden-value"]}}
-  shared: {url: "{{proxy_url}}"}
+  shared: {url: "{{proxy_url}}", age-secret-key: age-private-value, header: {Authorization: ["secret-value"]}}
 proxy-groups: [{name: route, proxies: [DIRECT]}]
 `
 	id := routingtest.Must(mh.CreateTemplate(bg, routingtest.Owner, "Shared", src, "", "admin"))(t)
@@ -131,8 +131,24 @@ proxy-groups: [{name: route, proxies: [DIRECT]}]
 	get := fetch(h, "GET", mihomo.AgentPrefix+"/template", hdr)
 	sitetest.ExpectCode(t, get, 200)
 	body := get.Body.String()
-	h.Check(!strings.Contains(body, "-value") && strings.Count(body, "MASKED-BY-PROXIER") == 2, "provider credentials exposed")
+	h.Check(!strings.Contains(body, "-value") && strings.Count(body, "MASKED-BY-PROXIER") == 4, "provider credentials exposed")
 	sitetest.MustContain(t, body, "{{proxy_url}}", "DIRECT")
+	preview := fetch(h, "GET", mihomo.AgentPrefix+"/output", hdr)
+	sitetest.ExpectCode(t, preview, 200)
+	h.Check(!strings.Contains(preview.Body.String(), "-value"), "provider credentials in preview")
+	hdr.Set("If-Match", get.Header().Get("ETag"))
+	edit := strings.Replace(body, "{{proxy_url}}", "https://other.invalid/", 1)
+	submit := func(method, path, content string, want int) string {
+		t.Helper()
+		rec := h.Do(sitetest.Req{Method: method, Path: mihomo.AgentPrefix + path, Header: hdr, Body: []byte(content), ContentType: "text/plain"})
+		sitetest.ExpectCode(t, rec, want)
+		return rec.Body.String()
+	}
+	sitetest.MustContain(t, submit("POST", "/template/check", edit, 200), `"ok":false`, "original URL")
+	sitetest.MustContain(t, submit("PUT", "/template", edit, 422), "original URL")
+	submit("PUT", "/template", body+"mode: global\n", 200)
+	saved := routingtest.Must(mh.TemplateVersion(bg, id, 0))(t)
+	sitetest.MustContain(t, saved.Content, "mode: global", "age-private-value", "secret-value", "{{proxy_url}}")
 	for _, bad := range []string{
 		"secret: MASKED-BY-PROXIER",
 		"alias: &a private-value\nsecret: *a",

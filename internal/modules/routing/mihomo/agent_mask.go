@@ -21,7 +21,7 @@ var (
 // credentials a member may also have pasted directly into the YAML.
 func sensitive(key string, value *yaml.Node, provider bool) bool {
 	switch strings.ToLower(key) {
-	case "secret", "password", "passwd", "uuid", "token", "private-key", "pre-shared-key", "authentication", "header", "headers", "authorization", "client-key", "key", "users", "payload":
+	case "secret", "age-secret-key", "password", "passwd", "uuid", "token", "private-key", "pre-shared-key", "authentication", "header", "headers", "authorization", "client-key", "key", "users", "payload":
 		return true
 	case "url":
 		return provider && value.Value != PlaceholderProxyURL && value.Value != PlaceholderRulesURL && value.Value != PlaceholderRulesYAMLURL
@@ -30,9 +30,10 @@ func sensitive(key string, value *yaml.Node, provider bool) bool {
 }
 
 type agentYAML struct {
-	doc     yaml.Node
-	hidden  map[string]*yaml.Node
-	aliases bool
+	doc        yaml.Node
+	hidden     map[string]*yaml.Node
+	aliases    bool
+	headerURLs map[string]string
 }
 
 // Use parsed nodes so quoting, multiline values and flow mappings cannot
@@ -65,6 +66,11 @@ func (y *agentYAML) walk(n *yaml.Node, path string, provider bool, depth int) er
 	}
 	switch n.Kind {
 	case yaml.MappingNode:
+		if provider {
+			if err := y.bindHeaders(n, path); err != nil {
+				return err
+			}
+		}
 		for i := 0; i < len(n.Content); i += 2 {
 			key, v := n.Content[i], n.Content[i+1]
 			if key.Kind != yaml.ScalarNode || key.Anchor != "" || key.ShortTag() == "!!merge" {
@@ -88,6 +94,32 @@ func (y *agentYAML) walk(n *yaml.Node, path string, provider bool, depth int) er
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// A provider header can contain a bearer token. Restoring it under the
+// same key is safe only while the request still goes to the same URL.
+func (y *agentYAML) bindHeaders(n *yaml.Node, path string) error {
+	var hasHeaders, hasURL bool
+	var url string
+	for i := 0; i < len(n.Content); i += 2 {
+		switch strings.ToLower(n.Content[i].Value) {
+		case "header", "headers":
+			hasHeaders = true
+		case "url":
+			v := n.Content[i+1]
+			if hasURL || v.Kind != yaml.ScalarNode {
+				return ErrMask
+			}
+			hasURL, url = true, v.Value
+		}
+	}
+	if hasHeaders {
+		if y.headerURLs == nil {
+			y.headerURLs = make(map[string]string)
+		}
+		y.headerURLs[path] = url
 	}
 	return nil
 }
@@ -119,6 +151,7 @@ func (y *agentYAML) encode() (string, error) {
 type agentTemplate struct {
 	original, visible string
 	hidden            map[string]*yaml.Node
+	headerURLs        map[string]string
 }
 
 func maskTemplate(body string) (agentTemplate, error) {
@@ -126,7 +159,7 @@ func maskTemplate(body string) (agentTemplate, error) {
 	if err != nil || strings.Contains(body, masked) {
 		return agentTemplate{}, ErrMask
 	}
-	t := agentTemplate{original: body, visible: body, hidden: y.hidden}
+	t := agentTemplate{original: body, visible: body, hidden: y.hidden, headerURLs: y.headerURLs}
 	if len(y.hidden) == 0 {
 		return t, nil
 	}
@@ -174,8 +207,14 @@ func (t agentTemplate) restore(body string) (string, error) {
 	// New provider URLs and inline payloads are allowed. The next read must
 	// be able to mask them too, even near the template size limit.
 	if len(y.hidden) > 0 {
-		if _, err := maskTemplate(body); err != nil {
+		next, err := maskTemplate(body)
+		if err != nil {
 			return "", err
+		}
+		for path, url := range t.headerURLs {
+			if dest, ok := next.headerURLs[path]; !ok || dest != url {
+				return "", errors.New("keep the original URL of each provider with masked headers")
+			}
 		}
 	}
 	if !safeProviderURLs(body) {
