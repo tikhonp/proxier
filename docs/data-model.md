@@ -101,6 +101,7 @@ erDiagram
     ROUTER ||--o{ ROUTER_SYNC : "is synced by"
     SHADOWROCKET_CONFIG ||--o{ BASE_CONFIG_VERSION : has
     MIHOMO_TEMPLATE ||--o{ MIHOMO_TEMPLATE_VERSION : has
+    MIHOMO_TEMPLATE ||--o{ MIHOMO_AGENT_SESSION : has
     MIHOMO_TEMPLATE ||--o{ MIHOMO_CONFIG : renders
     DISCOVERY_RUN ||--o{ DISCOVERED_HOST : finds
 ```
@@ -131,6 +132,7 @@ Lists, routers, Shadowrocket configs, Mihomo templates, Mihomo configs, imports 
 | **Agent session** (Shadowrocket) | config, token lookup (HMAC; the token itself is never stored), problem, agent, opened, expires, closed and why (expired / revoked / replaced), saves, request counters | At most one open per config. Deleted with its config. |
 | **Mihomo template** (`routing_mihomo_templates`) | owner, name (unique), created | Shared versioned `config.yaml` template. Deleted only while no Mihomo config uses it. |
 | **Mihomo template version** (`routing_mihomo_template_versions`) | template, number (1, 2, ...), content, note, created | Immutable YAML snapshot, deleted on cascade with its template. |
+| **Mihomo agent session** (`routing_mihomo_agent_sessions`) | template, token lookup HMAC, problem, agent, opened, expires, closed, reason, saves, request counters | One open session per template. Deleting the template deletes its sessions. |
 | **Mihomo config** (`routing_mihomo_configs`) | owner, name (unique file stem without `.yaml`), template, routing list, link (ID from subscriptions and cached `link_name`, no cross-module foreign key), token 🔒 + token lookup (HMAC, unique), enabled, created, last fetch (time, user agent) | Per-host `config.yaml` served at `/r/{token}/{name}.yaml`. Stores only the latest fetch time and user agent, with no fetch log table. |
 | **Import** | owner, state (preview / running / done / failed), routing list, rows (JSON), ignored keys, fetched base config and its URL, Shadowrocket choice and outcome (JSON), service lists that failed (JSON), job, times | Never the imported file's text. |
 | **Discovery run** | owner, input, URL visited, host, registrable domain, via (direct / server / auto), server (ID from servers, and its name), depth, state, job, title, suggestions (JSON), visits (JSON), capped, error, created, finished | Retention 30 days; screenshots are files under the data directory. |

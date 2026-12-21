@@ -28,6 +28,26 @@ Remote macOS machines running bare `mihomo` need auto-updating domain lists from
 3. **Edit template** renames the template or saves a new numbered version when the YAML changes. Saving unchanged content and name creates no version and records no event. Older versions can be viewed, diffed against the previous version, and restored. Restoring creates a new version with note `restored from v<n>` unless the latest version already has identical content. → `routing.mihomo_template_updated{changes, from, to, version}`
 4. **Delete…** is refused (`ErrTemplateInUse`) while any Mihomo config uses the template. Otherwise Proxier deletes the template and its versions. → `routing.mihomo_template_deleted{name}`
 
+## Hand off a shared template to an agent
+
+1. On a saved template or in its editor, select **Hand off to an agent…**. You need permission to edit the template. The agent sees the latest saved YAML. Save any local edits you want to share first.
+2. Check the template and its comments for secrets. Describe the change, choose an agent and select 30 minutes, 2 hours or 8 hours of access.
+3. Choose **Create the hand-off**, then **Copy prompt**. Keep the prompt private. Anyone with its token can edit this template. Proxier shows the prompt once and records `routing.mihomo_agent_session_opened`.
+4. Each changed save creates a live version. Every config using the template gets the latest version on its next fetch. The template page and editor show the session, save count and expiry. **What it changed** opens the activity for this session and template.
+5. **Revoke access** stops the token immediately. Expiry and another hand-off for this template also end the session. Proxier records `routing.mihomo_agent_session_closed`. Saved versions remain available to view, compare and restore.
+
+The agent sends the bearer token to `/agent/v1/mihomo`. Each session allows 60 requests per minute and 600 in total.
+
+| Request | Result |
+|---|---|
+| `GET /context` | Task, expiry, template name, version, config count and number of masked fields. |
+| `GET /template` | Saved YAML with placeholders, masked values and an `ETag`. |
+| `GET /output` | Preview with example URLs and hostname. The API never looks up a host's subscription or rule-provider tokens. |
+| `POST /template/check` | Check the proposed YAML without saving. An empty body checks the saved version. This checks YAML and masked fields. It does not run Mihomo. |
+| `PUT /template` | Replace the YAML with the complete request body. Send the `ETag` as `If-Match`. An optional `?note=` describes the change in up to 200 characters. |
+
+Proxier replaces inline proxies, literal provider URLs and recognized credential fields such as `secret`, `authentication`, `password`, `private-key` and `header` with `MASKED-BY-PROXIER`. Each marker must stay at the same YAML path. Proxier restores the original values on save. Editing a template with masked fields can change YAML formatting. Comments and custom fields can contain secrets that Proxier cannot identify.
+
 ## Steps: per-host Mihomo configs
 
 1. **New config** takes:
@@ -61,6 +81,10 @@ Remote macOS machines running bare `mihomo` need auto-updating domain lists from
 
 ## Edge cases (each is a test)
 
+- A member outside the template's scope gets `404` on hand-off. A viewer gets `403`. Reposting the same form shows "Already copied" and leaves the session unchanged.
+- Missing and stale `If-Match` headers get `428` and `412` respectively. A stale editor save gets `409` and keeps the local text for copying.
+- A moved or changed mask gets `422`. Proxier refuses a hand-off if it cannot mask the template safely, including a literal reserved marker or an alias to a protected value.
+- Revoked, replaced and expired tokens get `401`. Deleting the template deletes its sessions.
 - Enabling the rule-provider on "Main" serves `/r/{token}/rules.txt` with `+.` suffix lines and bare exact lines, pruned of covered subdomains and guarded server hostnames.
 - Fetching `/r/{token}/rules.yaml` returns a valid YAML `payload:` list with the same domains, and an empty list returns `payload: []`.
 - Sending `If-None-Match` matching the returned `ETag` returns `304 Not Modified` with an empty body. Adding a service changes the `ETag` and returns `200 OK`.

@@ -67,9 +67,9 @@ func TestModuleWiringKeysAndNotifications(t *testing.T) {
 			h.Check(app.I18n.Has("notify."+e.Name) && app.I18n.Has("notify."+e.Name+".body") && e.Emoji != "", "%s missing notify texts/emoji", e.Name)
 		}
 	}
-	h.Check(n == len(routing.Events) && n == 40, "events count=%d, want 40", n)
+	h.Check(n == len(routing.Events) && n == 42, "events count=%d, want 42", n)
 	for _, name := range []string{"routing.snapshot_rejected", "routing.refresh_failing", "routing.refresh_digest", "routing.catalog_refresh_failed",
-		"routing.router_sync_failed", "routing.router_recovered", "routing.drift_detected", "routing.unmanaged_tags_found", "routing.shadowrocket_agent_session_opened"} {
+		"routing.router_sync_failed", "routing.router_recovered", "routing.drift_detected", "routing.unmanaged_tags_found", "routing.shadowrocket_agent_session_opened", "routing.mihomo_agent_session_opened"} {
 		h.Check(notifying[name], "%s must notify", name)
 		delete(notifying, name)
 	}

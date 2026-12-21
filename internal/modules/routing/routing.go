@@ -86,6 +86,8 @@ var (
 		events.Type{Name: "routing.shadowrocket_deleted", Description: "A Shadowrocket config was deleted."},
 		events.Type{Name: "routing.shadowrocket_agent_session_opened", Notify: true, Emoji: "🤖", Description: "A config's base config was handed to an agent: anyone holding the prompt can change it until the session ends."},
 		events.Type{Name: "routing.shadowrocket_agent_session_closed", Description: "An agent session on a base config ended (expired, revoked, replaced)."},
+		events.Type{Name: "routing.mihomo_agent_session_opened", Notify: true, Emoji: "🤖", Description: "An agent can edit a shared Mihomo template until the session ends."},
+		events.Type{Name: "routing.mihomo_agent_session_closed", Description: "An agent session on a Mihomo template ended."},
 		events.Type{Name: "routing.mihomo_template_created", Description: "A Mihomo template was created."},
 		events.Type{Name: "routing.mihomo_template_updated", Description: "A Mihomo template changed."},
 		events.Type{Name: "routing.mihomo_template_deleted", Description: "A Mihomo template was deleted."},
@@ -225,14 +227,14 @@ func (m *Module) Init(d module.Deps) error {
 func (m *Module) JobTypes() []jobs.Type {
 	return slices.Concat(
 		m.Refresh.JobTypes(), m.Catalog.JobTypes(), m.Import.JobTypes(),
-		m.ShadowrocketAgent.JobTypes(), m.Routers.JobTypes(), m.Discovery.JobTypes(),
+		m.ShadowrocketAgent.JobTypes(), m.Mihomo.Agent.JobTypes(), m.Routers.JobTypes(), m.Discovery.JobTypes(),
 		[]jobs.Type{jobs.MaintenanceJob(JobPrune, jobs.Step{Name: "prune", Run: func(ctx context.Context, r *jobs.Run) error { return m.Prune(ctx, r.Log()) }})},
 	)
 }
 
 func (m *Module) Schedules() []jobs.Schedule {
 	return slices.Concat(
-		m.Refresh.Schedules(), m.Catalog.Schedules(), []jobs.Schedule{m.ShadowrocketAgent.Schedule()}, m.Routers.Schedules(),
+		m.Refresh.Schedules(), m.Catalog.Schedules(), []jobs.Schedule{m.ShadowrocketAgent.Schedule(), m.Mihomo.Agent.Schedule()}, m.Routers.Schedules(),
 		[]jobs.Schedule{{Name: JobPrune, At: "05:10", Request: func(context.Context) (jobs.Request, error) {
 			return jobs.Request{Type: JobPrune, CoalescingKey: "prune"}, nil
 		}}},
@@ -271,6 +273,7 @@ func (m *Module) Routes(r web.Routes) {
 	r.Public.GET("/r/:token/:file", m.servePublic)
 	r.Public.HEAD("/r/:token/:file", m.servePublic)
 	m.ShadowrocketAgent.Routes(r.Public)
+	m.Mihomo.AgentRoutes(r.Public)
 }
 
 func (m *Module) servePublic(c *echo.Context) error {
