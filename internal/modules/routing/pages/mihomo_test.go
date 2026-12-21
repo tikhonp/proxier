@@ -2,6 +2,7 @@ package pages_test
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -57,10 +58,10 @@ func TestMihomoPages(t *testing.T) {
 
 	// Edit template: unchanged -> ?unchanged=1; changed -> ?saved=2; version view, diff, restore.
 	sitetest.AssertNoInline(t, "mihomo tpl edit", p.get("/routing/mihomo/templates/1/edit", "Edit macOS", `value="macOS"`, `data-code="yaml"`))
-	mustUpload(t, h.Login, "/routing/mihomo/templates/1/edit", vals("name", "macOS", "content", mhYAML), nil, 303, "/routing/mihomo/templates/1?unchanged=1")
+	mustUpload(t, h.Login, "/routing/mihomo/templates/1/edit", vals("version", "1", "name", "macOS", "content", mhYAML), nil, 303, "/routing/mihomo/templates/1?unchanged=1")
 	p.get("/routing/mihomo/templates/1?unchanged=1", "Nothing changed: no new version.")
 
-	mustUpload(t, h.Login, "/routing/mihomo/templates/1/edit", vals("name", "macOS", "content", mhYAML+"# second\n", "note", "added comment"), nil, 303, "/routing/mihomo/templates/1?saved=2")
+	mustUpload(t, h.Login, "/routing/mihomo/templates/1/edit", vals("version", "1", "name", "macOS", "content", mhYAML+"# second\n", "note", "added comment"), nil, 303, "/routing/mihomo/templates/1?saved=2")
 	tplV2Page := p.get("/routing/mihomo/templates/1?saved=2", "Saved as v2.", "added comment", `href="/routing/mihomo#templates"`, `href="/routing/mihomo/templates/1/versions/2/diff"`, `action="/routing/mihomo/templates/1/versions/1/restore"`, "Creates a new version with v1&#39;s YAML.")
 	lacks(t, tplV2Page, "{version}", `href="/routing/mihomo/templates"`)
 	tplV1Page := p.get("/routing/mihomo/templates/1/versions/1", "macOS: v1", "first", `href="/routing/mihomo#templates"`, `action="/routing/mihomo/templates/1/versions/1/restore"`, "Creates a new version with v1&#39;s YAML.")
@@ -339,4 +340,60 @@ func TestMihomoPagesAccess(t *testing.T) {
 	lacks(t, anna.get(tplP, "Configs · 1", "Used by 1 config owned by another member."), "No host configs use this template yet.")
 	anna.get(tplP+"/delete", "1 config still uses Anna macOS", "disabled")
 	anna.post(tplP+"/delete", nil, http.StatusConflict, "Not deleted: a config still uses this template.")
+}
+
+func TestMihomoHandOff(t *testing.T) {
+	h, p := newEnv(t)
+	const base = "/routing/mihomo/templates/1"
+	const form = base + "/agent"
+	const edit = base + "/edit"
+	const original = mhYAML + "secret: private-value\n"
+	mustID(t)(h.Mod.Mihomo.CreateTemplate(bg(), routingtest.Owner, "Shared", original, "", "admin"))
+	mustID(t)(h.Mod.Mihomo.CreateTemplate(bg(), routingtest.Owner, "Other", mhYAML, "", "admin"))
+	anna, viewer := pr(t, h.Join("anna", ownGrant(), "")), pr(t, h.Join("viewer", access.PresetViewer.Grant(), ""))
+	anna.getCode(form, 404)
+	anna.postCode(form, vals("problem", "x", "agent", "codex"), 404)
+	anna.getCode(base+"/version", 404)
+	viewer.getCode(base+"/version", 403)
+	viewer.getCode(form, 403)
+	viewer.postCode(form, vals("problem", "x", "agent", "codex"), 403)
+	lacks(t, viewer.get(base), "Hand off to an agent")
+	lacks(t, p.get("/routing/mihomo/templates/new"), "Hand off to an agent")
+	for _, path := range []string{base, edit} {
+		p.get(path, "Hand off to an agent…", `href="`+form+`"`)
+	}
+	view := p.get(form, "Hand off the Mihomo template to an agent", "Every config using this template", `value="120" checked`)
+	sitetest.AssertNoInline(t, "Mihomo hand-off", view)
+	fid := formIDR.FindStringSubmatch(view)[1]
+	p.post(form, vals("form_id", fid, "problem", " ", "agent", "codex"), 422, "Say what the agent should do")
+	data := vals("form_id", formIDR.FindStringSubmatch(p.get(form))[1], "problem", "Fix DNS", "agent", "codex", "for", "30")
+	result := mustNoStore(t, h.Login.Post(form, data))
+	has(t, result, "You are Codex.", "pxa_••••••••••••", "Copy prompt", "revoke access on the template page")
+	lacks(t, result, "private-value")
+	token := regexp.MustCompile(`pxa_[A-Za-z0-9_-]{43}`).FindString(result)
+	assert(t, token != "", "no token in prompt")
+	p.post(form, data, 200, "Already copied")
+	sess, err := h.Mod.Mihomo.Agent.Current(bg(), 1)
+	sitetest.Must(t, err)
+	revoke := "/agent/" + i64s(sess.ID) + "/revoke"
+	p.postCode("/routing/mihomo/templates/2"+revoke, nil, 404)
+	anna.postCode(base+revoke, nil, 404)
+	viewer.postCode(base+revoke, nil, 403)
+	p.get(base, "Handed to Codex", "Fix DNS", base+revoke)
+	lacks(t, viewer.get(base), "/revoke")
+	p.get(edit, "Handed to Codex", `id="ed-revision" name="version" value="1"`, `hx-get="`+base+`/version"`)
+	p.hx(base+"/version?version=1", `id="ed-poll"`)
+	header := http.Header{"Authorization": {"Bearer " + token}}
+	path := mihomo.AgentPrefix + "/template"
+	get := h.Do(sitetest.Req{Path: path, Header: header})
+	code(t, get, 200)
+	header.Set("If-Match", get.Header().Get("ETag"))
+	code(t, h.Do(sitetest.Req{Method: "PUT", Path: path, Header: header, ContentType: "text/plain", Body: []byte(get.Body.String() + "# saved by agent\n")}), 200)
+	p.hx(base+"/version?version=1", "data-ed-stale")
+	for range 2 {
+		p.post(edit, vals("version", "1", "name", "Shared", "content", mhYAML+"# local change"), 409, "The template changed", "# local change", "data-code-save disabled", `id="ed-revision" name="version" value="1"`)
+	}
+	p.go_(base+revoke, nil, base+"?revoked=1")
+	lacks(t, p.get(base+"?revoked=1", "access was revoked", "saved by an agent"), "Handed to")
+	code(t, h.Do(sitetest.Req{Path: path, Header: header}), 401)
 }

@@ -351,7 +351,7 @@ func TestShadowrocketHandOff(t *testing.T) {
 	sess, err := h.Mod.ShadowrocketAgent.Current(bg(), id)
 	sitetest.Must(t, err)
 	sid := i64s(sess.ID)
-	lacks(t, p.get(cfg, "Handed to Codex", "Shadowrocket shows an error at line 3", "0 saves · expires ", "/activity?module=routing&amp;actor=agent:"+sid, `action="`+cfg+`/agent/`+sid+`/revoke"`, "Handed the base config of iphone to an agent"), "second line")
+	lacks(t, p.get(cfg, "Handed to Codex", "Shadowrocket shows an error at line 3", "0 saves · expires ", "/activity?subject=shadowrocket:1&amp;actor=agent:"+sid, `action="`+cfg+`/agent/`+sid+`/revoke"`, "Handed the base config of iphone to an agent"), "second line")
 	p.get(cfg+"/base", "Handed to Codex", `id="ed-poll"`, `hx-get="`+cfg+`/base/version"`, `hx-include="#ed-revision"`, `id="ed-revision" name="version" value="2"`)
 	lacks(t, p.hx(cfg+"/base/version?version=2", `id="ed-poll"`), "data-ed-stale")
 	_, _, err = h.Mod.Shadowrocket.SaveBase(bg(), id, access.All, 2, srBase+"# by the agent\n", "", events.AgentActor(sess.ID))

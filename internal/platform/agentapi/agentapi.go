@@ -1,10 +1,7 @@
-// Package agentapi is what every agent hand-off shares: servers hands a
-// template draft to a coding agent, routerscripts a script draft, routing a
-// Shadowrocket base config. Proxier never runs the agent. A module gives the
-// member a prompt with a short-lived bearer token that reaches one draft or
-// base config through the module's part of /agent/v1. Each
-// module keeps its own sessions; this package holds the token, the limits of a
-// session, the answers every API gives, and the one-time hand-off form.
+// Package agentapi manages short-lived access to a server template draft,
+// router script draft, Shadowrocket base config or shared Mihomo template.
+// Proxier gives the member a one-time prompt with a bearer token. Each
+// module stores its own sessions and exposes its part of /agent/v1.
 package agentapi
 
 import (

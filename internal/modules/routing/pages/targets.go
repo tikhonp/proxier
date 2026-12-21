@@ -60,7 +60,7 @@ func lastFetch(ctx context.Context, c shadowrocket.Config) string {
 	return pick(c.LastFetchAt.IsZero(), tr(ctx, "shadowrocket.never_fetched"), joinDot(i18n.From(ctx).Ago(c.LastFetchAt), c.LastFetchUA))
 }
 func srStaleBand(ctx context.Context, id int64) templ.Component {
-	return ui.DraftStaleBand(tr(ctx, "shadowrocket.stale.title"), tr(ctx, "shadowrocket.stale.body"), srHref(id)+"/base", "sr.reload", tr(ctx, "shadowrocket.stale.reload"), "", false)
+	return ui.DraftStaleBand(tr(ctx, "shadowrocket.stale.title"), tr(ctx, "routing.stale.body"), srHref(id)+"/base", "sr.reload", tr(ctx, "routing.stale.reload"), "", false)
 }
 func srURLView(ctx context.Context, id int64, full, masked string, revealed bool) ui.SecretURLView {
 	return ui.SecretURLView{ID: "sr-url", Full: full, Masked: masked, Revealed: revealed, RevealHref: srHref(id) + "/url", HideHref: srHref(id) + "/url?hide=1", RevealAction: "shadowrocket.reveal", RevealLabel: tr(ctx, "shadowrocket.url.reveal"), HideLabel: tr(ctx, "shadowrocket.url.hide"), CopyLabel: tr(ctx, "shadowrocket.url.copy")}
@@ -924,7 +924,7 @@ func (h *handler) srPage(c *echo.Context, cfg shadowrocket.Config) error {
 	v.Line, v.Preview = tr(ctx, "shadowrocket.line", A{"list": cfg.List, "policy": cfg.Policy, "version": cfg.Version, "fetched": fetched})+web.OwnerNote(ctx, cfg.OwnerID), previewLines(cur.Content, string(out))
 	if sv := c.QueryParam("saved"); sv != "" {
 		v.Band, v.Kind = tr(ctx, "shadowrocket.band.saved", A{"version": sv}), "pine"
-	} else if v.Band = queryBand(c, [2]string{"created", "shadowrocket.band.created"}, [2]string{"regenerated", "shadowrocket.band.regenerated"}, [2]string{"unchanged", "shadowrocket.band.unchanged"}, [2]string{"revoked", "shadowrocket.agent.band.revoked"}); v.Band != "" {
+	} else if v.Band = queryBand(c, [2]string{"created", "shadowrocket.band.created"}, [2]string{"regenerated", "shadowrocket.band.regenerated"}, [2]string{"unchanged", "shadowrocket.band.unchanged"}, [2]string{"revoked", "routing.agent.band.revoked"}); v.Band != "" {
 		v.Kind = "pine"
 	} else if !cfg.Enabled {
 		v.Band, v.Kind = tr(ctx, "shadowrocket.band.disabled"), "gold"
@@ -967,7 +967,7 @@ func (h *handler) srAgentBand(ctx context.Context, cfg shadowrocket.Config) (*ui
 	if err != nil {
 		return nil, pick(errors.Is(err, store.ErrNotFound), error(nil), err)
 	}
-	return &ui.AgentBandView{ID: sess.ID, Agent: sess.Agent, Problem: agentapi.FirstLine(sess.Problem, 120), CountsText: tr(ctx, "shadowrocket.agent.band.counts", A{"saves": sess.Saves}), ActivityHref: "/activity?module=routing&actor=agent:" + i64(sess.ID), ChangesAction: "sr.agent_changes", RevokeAction: "sr.agent_revoke", RevokeHref: srAgentHref(cfg.ID) + "/" + i64(sess.ID) + "/revoke", RevokeBody: tr(ctx, "shadowrocket.agent.revoke.body"), ExpiresAt: sess.ExpiresAt.Time, CanRevoke: scope(ctx).Writes(cfg.OwnerID)}, nil
+	return &ui.AgentBandView{ID: sess.ID, Agent: sess.Agent, Problem: agentapi.FirstLine(sess.Problem, 120), CountsText: tr(ctx, "routing.agent.band.counts", A{"saves": sess.Saves}), ActivityHref: "/activity?subject=shadowrocket:" + i64(cfg.ID) + "&actor=agent:" + i64(sess.ID), ChangesAction: "sr.agent_changes", RevokeAction: "sr.agent_revoke", RevokeHref: srAgentHref(cfg.ID) + "/" + i64(sess.ID) + "/revoke", RevokeBody: tr(ctx, "routing.agent.revoke.body"), ExpiresAt: sess.ExpiresAt.Time, CanRevoke: scope(ctx).Writes(cfg.OwnerID)}, nil
 }
 func (h *handler) renderSRAgentForm(c *echo.Context, status int, cfg shadowrocket.Config, problem, agent, dur, errMsg string) error {
 	ctx := c.Request().Context()

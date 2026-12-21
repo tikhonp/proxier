@@ -85,11 +85,15 @@ func (h *handler) registerMihomo(rt web.AreaRoutes) {
 	rt.Manage.POST(mihomoTplPath, h.mihomoTplCreate)
 	rt.View.GET(mihomoTplPath+"/:id", withID(loadT, h.mihomoTplPage))
 	rt.Manage.GET(mihomoTplPath+"/:id/edit", withID(loadTW, func(c *echo.Context, t mihomo.Template) error {
-		cur, err := h.Mihomo.TemplateVersion(c.Request().Context(), t.ID, 0)
+		cur, err := h.Mihomo.TemplateVersion(c.Request().Context(), t.ID, t.Version)
 		return pick(err != nil, func() error { return err }, func() error {
 			return h.renderMihomoTplForm(c, http.StatusOK, mihomoTplFormView{T: t, Name: t.Name, Content: cur.Content})
 		})()
 	}))
+	rt.Manage.GET(mihomoTplPath+"/:id/agent", withID(loadTW, h.mhAgent))
+	rt.Manage.POST(mihomoTplPath+"/:id/agent", withID(loadTW, h.mhAgent))
+	rt.Manage.POST(mihomoTplPath+"/:id/agent/:sid/revoke", postRedir(loadTW, h.mhAgentRevoke))
+	rt.Manage.GET(mihomoTplPath+"/:id/version", withID(loadTW, h.mhAgentPoll))
 	rt.Manage.POST(mihomoTplPath+"/:id/edit", withID(loadTW, h.mihomoTplSave))
 	rt.View.GET(mihomoTplPath+"/:id/versions/:n", withSubID("n", loadT, getVer, mihomo.ErrNoVersion, func(c *echo.Context, t mihomo.Template, ver mihomo.Version) error {
 		return web.Render(c, http.StatusOK, mihomoTplVersionPage(h.sh(c, mihomoPath, "mihomo.version.title", A{"name": t.Name, "version": ver.Number}), t, ver, ui.Highlight("config.yaml", []byte(ver.Content))))
@@ -170,11 +174,14 @@ func (h *handler) registerMihomo(rt web.AreaRoutes) {
 
 type (
 	mihomoTplFormView struct {
+		Agent               *ui.AgentBandView
+		Stale               bool
 		T                   mihomo.Template
 		Name, Content, Note string
 		Errs                map[string]string
 	}
 	mihomoTplView struct {
+		Agent      *ui.AgentBandView
 		T          mihomo.Template
 		Line, Band string
 		Code       []ui.CodeLine
@@ -227,6 +234,13 @@ func (h *handler) mihomoIndex(c *echo.Context) error {
 }
 
 func (h *handler) renderMihomoTplForm(c *echo.Context, status int, v mihomoTplFormView) error {
+	if v.T.ID != 0 {
+		var err error
+		v.Agent, err = h.mhAgentBand(c.Request().Context(), v.T)
+		if err != nil {
+			return err
+		}
+	}
 	s := h.sh(c, mihomoPath, pick(v.T.ID != 0, "mihomo.template.edit.title", "mihomo.template.new.title"), A{"name": v.T.Name})
 	s.Scripts, s.PageKeys, s.Keys = []string{"js/editor.bundle.js"}, "ui.hints.code", append(s.Keys, ui.CodeKeys)
 	return web.Render(c, status, mihomoTplFormPage(s, v))
@@ -253,7 +267,19 @@ func (h *handler) mihomoTplSave(c *echo.Context, t mihomo.Template) error {
 		return err
 	}
 	v := mihomoTplFormView{T: t, Name: c.FormValue("name"), Content: content, Note: c.FormValue("note")}
-	ver, changed, err := h.Mihomo.SaveTemplate(ctx, t.ID, scope(ctx), v.Name, v.Content, v.Note, web.ActorOf(c))
+	expected, _ := strconv.Atoi(c.FormValue("version"))
+	var ver int
+	var changed bool
+	if expected != t.Version {
+		err = mihomo.ErrTemplateChanged
+	} else {
+		ver, changed, err = h.Mihomo.SaveTemplateVersion(ctx, t.ID, scope(ctx), expected, v.Name, v.Content, v.Note, web.ActorOf(c))
+	}
+	if errors.Is(err, mihomo.ErrTemplateChanged) {
+		v.Stale = true
+		v.T.Version = expected
+		return h.renderMihomoTplForm(c, http.StatusConflict, v)
+	}
 	return saveResult(c, err, mihomoTplHref(t.ID)+pick(changed, "?saved="+strconv.Itoa(ver), "?unchanged=1"), func(errs map[string]string) error {
 		v.Errs = errs
 		return h.renderMihomoTplForm(c, http.StatusUnprocessableEntity, v)
@@ -262,7 +288,8 @@ func (h *handler) mihomoTplSave(c *echo.Context, t mihomo.Template) error {
 
 func (h *handler) mihomoTplPage(c *echo.Context, t mihomo.Template) error {
 	ctx, err := c.Request().Context(), error(nil)
-	cur := ok2(&err, h.Mihomo.TemplateVersion, ctx, t.ID, 0)
+	cur := ok2(&err, h.Mihomo.TemplateVersion, ctx, t.ID, t.Version)
+	agent := ok1(&err, h.mhAgentBand, ctx, t)
 	vers := ok1(&err, h.Mihomo.TemplateVersions, ctx, t.ID)
 	cfgs := ok2(&err, h.Mihomo.ConfigsOfTemplate, ctx, t.ID, scope(ctx))
 	act := ok0(&err, func() ([]ui.EventLine, error) {
@@ -275,10 +302,10 @@ func (h *handler) mihomoTplPage(c *echo.Context, t mihomo.Template) error {
 	if sv := c.QueryParam("saved"); sv != "" {
 		band = tr(ctx, "mihomo.template.band.saved", A{"version": sv})
 	} else {
-		band = queryBand(c, [2]string{"created", "mihomo.template.band.created"}, [2]string{"unchanged", "mihomo.template.band.unchanged"})
+		band = queryBand(c, [2]string{"created", "mihomo.template.band.created"}, [2]string{"unchanged", "mihomo.template.band.unchanged"}, [2]string{"revoked", "routing.agent.band.revoked"})
 	}
 	v := mihomoTplView{
-		T: t, Band: band, Code: ui.Highlight("config.yaml", []byte(cur.Content)), Versions: vers, Configs: cfgs, Activity: act,
+		T: t, Agent: agent, Band: band, Code: ui.Highlight("config.yaml", []byte(cur.Content)), Versions: vers, Configs: cfgs, Activity: act,
 		Line: trN(ctx, "mihomo.template.line", t.Configs, A{"version": t.Version}) + web.OwnerNote(ctx, t.OwnerID),
 	}
 	return web.Render(c, http.StatusOK, mihomoTplPage(h.shell(c, t.Name, mihomoPath), v))

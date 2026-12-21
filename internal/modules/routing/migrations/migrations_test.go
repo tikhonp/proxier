@@ -31,11 +31,12 @@ func TestRoutingMigrationsRoundTripAndBackfill(t *testing.T) {
 	}
 	const routingTables = `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'routing\_%' ESCAPE '\' AND name <> 'routing_goose_db_version'`
 	must(db.MigrateUp(ctx, d, dbtest.Discard, dbtest.Platform, src))
-	check(24, routingTables)
+	check(25, routingTables)
 	check(1, `SELECT count(*) FROM routing_lists WHERE name = 'Main' AND is_default = 1`)
 	check(4, `SELECT count(*) FROM routing_catalog_sources`)
 	check(9, `SELECT count(*) FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND p.name = 'owner_id'`)
 	for _, q := range []string{
+		`SELECT count(*) FROM sqlite_master WHERE name = 'routing_mihomo_agent_sessions'`,
 		`SELECT (SELECT count(*) FROM sqlite_master WHERE name LIKE 'routing\_mihomo%' ESCAPE '\') + (SELECT count(*) FROM pragma_table_info('routing_lists') WHERE name IN ('rules_token', 'rules_token_lookup'))`,
 		`SELECT count(*) FROM sqlite_master WHERE name = 'routing_shadowrocket_agent_sessions'`,
 		`SELECT count(*) FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND p.name = 'owner_id'`,
@@ -46,7 +47,7 @@ func TestRoutingMigrationsRoundTripAndBackfill(t *testing.T) {
 		check(0, q)
 	}
 	must(db.MigrateUp(ctx, d, dbtest.Discard, dbtest.Platform, src))
-	check(24, routingTables)
+	check(25, routingTables)
 	check(9, `SELECT count(*) FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND p.name = 'owner_id'`)
 
 	// Pre-member rows backfill to member 1 (custom/lists/configs) and 0 (upstream).

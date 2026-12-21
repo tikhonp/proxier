@@ -70,10 +70,23 @@ templ mihomoTplFormPage(s ui.Shell, v mihomoTplFormView) {
 	{{ if v.T.ID != 0 { crumb, action, submit, submitID, cancel = tr(ctx, "mihomo.template.edit"), mihomoTplHref(v.T.ID)+"/edit", tr(ctx, "mihomo.save"), "mihomo.template.save", mihomoTplHref(v.T.ID) } }}
 	@ui.Layout(s) {
 		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, v.T.ID, v.T.Name, crumb), Title: s.Title}) {
-			<div class="actions"><button type="submit" form="mh-tpl-form" class="pc-btn pc-pri" data-action={ submitID } data-code-save>{ submit }</button>@ui.CancelLink(cancel)</div>
+			<div class="actions"><button type="submit" form="mh-tpl-form" class="pc-btn pc-pri" data-action={ submitID } data-code-save disabled?={ v.Stale }>{ submit }</button>
+				@optAct(v.T.ID != 0, actL("mh.handoff", "agent.handoff", "GET", mhAgentHref(v.T.ID), "", ui.Ordinary, false))
+				@ui.CancelLink(cancel)</div>
+		}
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+		}
+		if v.Stale {
+			@mhStaleBand(ctx, v.T.ID)
+		} else if v.Agent != nil {
+			@ui.DraftPoller(mihomoTplHref(v.T.ID) + "/version")
 		}
 		<form id="mh-tpl-form" method="post" action={ templ.SafeURL(action) } enctype="multipart/form-data" class="sr-form code-fill">
 			@ui.CSRFInput()
+			if v.T.ID != 0 {
+				<input type="hidden" id="ed-revision" name="version" value={ strconv.Itoa(v.T.Version) }/>
+			}
 			<div class="sr-strip top">
 				@ui.TextField(ui.FieldView{ID: "mh-tpl-name", Name: "name", Label: tr(ctx, "mihomo.field.template_name"), Value: v.Name, Err: v.Errs["name"], Autocomplete: "off", Autofocus: v.T.ID == 0})
 				<div class="field wide"><span class="lbl">{ tr(ctx, "mihomo.placeholders.label") }</span><p class="sm subtle">{ tr(ctx, "mihomo.placeholders.help") }</p></div>
@@ -90,10 +103,14 @@ templ mihomoTplPage(s ui.Shell, v mihomoTplView) {
 		@ui.PageHead(ui.PageHeadView{Crumbs: mihomoCrumbs(ctx, "templates", tr(ctx, "mihomo.templates"), mihomoTplPath, v.T.ID, v.T.Name, ""), Title: v.T.Name, Note: v.Line}) {
 			<div class="actions">
 				@optAct(canChange, actG("mihomo.template.edit", base+"/edit", "e", ui.Primary, false))
+				@optAct(canChange, actL("mh.handoff", "agent.handoff", "GET", mhAgentHref(v.T.ID), "", ui.Ordinary, false))
 				@optAct(canChange, actG("mihomo.config.new", mihomoCfgPath+"/new?template="+i64(v.T.ID), "n", ui.Ordinary, false))
 			</div>
 		}
 		@optBand("pine", v.Band)
+		if v.Agent != nil {
+			@ui.AgentBand(*v.Agent)
+		}
 		<div class="subcols sr-cols">
 			<div class="col-l">
 				@ui.Area(tr(ctx, "mihomo.template.area.yaml"), "v"+strconv.Itoa(v.T.Version)) {
@@ -329,5 +346,11 @@ templ mihomoCfgEditPage(s ui.Shell, cfg mihomo.Config, templateID, listID int64,
 			}
 			@ui.FormActions(tr(ctx, "mihomo.save"), "mihomo.config.save", mihomoCfgHref(cfg.ID), ui.Primary)
 		}
+	}
+}
+
+templ mhAgentFormPage(s ui.Shell, v ui.AgentFormView) {
+	@ui.AgentFormPage(s, v) {
+		<p class="help">{ tr(ctx, "mihomo.agent.context") }</p>
 	}
 }

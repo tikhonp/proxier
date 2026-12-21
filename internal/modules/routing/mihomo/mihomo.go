@@ -29,6 +29,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/agentapi"
 	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/vault"
@@ -127,6 +128,7 @@ rules:
 
 var (
 	ErrTemplateNotFound = errors.New("mihomo: no such template")
+	ErrTemplateChanged  = errors.New("mihomo: the template changed")
 	ErrTemplateInUse    = errors.New("mihomo: configs still use this template")
 	ErrConfigNotFound   = errors.New("mihomo: no such config")
 	ErrNoVersion        = errors.New("mihomo: no such version")
@@ -197,9 +199,15 @@ type Deps struct {
 	Now     func() time.Time
 	Log     *slog.Logger
 }
-type Service struct{ d Deps }
+type Service struct {
+	d     Deps
+	Agent *agentapi.Manager
+}
 
-func NewService(d Deps) *Service              { store.InitDeps(&d.Now, &d.Log, nil); return &Service{d: d} }
+func NewService(d Deps) *Service {
+	store.InitDeps(&d.Now, &d.Log, nil)
+	return &Service{d: d, Agent: newAgentManager(d)}
+}
 func TemplateSubject(id int64) events.Subject { return events.IntSubject("mihomo_template", id) }
 func ConfigSubject(id int64) events.Subject   { return events.IntSubject("mihomo_config", id) }
 func configTokenAAD(id int64) string          { return "mihomo:" + strconv.FormatInt(id, 10) + ":token" }
@@ -322,9 +330,29 @@ func (s *Service) changeTemplate(ctx context.Context, id int64, scope access.Sco
 }
 
 func (s *Service) SaveTemplate(ctx context.Context, id int64, scope access.Scope, name, content, note, actor string) (version int, changed bool, err error) {
+	return s.SaveTemplateVersion(ctx, id, scope, 0, name, content, note, actor)
+}
+
+// SaveTemplateVersion checks the editor's version under the same lock as the save.
+func (s *Service) SaveTemplateVersion(ctx context.Context, id int64, scope access.Scope, expected int, name, content, note, actor string) (int, bool, error) {
+	return s.saveTemplate(ctx, id, scope, expected, name, content, note, actor, nil)
+}
+
+func (s *Service) saveTemplate(ctx context.Context, id int64, scope access.Scope, expected int, name, content, note, actor string, session *agentapi.Session) (version int, changed bool, err error) {
 	name = strings.TrimSpace(name)
 	contentErr := ValidateTemplate([]byte(content))
 	err = s.changeTemplate(ctx, id, scope, func(w *store.Tx, t templateRow) {
+		if session != nil {
+			if w.Fail(s.Agent.StillOpen(ctx, w.Tx, *session)) {
+				return
+			}
+			// A rename does not bump the YAML version. Keep even a concurrent rename.
+			name = t.Name
+		}
+		if expected != 0 && t.Version != expected {
+			w.Fail(ErrTemplateChanged)
+			return
+		}
 		fe := store.FieldErrors{}
 		err := store.CheckName(ctx, w.Tx, "routing_mihomo_templates", "name", name, id, MaxName, fe, "name", "mihomo.err.template_name", "mihomo.err.template_name_taken")
 		setContentErr(contentErr, fe)
@@ -353,6 +381,9 @@ func (s *Service) SaveTemplate(ctx context.Context, id int64, scope access.Scope
 			return
 		}
 		changed = true
+		if session != nil {
+			w.Do(func() error { return s.Agent.AddSave(ctx, w.Tx, session.ID) })
+		}
 		payload["changes"] = strings.Join(changes, ", ")
 		s.rec(w, "routing.mihomo_template_updated", TemplateSubject(id), actor, payload)
 	})

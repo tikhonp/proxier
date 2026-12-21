@@ -130,6 +130,8 @@ Lists in payloads are one comma-joined string.
 | `routing.shadowrocket_deleted` | Shadowrocket config | name, list | off | Its agent sessions go with it, without `shadowrocket_agent_session_closed`. |
 | `routing.shadowrocket_agent_session_opened` | Shadowrocket config | expires_at, agent, session | **on** 🤖 | "An agent can change the base config of iphone". Anyone holding the copied prompt can do so, and the phone gets each save. |
 | `routing.shadowrocket_agent_session_closed` | Shadowrocket config | reason (expired / revoked / replaced), saves, session | off | |
+| `routing.mihomo_agent_session_opened` | Mihomo template | expires_at, agent, session | **on** 🤖 | Anyone with the prompt can edit the shared template until the session ends. |
+| `routing.mihomo_agent_session_closed` | Mihomo template | reason, saves, session | off | Access expired, a member revoked it or a new hand-off replaced it. |
 | `routing.mihomo_template_created` | Mihomo template | name | off | A Mihomo template was created. |
 | `routing.mihomo_template_updated` | Mihomo template | changes (of `name`, `content`), `from`, `to` (on rename), `version` (on content save or restore) | off | A Mihomo template changed. An edit or restore that changes nothing records nothing. |
 | `routing.mihomo_template_deleted` | Mihomo template | name | off | A Mihomo template was deleted. Only allowed while no Mihomo config uses it. |
