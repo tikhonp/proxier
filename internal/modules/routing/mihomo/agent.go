@@ -54,7 +54,7 @@ func (s *Service) OpenAgent(ctx context.Context, t Template, problem, agent stri
 Every save is live. All configs using this template get the latest version on their next fetch. Work only through this API.
 
 1. Start with GET /context for the current version and number of configs. GET /template returns the saved YAML and its ETag. GET /output previews it with example URLs.
-2. Keep the placeholders in YAML strings. {{proxy_url}} supplies the subscription, {{rules_url}} and {{rules_yaml_url}} supply the text and YAML rule providers, and {{proxier_host}} supplies the Proxier hostname. Leave each MASKED-BY-PROXIER value in place.
+2. Keep the placeholders in YAML strings. {{proxy_url}} supplies the subscription, {{rules_url}} and {{rules_yaml_url}} supply the text and YAML rule providers, and {{proxier_host}} supplies the Proxier hostname. Use each URL placeholder as the entire url field of the matching provider. Leave each MASKED-BY-PROXIER value in place. After a save, read the template again before editing. Proxier masks new provider URLs and inline payloads.
 3. POST /template/check with the proposed YAML, or an empty body to check the saved version. Proxier checks for a single non-empty UTF-8 YAML mapping of at most 256 KiB. It does not run Mihomo.
 4. PUT /template with the complete checked YAML and If-Match set to the ETag. An optional ?note= describes the version in at most 200 characters. On 412 read the latest template and reapply your edit. A 401 ends the session. Limit requests to 60 per minute and 600 total.
 

@@ -263,7 +263,14 @@
       }
       return;
     }
-    if (k === 'Enter' && (e.metaKey || e.ctrlKey)) { var f = closest(e.target, 'form'); if (f) { f.requestSubmit(); e.preventDefault(); } return; }
+    if (k === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      var f = closest(e.target, 'form');
+      if (f) {
+        if (!($('[data-ed-stale]') && f.classList.contains('code-fill'))) f.requestSubmit();
+        e.preventDefault();
+      }
+      return;
+    }
     var step = ctrlStep(e);
     if (step) {
       if (typing(e.target) || (e.target.closest && e.target.closest('dialog')) || !rows().length) return;
@@ -372,7 +379,7 @@
     var c = $('[data-cursor]'), d = $('dialog[data-autoopen]');
     if (c) { var at = rows().indexOf(c); if (at >= 0) setCursor(at); }
     if (d) { d.removeAttribute('data-autoopen'); if (d.showModal && !d.open) d.showModal(); }
-    if ($('[data-ed-stale]')) $$('[form="draft-form"][type="submit"],[form="sr-form"][type="submit"],[data-action="tpl.validate"]').forEach(function (el) { el.disabled = true; });
+    if ($('[data-ed-stale]')) $$('[form="draft-form"][type="submit"],[data-code-save],[data-action="tpl.validate"]').forEach(function (el) { el.disabled = true; });
     syncDepends();
   });
   document.addEventListener('htmx:afterSettle', function (e) {

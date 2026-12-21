@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/tikhonp/proxier/internal/platform/vault"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -71,7 +72,7 @@ func (y *agentYAML) walk(n *yaml.Node, path string, provider bool, depth int) er
 			}
 			p := path + "[" + strconv.Quote(key.Value) + "]"
 			if (path == "" && strings.EqualFold(key.Value, "proxies")) || sensitive(key.Value, v, provider) {
-				if _, exists := y.hidden[p]; exists {
+				if _, exists := y.hidden[p]; exists || hasYAMLReference(v) {
 					return ErrMask
 				}
 				y.hidden[p] = v
@@ -91,14 +92,28 @@ func (y *agentYAML) walk(n *yaml.Node, path string, provider bool, depth int) er
 	return nil
 }
 
+// Hidden subtrees are replaced wholesale. A reference inside one can
+// depend on the order of two otherwise independent masked fields.
+func hasYAMLReference(n *yaml.Node) bool {
+	if n.Anchor != "" || n.Kind == yaml.AliasNode || n.ShortTag() == "!!merge" {
+		return true
+	}
+	for _, child := range n.Content {
+		if hasYAMLReference(child) {
+			return true
+		}
+	}
+	return false
+}
+
 func (y *agentYAML) encode() (string, error) {
 	var b bytes.Buffer
 	enc := yaml.NewEncoder(&b)
 	enc.SetIndent(2)
-	if enc.Encode(&y.doc) != nil || enc.Close() != nil || ValidateTemplate(b.Bytes()) != nil {
+	if enc.Encode(&y.doc) != nil || enc.Close() != nil {
 		return "", ErrMask
 	}
-	return b.String(), nil
+	return b.String(), ValidateTemplate(b.Bytes())
 }
 
 type agentTemplate struct {
@@ -121,7 +136,10 @@ func maskTemplate(body string) (agentTemplate, error) {
 		*v = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: masked}
 	}
 	t.visible, err = y.encode()
-	return t, err
+	if err != nil {
+		return agentTemplate{}, ErrMask
+	}
+	return t, nil
 }
 
 func (t agentTemplate) restore(body string) (string, error) {
@@ -135,11 +153,8 @@ func (t agentTemplate) restore(body string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(y.hidden) != len(t.hidden) || strings.Count(body, masked) != len(t.hidden) {
+	if strings.Count(body, masked) != len(t.hidden) {
 		return "", errMoved
-	}
-	if len(t.hidden) == 0 {
-		return body, nil
 	}
 	for path, saved := range t.hidden {
 		v := y.hidden[path]
@@ -148,5 +163,66 @@ func (t agentTemplate) restore(body string) (string, error) {
 		}
 		*v = *saved
 	}
-	return y.encode()
+	if len(t.hidden) > 0 {
+		// Check the bytes RenderConfig will see, including any strings the
+		// YAML encoder rewrote while restoring a protected field.
+		body, err = y.encode()
+		if err != nil {
+			return "", err
+		}
+	}
+	// New provider URLs and inline payloads are allowed. The next read must
+	// be able to mask them too, even near the template size limit.
+	if len(y.hidden) > 0 {
+		if _, err := maskTemplate(body); err != nil {
+			return "", err
+		}
+	}
+	if !safeProviderURLs(body) {
+		return "", errors.New("use each URL placeholder only as the complete url of its matching provider")
+	}
+	return body, nil
+}
+
+// RenderConfig substitutes URLs in the raw text, even inside comments and
+// unrelated strings. Count only complete URLs in the matching provider fields.
+// A fresh marker distinguishes a real substitution from YAML escape sequences.
+func safeProviderURLs(body string) bool {
+	want := strings.Count(body, PlaceholderProxyURL) + strings.Count(body, PlaceholderRulesURL) + strings.Count(body, PlaceholderRulesYAMLURL)
+	if want == 0 {
+		return true
+	}
+	nonce := vault.NewToken()
+	proxy, txt, rules := nonce+"-proxy", nonce+"-text", nonce+"-yaml"
+	rendered := RenderConfig(body, proxy, txt, rules, "proxier.example")
+	var doc yaml.Node
+	if yaml.Unmarshal(rendered, &doc) != nil || len(doc.Content) != 1 {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode || root.Anchor != "" {
+		return false
+	}
+	for i := 0; i < len(root.Content); i += 2 {
+		kind, providers := root.Content[i].Value, root.Content[i+1]
+		if providers.Kind != yaml.MappingNode || providers.Anchor != "" {
+			continue
+		}
+		for j := 1; j < len(providers.Content); j += 2 {
+			provider := providers.Content[j]
+			if provider.Kind != yaml.MappingNode || provider.Anchor != "" {
+				continue
+			}
+			for k := 0; k < len(provider.Content); k += 2 {
+				field, val := provider.Content[k], provider.Content[k+1]
+				if field.Value != "url" || val.Kind != yaml.ScalarNode || val.Anchor != "" {
+					continue
+				}
+				if kind == "proxy-providers" && val.Value == proxy || kind == "rule-providers" && (val.Value == txt || val.Value == rules) {
+					want--
+				}
+			}
+		}
+	}
+	return want == 0
 }

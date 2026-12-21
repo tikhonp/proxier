@@ -277,6 +277,7 @@ func (h *handler) mihomoTplSave(c *echo.Context, t mihomo.Template) error {
 	}
 	if errors.Is(err, mihomo.ErrTemplateChanged) {
 		v.Stale = true
+		v.T.Version = expected
 		return h.renderMihomoTplForm(c, http.StatusConflict, v)
 	}
 	return saveResult(c, err, mihomoTplHref(t.ID)+pick(changed, "?saved="+strconv.Itoa(ver), "?unchanged=1"), func(errs map[string]string) error {

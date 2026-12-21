@@ -46,7 +46,7 @@ The agent sends the bearer token to `/agent/v1/mihomo`. Each session allows 60 r
 | `POST /template/check` | Check the proposed YAML without saving. An empty body checks the saved version. This checks YAML and masked fields. It does not run Mihomo. |
 | `PUT /template` | Replace the YAML with the complete request body. Send the `ETag` as `If-Match`. An optional `?note=` describes the change in up to 200 characters. |
 
-Proxier replaces inline proxies, literal provider URLs and recognized credential fields such as `secret`, `authentication`, `password`, `private-key` and `header` with `MASKED-BY-PROXIER`. Each marker must stay at the same YAML path. Proxier restores the original values on save. Editing a template with masked fields can change YAML formatting. Comments and custom fields can contain secrets that Proxier cannot identify.
+Proxier replaces inline proxies, literal provider URLs and recognized credential fields such as `secret`, `authentication`, `password`, `private-key` and `header` with `MASKED-BY-PROXIER`. Each marker must stay at the same YAML path. Agents can add external and inline providers. Proxier masks new provider URLs and payloads on the next read. In agent edits, each secret URL placeholder must fill the entire `url` field of its matching provider. Proxier restores the original values on save. Editing a template with masked fields can change YAML formatting. Comments and custom fields can contain secrets that Proxier cannot identify.
 
 ## Steps: per-host Mihomo configs
 
@@ -83,7 +83,7 @@ Proxier replaces inline proxies, literal provider URLs and recognized credential
 
 - A member outside the template's scope gets `404` on hand-off. A viewer gets `403`. Reposting the same form shows "Already copied" and leaves the session unchanged.
 - Missing and stale `If-Match` headers get `428` and `412` respectively. A stale editor save gets `409` and keeps the local text for copying.
-- A moved or changed mask gets `422`. Proxier refuses a hand-off if it cannot mask the template safely, including a literal reserved marker or an alias to a protected value.
+- A moved or changed mask, a misplaced URL placeholder or restored YAML over 256 KiB gets `422` on save. Proxier refuses a hand-off if it cannot mask the template safely, including a literal reserved marker or an alias to a protected value.
 - Revoked, replaced and expired tokens get `401`. Deleting the template deletes its sessions.
 - Enabling the rule-provider on "Main" serves `/r/{token}/rules.txt` with `+.` suffix lines and bare exact lines, pruned of covered subdomains and guarded server hostnames.
 - Fetching `/r/{token}/rules.yaml` returns a valid YAML `payload:` list with the same domains, and an empty list returns `payload: []`.

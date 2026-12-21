@@ -352,6 +352,9 @@ func TestMihomoHandOff(t *testing.T) {
 	mustID(t)(h.Mod.Mihomo.CreateTemplate(bg(), routingtest.Owner, "Other", mhYAML, "", "admin"))
 	anna, viewer := pr(t, h.Join("anna", ownGrant(), "")), pr(t, h.Join("viewer", access.PresetViewer.Grant(), ""))
 	anna.getCode(form, 404)
+	anna.postCode(form, vals("problem", "x", "agent", "codex"), 404)
+	anna.getCode(base+"/version", 404)
+	viewer.getCode(base+"/version", 403)
 	viewer.getCode(form, 403)
 	viewer.postCode(form, vals("problem", "x", "agent", "codex"), 403)
 	lacks(t, viewer.get(base), "Hand off to an agent")
@@ -374,6 +377,8 @@ func TestMihomoHandOff(t *testing.T) {
 	sitetest.Must(t, err)
 	revoke := "/agent/" + i64s(sess.ID) + "/revoke"
 	p.postCode("/routing/mihomo/templates/2"+revoke, nil, 404)
+	anna.postCode(base+revoke, nil, 404)
+	viewer.postCode(base+revoke, nil, 403)
 	p.get(base, "Handed to Codex", "Fix DNS", base+revoke)
 	lacks(t, viewer.get(base), "/revoke")
 	p.get(edit, "Handed to Codex", `id="ed-revision" name="version" value="1"`, `hx-get="`+base+`/version"`)
@@ -385,7 +390,9 @@ func TestMihomoHandOff(t *testing.T) {
 	header.Set("If-Match", get.Header().Get("ETag"))
 	code(t, h.Do(sitetest.Req{Method: "PUT", Path: path, Header: header, ContentType: "text/plain", Body: []byte(get.Body.String() + "# saved by agent\n")}), 200)
 	p.hx(base+"/version?version=1", "data-ed-stale")
-	p.post(edit, vals("version", "1", "name", "Shared", "content", mhYAML+"# local change"), 409, "The template changed", "# local change", "data-code-save disabled")
+	for range 2 {
+		p.post(edit, vals("version", "1", "name", "Shared", "content", mhYAML+"# local change"), 409, "The template changed", "# local change", "data-code-save disabled", `id="ed-revision" name="version" value="1"`)
+	}
 	p.go_(base+revoke, nil, base+"?revoked=1")
 	lacks(t, p.get(base+"?revoked=1", "access was revoked", "saved by an agent"), "Handed to")
 	code(t, h.Do(sitetest.Req{Path: path, Header: header}), 401)

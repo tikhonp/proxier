@@ -53,7 +53,15 @@ listeners:
 	sitetest.MustContain(t, body, "{{proxy_url}}", "MASKED-BY-PROXIER")
 	sitetest.MustContain(t, request("GET", "/output", "", "", 200).Body.String(), "https://proxier.example/s/example?format=mihomo", "rules.txt", "rules.yaml")
 	sitetest.MustContain(t, request("POST", "/template/check", "", "", 200).Body.String(), `"saved":true`, `"ok":true`)
-	for _, bad := range []string{"bad: [", body + "---\na: 1", strings.Replace(body, "secret:", "stolen:", 1), strings.Replace(body, "MASKED-BY-PROXIER", "other", 1), body + "# MASKED-BY-PROXIER"} {
+	for _, bad := range []string{
+		"bad: [", body + "---\na: 1",
+		strings.Replace(body, "secret:", "stolen:", 1),
+		strings.Replace(body, "MASKED-BY-PROXIER", "other", 1),
+		body + "# MASKED-BY-PROXIER",
+		body + "extra: 'https://example.invalid/?url={{proxy_url}}'\n",
+		body + "other: '{{rules_url}}'\n",
+		body + "extra: '{{rules_yaml_url}}'\n",
+		strings.Replace(body, "{{proxy_url}}", "{{rules_url}}", 1)} {
 		sitetest.MustContain(t, request("POST", "/template/check", "", bad, 200).Body.String(), `"ok":false`)
 		request("PUT", "/template", tag, bad, 422)
 	}
@@ -62,12 +70,26 @@ listeners:
 	request("PUT", "/template?note="+strings.Repeat("x", 201), tag, body, 422)
 	request("PUT", "/template", tag, strings.Repeat("x", mihomo.MaxTemplate*2+1), 413)
 	sitetest.MustContain(t, request("PUT", "/template", tag, body, 200).Body.String(), `"changed":false`)
+	linkID := h.Links.Add(1, "mac-link", "Family", "active")
+	cfgID := routingtest.Must(mh.CreateConfig(bg, routingtest.Owner, mihomo.NewConfig{
+		Name: "mac", TemplateID: id, ListID: 1, LinkMode: mihomo.LinkExisting, LinkID: linkID,
+	}, "admin"))(t)
+	cfgURL := routingtest.Must(mh.ConfigURL(bg, cfgID, access.All))(t)
 	edit := strings.Replace(body, "mode: rule", "mode: global", 1)
+	edit = strings.Replace(edit, "rule-providers:", `rule-providers:
+  remote: {type: http, url: "https://example.test/remote-value"}
+  local: {type: inline, payload: ["local-value.test"]}`, 1)
 	sitetest.MustContain(t, request("POST", "/template/check", "", edit, 200).Body.String(), `"ok":true`, `"saved":false`)
 	h.Check(len(h.Events("routing.mihomo_template_updated")) == 0, "check or unchanged save wrote a version")
 	put := request("PUT", "/template?note=changed", tag, edit, 200)
 	h.Check(put.Header().Get("ETag") == `"2"`, "etag after save")
 	request("PUT", "/template", tag, body, 412)
+	masked := request("GET", "/template", "", "", 200).Body.String()
+	h.Check(strings.Count(masked, "MASKED-BY-PROXIER") == 6, "new provider fields were not masked")
+	live := fetch(h, "GET", pathOf(cfgURL))
+	sitetest.ExpectCode(t, live, 200)
+	sitetest.MustContain(t, live.Body.String(), "mode: global", "secret-value", "remote-value", "local-value.test", "?format=mihomo")
+	sitetest.Must(t, mh.DeleteConfig(bg, cfgID, access.All, "admin"))
 	v := routingtest.Must(mh.TemplateVersion(bg, id, 0))(t)
 	h.Check(v.Number == 2 && v.Note == "changed", "saved version %d note %q", v.Number, v.Note)
 	sitetest.MustContain(t, v.Content, "mode: global", "secret-value", "member:private-value", "inline-value", "multiline-value")
@@ -111,7 +133,14 @@ proxy-groups: [{name: route, proxies: [DIRECT]}]
 	body := get.Body.String()
 	h.Check(!strings.Contains(body, "-value") && strings.Count(body, "MASKED-BY-PROXIER") == 2, "provider credentials exposed")
 	sitetest.MustContain(t, body, "{{proxy_url}}", "DIRECT")
-	for _, bad := range []string{"secret: MASKED-BY-PROXIER", "alias: &a private-value\nsecret: *a", "shared: &a {url: secret}\nproxy-providers: {private: *a}", "shared: &a {private: {url: secret}}\nproxy-providers: *a"} {
+	for _, bad := range []string{
+		"secret: MASKED-BY-PROXIER",
+		"alias: &a private-value\nsecret: *a",
+		"shared: &a {url: secret}\nproxy-providers: {private: *a}",
+		"shared: &a {private: {url: secret}}\nproxy-providers: *a",
+		"header: &h {Authorization: [private-value]}\nheaders: *h",
+		"proxies: [{name: &alias hidden}, {name: *alias}]",
+	} {
 		_, _, err := mh.SaveTemplate(bg, id, access.All, tpl.Name, bad, "", "admin")
 		sitetest.Must(t, err)
 		_, err = open()
