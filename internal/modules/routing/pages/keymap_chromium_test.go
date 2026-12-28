@@ -14,6 +14,7 @@ import (
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
 	"github.com/tikhonp/proxier/internal/modules/routing/routingtest"
@@ -167,6 +168,18 @@ func TestKeymapInRealChromium(t *testing.T) {
 	b.open("/routing/routers")
 	b.press("j", "e")
 	b.at(edit)
+
+	// The Mihomo editor highlights YAML and keeps page shortcuts in the text.
+	b.open("/routing/mihomo/templates/new")
+	b.do(chromedp.WaitVisible(`.cm-content`))
+	if !b.eval(`Array.from(document.querySelectorAll('.cm-line span')).some(s => s.textContent === 'mixed-port')`) {
+		t.Error("the starter template has no highlighted YAML key")
+	}
+	b.do(chromedp.Focus(`.cm-content`))
+	b.press("j")
+	if !b.eval(`document.getElementById('mh-tpl-content').value.startsWith('jmixed-port')`) {
+		t.Error("j didn't reach the YAML form field")
+	}
 }
 
 type browser struct {
@@ -201,12 +214,13 @@ func (b browser) eval(js string) bool {
 
 func (b browser) location() string {
 	b.t.Helper()
-	var loc string
-	b.do(chromedp.Func(func(ctx context.Context, tg *chromedp.Target) (err error) {
-		loc, err = chromedp.Location()(ctx, tg)
-		return err
-	}))
-	return loc
+	// Navigation can destroy the JavaScript context while we read document.location.
+	tree, err := chromedp.Call(b.ctx, page.GetFrameTree, cdp.Empty{})
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	frame := tree.FrameTree.Frame
+	return frame.URL + frame.URLFragment
 }
 
 // at waits for a navigation to path and for its page.

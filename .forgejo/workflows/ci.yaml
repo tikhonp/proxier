@@ -71,13 +71,13 @@ jobs:
       # from github.com on every run, and a cold run takes about 9 minutes.
       - name: golangci-lint
         timeout-minutes: 20
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       # Fails on every vulnerability our code reaches.
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   # Optional publishing to a registry configured by the repository owner.
   image:

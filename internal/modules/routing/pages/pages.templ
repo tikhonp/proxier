@@ -526,7 +526,7 @@ templ runPage(s ui.Shell, v runView) {
 }
 templ runStateLine(v runView, oob bool) {
 	{{ kind, state := runState(ctx, v.Run.State) }}
-	<p id="run-state" { attrIf(oob, "hx-swap-oob", "true")... }>@ui.Status(kind, state){ " " }<span class="subtle">{ v.Title }</span></p>
+	<p id="run-state" { attrIf(oob, "hx-swap-oob", "true")... }>@ui.Status(kind, state)<span class="subtle">{ " " + v.Title }</span></p>
 }
 templ runPoll(v runView) {
 	@runAreas(v)@runStateLine(v, true)
@@ -551,7 +551,7 @@ templ runAreas(v runView) {
 			for vi, vr := range v.Run.Visits {
 				{{ path, line, note := visitText(ctx, v.Run.Visits, vi) }}
 				<div class="area-body disc-visit">
-					<p>@ui.Status(pick(vr.Loaded, "ok", "broken"), path){ " " }<span class="subtle">{ line }</span></p>@optP("sm gold", note)
+					<p>@ui.Status(pick(vr.Loaded, "ok", "broken"), path)<span class="subtle">{ " " + line }</span></p>@optP("sm gold", note)
 					if len(vr.Screenshots) > 0 {
 						<div class="disc-shots">
 							for i, file := range vr.Screenshots {

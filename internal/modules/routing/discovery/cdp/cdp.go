@@ -96,7 +96,7 @@ func (b *Browser) Visit(ctx context.Context, v discovery.Visit) (discovery.Resul
 	if err != nil {
 		return discovery.Result{}, err
 	}
-	alloc, cancelAlloc := remote.NewAllocator(ctx, ws, remote.NoModifyURL)
+	alloc, cancelAlloc := remote.NewAllocator(ctx, ws)
 	defer cancelAlloc()
 	tab, cancel := chromedp.NewContext(alloc, chromedp.WithNewBrowserContext(func(p *target.CreateBrowserContextParams) { p.ProxyServer = v.Proxy }))
 	defer cancel()

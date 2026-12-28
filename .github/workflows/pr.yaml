@@ -29,7 +29,7 @@ jobs:
 
       - name: Pull test image
         timeout-minutes: 10
-        run: docker pull golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
+        run: docker pull golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
 
       - name: Build and test in container
         run: |
@@ -42,7 +42,7 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE/source,target=/source,readonly" \
             --env PROXIER_TEST_PATIENCE=10 \
             --workdir /work --entrypoint /bin/bash \
-            golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f -euo pipefail -s <<'CHECKS'
+            golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e -euo pipefail -s <<'CHECKS'
           cp -R /source/. /work/
           go mod download
           go run github.com/a-h/templ/cmd/templ@v0.3.1118 generate
@@ -71,7 +71,7 @@ jobs:
 
       - name: Pull lint image
         timeout-minutes: 10
-        run: docker pull golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481
+        run: docker pull golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93
 
       - name: Lint in container
         run: |
@@ -83,9 +83,9 @@ jobs:
             --pids-limit=2048 --memory=12g --cpus=4 \
             --mount "type=bind,source=$GITHUB_WORKSPACE/source,target=/source,readonly" \
             --workdir /work --entrypoint /bin/bash \
-            golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 -euo pipefail -s <<'CHECKS'
+            golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93 -euo pipefail -s <<'CHECKS'
           cp -R /source/. /work/
           go mod download
           golangci-lint run
-          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
           CHECKS

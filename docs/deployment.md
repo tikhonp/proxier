@@ -45,7 +45,7 @@ services:
       - discovery
 
   chromium:
-    image: chromedp/headless-shell:158.0.8127.37   # pinned
+    image: chromedp/headless-shell:160.0.8195.45   # pinned
     restart: unless-stopped
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

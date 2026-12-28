@@ -595,6 +595,36 @@ func TestDiscoverPages(t *testing.T) {
 	p.getCode("/routing/discover/999", 404)
 }
 
+func TestDiscoverVisitSummaries(t *testing.T) {
+	b := discoverytest.New()
+	h, p := newEnv(t, routingtest.WithBrowser(b))
+	h.Servers.Put(1, "fi-9")
+	h.StartJobs()
+	const page = "https://example.com/"
+	b.Site(page, "", discovery.Result{
+		Pages:    []discovery.Page{{URL: page, Error: "net::ERR_TIMED_OUT"}},
+		Requests: []discovery.Request{{URL: page, Failed: "net::ERR_TIMED_OUT"}},
+	})
+	b.Site(page, "fi-9", discovery.Result{
+		Pages:    []discovery.Page{{URL: page, Loaded: true}},
+		Requests: []discovery.Request{{URL: page, Status: 200}},
+	})
+	run := p.goS(h, "/routing/discover", vals("website", page, "via", "auto", "depth", "0"), "/routing/discover/*")
+	for _, body := range []string{p.get(run), p.hx(run + "/status")} {
+		has(t, body,
+			`finished</span></span><span class="subtle"> `,
+			`direct, from home</span></span><span class="subtle"> the page never loaded: net::ERR_TIMED_OUT`,
+			"1 host failed · repeated through fi-9",
+			`through fi-9</span></span><span class="subtle"> loaded · 1 page · 1 request · 1 host`)
+	}
+
+	// A browser error before the first request leaves no failed hosts to count.
+	run = p.goS(h, "/routing/discover", vals("website", "empty.example", "via", "auto", "depth", "0"), "/routing/discover/*")
+	p.get(run, ">repeated through fi-9<")
+	sitetest.Must(t, h.App.Auth.SetLanguage(t.Context(), 1, "ru"))
+	p.hx(run+"/status", `напрямую, из дома</span></span><span class="subtle"> страница`, ">повторено через fi-9<")
+}
+
 func TestListPages(t *testing.T) {
 	h, p := newEnv(t)
 	h.Servers.Put(1, "nl-1", "nl-1.hosts.proxier.test")
