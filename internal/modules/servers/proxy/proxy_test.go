@@ -238,7 +238,7 @@ func TestSeedConfigValidationAndSniffDial(t *testing.T) {
 	cfg = bytes.Replace(cfg, []byte(`"protocol": "freedom",`), []byte(`"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1"]}]},`), 1)
 	startXray(t, cfg)
 	client := startXray(t, []byte(`{"log": {"loglevel": "none"}, "outbounds": [{"protocol": "vless",
-		"settings": {"vnext": [{"address": "127.0.0.1", "port": `+strconv.Itoa(inbound)+`, "users": [{"id": "`+e.Credential+`", "encryption": "none"}]}]},
+		"settings": {"address": "127.0.0.1", "port": `+strconv.Itoa(inbound)+`, "id": "`+e.Credential+`", "encryption": "none"},
 		"streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "`+e.Params["path"]+`", "mode": "stream-up"}}}]}`))
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "the site") }))
 	defer site.Close()

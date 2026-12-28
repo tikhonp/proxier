@@ -1,6 +1,7 @@
 package endpoint_test
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -92,11 +93,25 @@ func TestVlessXHTTPURICheckConfigAndMasking(t *testing.T) {
 	} {
 		ok(t, strings.Contains(string(b), w), "missing %s", w)
 	}
-	defCfg, _ := typ.ProxyConfig(seed(), endpoint.ProxyOptions{})
+	defCfg, err := typ.ProxyConfig(seed(), endpoint.ProxyOptions{})
+	ok(t, err == nil, "default config: %v", err)
+	var cfg struct {
+		Outbounds []struct {
+			Settings struct {
+				Address, ID, Encryption string
+				Port                    int
+			}
+		}
+	}
+	err = json.Unmarshal(defCfg, &cfg)
+	ok(t, err == nil && len(cfg.Outbounds) == 1, "expected one outbound: %v", err)
+	settings := cfg.Outbounds[0].Settings
+	ok(t, settings.Address == seed().Host && settings.Port == 443 && settings.ID == uuid1 && settings.Encryption == "none", "default VLESS settings")
+	ok(t, !strings.Contains(string(defCfg), "pinnedPeerCertSha256"), "unexpected default certificate pin")
 	bad := seed()
 	bad.Params["mode"] = "x"
 	_, badErr := typ.ProxyConfig(bad, endpoint.ProxyOptions{})
-	ok(t, strings.Contains(string(defCfg), `"address":"nl-1.hosts.proxier.test","port":443`) && !strings.Contains(string(defCfg), "pinnedPeerCertSha256") && badErr != nil, "defaults/bad")
+	ok(t, badErr != nil, "expected an invalid mode error")
 
 	e := seed()
 	full, err1 := endpoint.URI(e)

@@ -567,6 +567,7 @@ function routerosString(stream, state) {
 }
 
 const codeModes = {
+  yaml,
   shadowrocket: () => StreamLanguage.define(shadowrocketMode),
   routeros: () => StreamLanguage.define(routerosMode),
 };

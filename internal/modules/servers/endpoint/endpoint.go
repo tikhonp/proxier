@@ -241,10 +241,10 @@ func configVlessXHTTP(e Endpoint, o ProxyOptions) ([]byte, error) {
 		"log": map[string]any{"loglevel": "none", "access": "none"},
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": cmp.Or(o.Address, e.Host), "port": cmp.Or(o.Port, e.Port),
-				"users": []any{map[string]any{"id": e.Credential, "encryption": "none"}},
-			}}},
+				"id": e.Credential, "encryption": "none",
+			},
 			"streamSettings": map[string]any{
 				"network": "xhttp", "security": "tls", "tlsSettings": tls,
 				"xhttpSettings": map[string]any{"path": e.Params["path"], "mode": e.Params["mode"], "host": xhttpHost(e)},

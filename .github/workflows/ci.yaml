@@ -72,12 +72,12 @@ jobs:
       # Keep in sync with the Dockerfile and Forgejo workflow.
       - name: golangci-lint
         timeout-minutes: 20
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   # Build only after validation of the commit that landed on main or was
   # tagged v*. PRs run pr.yaml and never build or publish images.

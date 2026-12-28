@@ -194,7 +194,10 @@ func TestValidatorsPortsAndNotifications(t *testing.T) {
 	ok(t, !got, "server.created no custom notify")
 
 	dial, closer, err := h.Mod.ProxyDialer().Dial(ctx, active)
-	ok(t, err == nil && dial != nil && closer != nil && reflect.TypeOf(dial) == reflect.TypeFor[servers.DialFunc](), "dial")
+	sitetest.Must(t, err)
+	if dial == nil || closer == nil || reflect.TypeOf(dial) != reflect.TypeFor[servers.DialFunc]() {
+		t.Fatal("expected a dial function and a closer")
+	}
 	sitetest.Must(t, closer.Close())
 	_, _, err = h.Mod.ProxyDialer().Dial(ctx, 4242)
 	ok(t, err != nil, "missing server dial")

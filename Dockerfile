@@ -7,7 +7,7 @@ FROM golang:${GO_VERSION}-alpine AS base
 # dev: the compose stack's hot-reload container. The tools are pinned: templ
 # must match github.com/a-h/templ in go.mod, goose the one in go.mod.
 FROM base AS dev
-RUN go install github.com/air-verse/air@v1.67.4 && \
+RUN go install github.com/air-verse/air@v1.68.0 && \
     go install github.com/pressly/goose/v3/cmd/goose@v3.30.2 && \
     go install github.com/a-h/templ/cmd/templ@v0.3.1118
 WORKDIR /src
@@ -18,7 +18,7 @@ CMD ["air", "-c", ".air.toml"]
 # lint: `make lint` builds this stage. The module and golangci-lint caches are
 # BuildKit cache mounts, so dependencies are fetched once and only changed
 # packages are analyzed again. Keep the version equal to the CI action's.
-FROM golangci/golangci-lint:v2.15.0 AS lint
+FROM golangci/golangci-lint:v2.16.0 AS lint
 WORKDIR /src
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=cache,target=/root/.cache \
