@@ -1323,9 +1323,9 @@ func visitText(ctx context.Context, visits []discovery.VisitRecord, i int) (stri
 	vr := visits[i]
 	path := pick(vr.Path == discovery.ViaDirect, tr(ctx, "discovery.visit.direct"), tr(ctx, "discovery.visit.through", A{"name": vr.Path}))
 	line := pick(vr.Loaded, tr(ctx, "discovery.visit.loaded", A{"pages": trN(ctx, "discovery.n.pages", vr.Pages), "requests": trN(ctx, "discovery.n.requests", vr.Requests), "hosts": trN(ctx, "discovery.n.hosts", vr.Hosts)}), tr(ctx, "discovery.visit.never", A{"error": vr.Error}))
-	note := cond(vr.Failed > 0, tr(ctx, "discovery.visit.failed", A{"failed": vr.Failed, "hosts": vr.Hosts}))
+	note := cond(vr.Failed > 0, trN(ctx, "discovery.visit.failed", vr.Hosts, A{"failed": vr.Failed}))
 	if i == 0 && len(visits) == 2 && (!vr.Loaded || vr.Failed > 0) {
-		note = strings.TrimSpace(note + " " + tr(ctx, "discovery.visit.repeated", A{"name": visits[1].Path}))
+		note = joinDot(note, tr(ctx, "discovery.visit.repeated", A{"name": visits[1].Path}))
 	}
 	return path, line, note
 }
