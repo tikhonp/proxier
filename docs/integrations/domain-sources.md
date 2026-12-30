@@ -62,9 +62,9 @@ A tag is never empty: an empty tag is what untagged router entries carry. It nev
 - Three near-disjoint portals, tried in this order: `main` (`https://iplist.opencck.org/`), `beta` (`https://beta.iplist.opencck.org/`), `russia` (`https://russia.iplist.opencck.org/`). `iplist:<portal>:<sel>` pins one.
 - Query: `?format=text&data=domains&wildcard=1&site=<sel>` or `&group=<sel>`. Site is tried before group, because a site name can be dotless, so the shape doesn't tell them apart.
 - **`wildcard=1` is mandatory.** `wildcard=0` returns every hostname ever seen (15,000+ for youtube). The wildcard set is the apex list, exactly what `match-subdomain=yes` means.
-- **A miss is `200` with an empty body**, not `404`. So an unreachable portal must never count as a miss: "not found" requires every portal in scope to answer empty.
+- For a site or group lookup, **HTTP 200 with an empty body means a miss**. Proxier reports "not found" only when every portal in scope answers empty. An unreachable portal or an HTTP 404 response counts as an error.
 - The output is a plain list of suffix domains. The domain-name check drops the scraped junk it sometimes carries.
-- Catalog: `?format=custom&data=domains&wildcard=1&template={group}|{site}|{data}` per portal. It prints one line per domain (`{data}` is the selected data, the domain itself), so each line gives a (portal, group, site) triple and a domain of that site for the reverse index. Each portal is written as a new generation of the catalog; an export whose SHA-256 equals the one in force is not written again.
+- For the [catalog](../processes/routing/catalog-search.md), Proxier requests `?format=custom&data=domains&wildcard=1&template={group}|{site}|{data}` from each portal. Each line contains a group, a site and a domain. Proxier skips invalid lines. If no valid lines remain, the refresh fails for that portal even with HTTP 200. Proxier treats an export as unchanged only if the portal's catalog has entries and the export's SHA-256 matches the stored revision.
 
 ## URL
 
