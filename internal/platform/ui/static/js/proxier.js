@@ -370,11 +370,16 @@
     }
   })();
 
+  // Cancel only this request so htmx can poll again when the cell is visible.
+  on(document, 'htmx:beforeRequest', function (e) {
+    if (e.target.id === 'jobs-cell' && (document.hidden || e.target.offsetParent === null)) e.preventDefault();
+  });
   on(document, 'htmx:responseError', function (e) {
     var x = e.detail && e.detail.xhr;
     if (x && x.status === 403) { var p = new DOMParser().parseFromString(x.responseText || '', 'text/html').querySelector('.forbidden'); if (p) say(p.textContent); }
   });
-  on(document, 'htmx:afterSwap', function () {
+  on(document, 'htmx:afterSwap', function (e) {
+    if (e.target.id === 'jobs-cell') return;
     cursor = -1;
     var c = $('[data-cursor]'), d = $('dialog[data-autoopen]');
     if (c) { var at = rows().indexOf(c); if (at >= 0) setCursor(at); }
