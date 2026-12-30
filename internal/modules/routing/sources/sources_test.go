@@ -3,11 +3,16 @@ package sources_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
@@ -15,7 +20,124 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/sources"
 	"github.com/tikhonp/proxier/internal/modules/routing/sources/sourcestest"
 	"github.com/tikhonp/proxier/internal/platform/obs"
+	"golang.org/x/net/http2"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func fakeFetcher(timeout time.Duration, send roundTripFunc) *sources.Fetcher {
+	return &sources.Fetcher{Timeout: timeout, Client: &http.Client{Transport: send}}
+}
+
+func interruptedBody(data string, err error) io.Reader {
+	return iotest.DataErrReader(io.MultiReader(strings.NewReader(data), iotest.ErrReader(err)))
+}
+
+func TestInterruptedFetchRestartsWithOriginalHeaders(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		sendErr, readErr error
+	}{
+		{"early close and reset", io.EOF, syscall.ECONNRESET},
+		{"broken pipe and short body", &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}, io.ErrUnexpectedEOF},
+		{"HTTP/2 stream resets", http2.StreamError{Code: http2.ErrCodeInternal}, http2.StreamError{Code: http2.ErrCodeCancel}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				f := fakeFetcher(time.Second, func(r *http.Request) (*http.Response, error) {
+					calls++
+					if r.Header.Get("Accept") != "application/vnd.github.sha" || r.UserAgent() != "proxier/"+obs.AppVersion {
+						t.Fatalf("headers on request %d: %v", calls, r.Header)
+					}
+					switch calls {
+					case 1:
+						return nil, tt.sendErr
+					case 2:
+						partial := interruptedBody("discard", tt.readErr)
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(partial)}, nil
+					default:
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("complete"))}, nil
+					}
+				})
+				hdr := http.Header{"Accept": {"application/vnd.github.sha"}}
+				code, body, err := f.GetWith(t.Context(), "https://example.test/commit", 8, hdr)
+				if err != nil || code != 200 || string(body) != "complete" || calls != 3 || len(hdr) != 1 {
+					t.Fatalf("requests=%d code=%d body=%q headers=%v err=%v", calls, code, body, hdr, err)
+				}
+			})
+		})
+	}
+}
+
+func TestFetchRetryLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		timeout, cancelAfter time.Duration
+		wantErr              error
+		wantCalls            int
+		wantElapsed          time.Duration
+	}{
+		{"persistent reset", time.Second, 0, syscall.ECONNRESET, 3, 750 * time.Millisecond},
+		{"deadline across retries", 400 * time.Millisecond, 0, context.DeadlineExceeded, 2, 400 * time.Millisecond},
+		{"cancel during backoff", time.Second, 100 * time.Millisecond, context.Canceled, 1, 100 * time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancelAfter != 0 {
+					time.AfterFunc(tt.cancelAfter, cancel)
+				}
+				calls := 0
+				f := fakeFetcher(tt.timeout, func(*http.Request) (*http.Response, error) {
+					calls++
+					return nil, syscall.ECONNRESET
+				})
+				start := time.Now()
+				_, body, err := f.Get(ctx, "https://example.test/list", 8)
+				if got := time.Since(start); !errors.Is(err, tt.wantErr) || calls != tt.wantCalls || got != tt.wantElapsed || body != nil {
+					t.Fatalf("requests=%d elapsed=%v body=%q error=%v", calls, got, body, err)
+				}
+			})
+		})
+	}
+}
+
+func TestFetchDoesNotRetryPermanentErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		status  int
+		body    io.Reader
+		wantErr error
+	}{
+		{"bad transport configuration", 0, nil, errors.New("unknown certificate")},
+		{"HTTP/2 protocol error", 0, nil, http2.StreamError{Code: http2.ErrCodeProtocol}},
+		{"service unavailable", 503, strings.NewReader("down"), nil},
+		{"interrupted error response", 403, interruptedBody("denied", io.ErrUnexpectedEOF), io.ErrUnexpectedEOF},
+		{"over the limit and interrupted in the same read", 200, interruptedBody("oversized", io.ErrUnexpectedEOF), sources.ErrTooBig},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			f := fakeFetcher(time.Second, func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 {
+					t.Fatal("retried a permanent failure")
+				}
+				if tt.status == 0 {
+					return nil, tt.wantErr
+				}
+				return &http.Response{StatusCode: tt.status, Body: io.NopCloser(tt.body)}, nil
+			})
+			status, body, err := f.Get(t.Context(), "https://example.test/list", 8)
+			if !errors.Is(err, tt.wantErr) || status != tt.status || (err != nil && body != nil) {
+				t.Fatalf("code=%d body=%q error=%v", status, body, err)
+			}
+		})
+	}
+}
 
 func TestParseV2flyPortalsAndURL(t *testing.T) {
 	chk := func(ok bool, f string, a ...any) {
