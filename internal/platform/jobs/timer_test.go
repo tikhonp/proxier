@@ -32,6 +32,7 @@ func TestWithdrawTimer(t *testing.T) {
 	}
 
 	id := queue(timer.Name, "one", "job:1")
+	queue(timer.Name, "one", "job:2")
 	other := queue(timer.Name, "two", "job:1")
 	wake, stop := r.Sys.Watch(id)
 	defer stop()

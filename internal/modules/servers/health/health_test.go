@@ -31,6 +31,7 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
+	"github.com/tikhonp/proxier/internal/platform/testwait"
 )
 
 var (
@@ -575,7 +576,22 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		f.Svc.CheckHost = func() *checkhost.Client { <-answer; return f.CH.Client() }
 		f.enqueue(health.JobProxytest, map[string]any{"server_id": f.ID})
 		f.WaitFor("fallback timer", func() bool { return f.jobs(health.JobEvaluate) == 1 })
+
+		// Subscribe before the check answers. The job page must stop showing
+		// the timer as queued even though there is no final job row.
+		srv := httptest.NewServer(f.Handler)
+		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), testwait.For(30*time.Second))
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/jobs/"+sid(f.LastJob(health.JobEvaluate))+"/stream", nil)
+		ok(t, err == nil, "stream request: %v", err)
+		req.AddCookie(f.Login.Cookie)
+		resp, err := srv.Client().Do(req)
+		ok(t, err == nil, "open stream: %v", err)
 		release()
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		ok(t, err == nil && strings.Contains(string(body), "event: done\ndata: removed\n"), "timer stream did not finish: %v", err)
 		f.Drain()
 		h := f.Health()
 		ok(t, len(f.CH.Checks()) == 1 && health.ParseDetail(h.Detail).Awaiting == "" && h.Candidate.String == health.Blocked && h.CandidateCount == 1, "on-demand")

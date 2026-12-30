@@ -1421,6 +1421,9 @@ func (s *Service) MarkAwaiting(ctx context.Context, tx *sqlx.Tx, id int64, at ti
 	}
 	d := ParseDetail(h.Detail)
 	if at.IsZero() {
+		if d.Awaiting == "" {
+			return nil
+		}
 		d.Awaiting = ""
 	} else {
 		// Another failed proxy test can request the same pending check.
@@ -1480,20 +1483,13 @@ func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) (err
 		}
 	}()
 	answered := func(tx *sqlx.Tx) error {
-		cur, err := store.GetHealth(ctx, tx, srv.ID)
-		if err != nil {
-			return err
-		}
-		d := ParseDetail(cur.Detail)
-		if d.Awaiting == "" {
-			return nil
-		}
+		// Retirement can clear the wait while this check is in flight.
+		var err error
 		notify, err = s.Jobs.WithdrawTimer(ctx, tx, JobEvaluate, evaluateKey(srv.ID))
 		if err != nil {
 			return err
 		}
-		d.Awaiting = ""
-		return store.SetDetail(ctx, tx, srv.ID, d.String())
+		return s.MarkAwaiting(ctx, tx, srv.ID, time.Time{})
 	}
 	storeOne := func(class, reason string) error {
 		return s.DB.Write(ctx, func(tx *sqlx.Tx) error {

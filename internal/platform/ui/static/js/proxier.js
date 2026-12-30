@@ -348,6 +348,13 @@
     on(es, 'steps', function (e) { swap('job-steps', e.data); });
     on(es, 'info', function (e) { var n = $('#job-log-info'); if (n) n.textContent = e.data; });
     on(es, 'state', function (e) { swap('job-head', e.data); });
+    on(es, 'error', function () {
+      // The timer may have disappeared before the stream connected.
+      if (es.readyState !== EventSource.CLOSED || !$('#job-head')) return;
+      fetch(window.location.pathname, { cache: 'no-store', redirect: 'manual' })
+        .then(function (r) { if (r.status === 404) window.location.replace('/jobs'); })
+        .catch(function () {});
+    });
     on(es, 'done', function (e) {
       es.close();
       if (e.data === 'removed') { window.location.replace('/jobs'); return; }

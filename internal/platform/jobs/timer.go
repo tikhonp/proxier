@@ -7,10 +7,11 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/db"
 )
 
-// WithdrawTimer removes an unused fallback queued by another job. Only quiet
-// timers without cancellation hooks qualify. A member's cancellation, a retry
-// or a timer that has already started keeps its normal history. Call the
-// returned function, if any, after the transaction commits to wake watchers.
+// WithdrawTimer removes an unused fallback queued by another job. The caller
+// must reserve the type and coalescing key for this timer. Only quiet timers
+// without cancellation hooks qualify. A member's cancellation, a retry or a
+// timer that already started keeps its history. Call the returned function,
+// if any, after the transaction commits to wake watchers.
 func (s *System) WithdrawTimer(ctx context.Context, tx *sqlx.Tx, typ, key string) (func(), error) {
 	t, ok := s.TypeInfo(typ)
 	if !ok || !t.Quiet || t.OnCancelled != nil {
