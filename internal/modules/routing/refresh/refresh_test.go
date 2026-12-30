@@ -128,6 +128,38 @@ func TestRefreshOutcomesAndDecisions(t *testing.T) {
 	})
 }
 
+func TestCancelServiceRefreshDuringDownload(t *testing.T) {
+	h := routingtest.New(t)
+	h.Up.V2fly("first", "first.example.org\n")
+	h.Up.V2fly("second", "second.example.org\n")
+	first, second := h.Upstream("v2fly:first"), h.Upstream("v2fly:second")
+	h.List("Main", first, second)
+	const path = "/v2fly/data/second"
+	h.Up.Fail(path, http.StatusNotFound)
+	routingtest.Must(h.Mod.Refresh.Refresh(bg, second, false, "admin"))(t)
+	h.Up.Fail(path, 0)
+	before := svc(t, h, second)
+	previous := routingtest.Must(h.Mod.Services.Accepted(bg, second))(t)
+	h.Up.Hang(path, true)
+	h.StartJobs()
+
+	cancel := func(job int64) {
+		t.Helper()
+		h.CancelDownload(job, path)
+		current := routingtest.Must(h.Mod.Services.Accepted(bg, second))(t)
+		h.Check(current.ID == previous.ID, "snapshot changed from %d to %d", previous.ID, current.ID)
+		after := svc(t, h, second)
+		h.Check(after.Failures == 1 && after.LastError == before.LastError, "failures: %d, last error: %q", after.Failures, after.LastError)
+	}
+	cancel(routingtest.Must(h.Mod.Refresh.RefreshNow(bg, second, "admin"))(t))
+
+	h.Up.V2fly("first", "first.example.org\nnew.example.org\n")
+	cancel(h.RunSchedule(refresh.JobRound))
+	accepted := routingtest.Must(h.Mod.Services.Accepted(bg, first))(t)
+	h.Check(accepted.Set.Has("new.example.org", false), "lost the first service's update")
+	h.Check(len(h.Events("routing.refresh_digest")) == 0, "cancelled round sent a digest")
+}
+
 func TestFailuresPortalsDigestAndRound(t *testing.T) {
 	t.Run("include failure and portal pinning", func(t *testing.T) {
 		h := routingtest.New(t)

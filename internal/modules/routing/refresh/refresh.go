@@ -304,8 +304,8 @@ func (s *Service) ActiveJob(ctx context.Context, serviceID int64) (int64, error)
 
 func (s *Service) JobTypes() []jobs.Type {
 	return []jobs.Type{
-		{Name: JobRefresh, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{{Name: "refresh", Run: s.runRefresh}}},
-		{Name: JobRound, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{{Name: "refresh", Run: s.runRound}, {Name: "digest", Run: s.runDigest}}},
+		{Name: JobRefresh, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{jobs.CancellableStep("refresh", s.runRefresh)}},
+		{Name: JobRound, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{jobs.CancellableStep("refresh", s.runRound), {Name: "digest", Run: s.runDigest}}},
 	}
 }
 

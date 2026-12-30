@@ -177,6 +177,44 @@ func TestIplistExportValidation(t *testing.T) {
 	})
 }
 
+func TestCancelCatalogRefreshDuringDownload(t *testing.T) {
+	t.Run("v2fly commit", func(t *testing.T) {
+		h := routingtest.New(t)
+		const path = "/github/repos/v2fly/domain-list-community/commits/master"
+		h.Up.Hang(path, true)
+		h.StartJobs()
+		id := routingtest.Must(h.Mod.Catalog.RefreshNow(bg, "admin"))(t)
+		h.CancelDownload(id, path)
+
+		h.Check(h.Up.Requests("/codeload/") == 0 && h.Up.Requests("/iplist/") == 0, "continued after cancellation")
+		st := routingtest.Must(h.Mod.Catalog.Status(bg))(t)
+		h.Check(st[0].Failures == 0 && len(h.Events("routing.catalog_refreshed")) == 0, "v2fly: %+v", st[0])
+	})
+
+	t.Run("iplist export", func(t *testing.T) {
+		h := routingtest.New(t)
+		fixture(h)
+		h.RefreshCatalog()
+		h.Up.ExportDown("beta", true)
+		h.RefreshCatalog()
+		h.Up.ExportDown("beta", false)
+		before := routingtest.Must(h.Mod.Catalog.Status(bg))(t)[2]
+		h.Check(before.Source == "iplist:beta" && before.Failures == 1, "beta: %+v", before)
+
+		h.Up.Site("main", "news", "news.example.org", "news.example.org")
+		const path = "/iplist/beta/"
+		h.Up.Hang(path, true)
+		id := routingtest.Must(h.Mod.Catalog.RefreshNow(bg, "admin"))(t)
+		h.CancelDownload(id, path)
+
+		after := routingtest.Must(h.Mod.Catalog.Status(bg))(t)[2]
+		h.Check(after == before, "beta changed from %+v to %+v", before, after)
+		h.Check(len(search(t, h, catalog.Query{Q: "news.example.org"})) == 1, "lost the main portal update")
+		h.Check(len(search(t, h, catalog.Query{Q: "apple-dns.net"})) == 1, "lost the previous beta catalog")
+		h.Check(h.Up.Requests("/iplist/russia/") == 2 && len(h.Events("routing.catalog_refreshed")) == 2, "continued after cancellation")
+	})
+}
+
 func TestLookupLikelyCauseAndOutages(t *testing.T) {
 	t.Run("lookup and likely cause", func(t *testing.T) {
 		h := routingtest.New(t)

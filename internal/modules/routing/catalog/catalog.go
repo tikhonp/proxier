@@ -659,7 +659,9 @@ func (s *Service) ActiveJob(ctx context.Context) (int64, error) {
 }
 func (s *Service) JobTypes() []jobs.Type {
 	return []jobs.Type{{Name: JobRefresh, Queue: jobs.Refresh, MaxAttempts: 1, Steps: []jobs.Step{
-		{Name: "v2fly", Run: s.step(true, s.runV2fly)}, {Name: "iplist", Run: s.step(true, s.runIplist)}, {Name: "finish", Run: s.step(false, s.runFinish)},
+		jobs.CancellableStep("v2fly", s.step(true, s.runV2fly)),
+		jobs.CancellableStep("iplist", s.step(true, s.runIplist)),
+		{Name: "finish", Run: s.step(false, s.runFinish)},
 	}}}
 }
 func (s *Service) Schedules() []jobs.Schedule {

@@ -46,6 +46,7 @@ Upstream lists change: v2fly adds a domain to `anthropic`, iplist reshuffles a g
 - A list of 12 domains comes back with 3 → accepted (under the 20-domain floor of the shrink check).
 - A v2fly list whose `include:geolocation-cn` 404s → failure, not a partial snapshot.
 - Network down at 04:00 → every refresh fails and the snapshots stay. On the third day, a `routing.refresh_failing` notification per service.
+- A member cancels a refresh during a download → Proxier stops the request. The service keeps its accepted snapshot and failure count. In a daily round, earlier updates stay in effect and Proxier skips the digest.
 - iplist's beta portal is unreachable for `iplist:beta:apple` → failure, the snapshot stays.
 - **Refresh now** produces a rejection at 15:00 → its own notification, not a digest.
 - A service removed from every list → not refreshed at 04:00.

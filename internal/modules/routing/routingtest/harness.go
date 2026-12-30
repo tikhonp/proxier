@@ -33,6 +33,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/subscriptions"
 	"github.com/tikhonp/proxier/internal/platform/access"
 	"github.com/tikhonp/proxier/internal/platform/db"
+	"github.com/tikhonp/proxier/internal/platform/db/dbtest"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/module"
@@ -168,6 +169,18 @@ func (h *Harness) Job(id int64) (string, string) {
 	h.T.Helper()
 	j := Must(h.App.Jobs.Job(context.Background(), id))(h.T)
 	return string(j.State), j.Error
+}
+
+// CancelDownload waits for the stalled request and checks that cancellation
+// closes it before the HTTP timeout.
+func (h *Harness) CancelDownload(id int64, path string) {
+	h.T.Helper()
+	h.WaitFor("request to "+path, func() bool { return h.Up.Waiting(path) })
+	sitetest.Must(h.T, h.App.Jobs.Cancel(context.Background(), id, "admin"))
+	dbtest.WaitFor(h.T, 2*time.Second, "client to disconnect from "+path, func() bool { return !h.Up.Waiting(path) })
+	h.Drain()
+	st, err := h.Job(id)
+	h.Check(st == "cancelled", "job %d: %s %s", id, st, err)
 }
 
 func (h *Harness) JobsOf(typ string) []jobs.Job {
