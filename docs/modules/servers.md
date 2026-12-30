@@ -123,7 +123,7 @@ proxy_test:                          # optional; overrides Settings → Servers 
 | `base-bootstrap` | Uses the server's stored SSH account. Root commands use `sudo -n` unless that account is root. Both setup modes install `curl ca-certificates openssl ufw` and Docker if missing, and wait for apt's lock. Full setup also disables password and root login over SSH, writes `.hushlogin`, enables TCP BBR when supported, and resets and enables ufw with only the SSH port and manifest `ports` allowed. It verifies SSH changes with a new key login and rolls them back if verification fails. Deploy only leaves SSH configuration, firewall rules and TCP settings unchanged. Docker's published ports bypass ufw. |
 | `upload-files` | Renders every file and uploads each one to a temporary name before renaming it into place, so no file is half-written. Deletes files that an earlier deployment of this server put there and this version no longer has. Never touches anything else in `dir` (runtime data such as `certbot/`). |
 | `run` | Runs a command or a bundled script in `dir`, with a timeout (default 10 min). Exit code 0 is success. Output goes to the job log. |
-| `compose-up` | `docker compose up -d --remove-orphans`, with `pull: true` pulling images first. |
+| `compose-up` | Runs `docker compose up -d --remove-orphans --quiet-pull`. With `pull: true`, Proxier runs `docker compose pull --quiet` first. Both commands omit layer progress from the job log. Warnings and errors still appear. |
 | `compose-down` | `docker compose down`, with `volumes: true` adding `-v`. |
 | `wait-http` | Polls a URL until it answers with the expected status (default timeout 2 min). With `resolve`, the request runs on the server through `curl --resolve`. |
 
@@ -217,7 +217,7 @@ Actions:
 | Addresses | active | Adds or removes an additional IP and hostname, then redeploys. Proxier does not write their DNS records ([addresses](#addresses)). |
 | Change IP | active | Moves the server to another IP of its VPS. SSH there must show its host key and the proxy test from home must pass before Proxier repoints DNS. The old IP can stay as a previous IP, tested from home ([IP change](../processes/servers/ip-change.md)). |
 | Restart stack | active | `docker compose restart`, then a self-check. |
-| Update images | active | `docker compose pull` + `up -d`, then a self-check and proxy test. |
+| Update images | active | Pulls images, starts the stack and runs a self-check and proxy test. The job log lists changed images. |
 | Container logs | active, or failed with an uploaded stack | Shows the last 200 lines of each compose service (a read-only job; the output is its log). |
 | Roll back | active, latest deployment failed after uploading files | Opens the plan for the version and parameters of the current files, forced ([redeploy](../processes/servers/server-redeploy.md)). |
 | Reboot | active | Reboots, waits for SSH, then runs a check round. |

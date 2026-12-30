@@ -52,7 +52,7 @@ This flow also covers parameter changes, stack restarts, image updates, reboots 
 | Operation | Job steps | Records |
 |---|---|---|
 | Restart stack | `docker compose restart` in `dir`, then a self-check | `server.redeployed{kind: restart}` |
-| Update images | `docker compose pull`, `up -d`, self-check, proxy test | `server.redeployed{kind: images, changed_images}` |
+| Update images | `docker compose pull --quiet`, `up -d --remove-orphans --quiet-pull`, self-check, proxy test | `server.redeployed{kind: images, changed_images}` |
 | Reboot | `systemctl reboot`, wait for SSH (timeout 5 min), self-check, proxy test | `server.redeployed{kind: reboot}` |
 | Container logs | `docker compose logs --tail 200` per service. Read-only; the output goes into the job log, which is visible only on the job page. Also allowed on a **failed** server whose stack was uploaded | nothing |
 

@@ -82,7 +82,7 @@ proxy_test:                          # optional; overrides Settings → Servers 
 | `base-bootstrap` | Uses the server's stored SSH account. Root commands use `sudo -n` unless that account is root. Both setup modes install `curl ca-certificates openssl ufw` and Docker if missing, and wait for apt's lock. Full setup also disables password and root login over SSH, writes `.hushlogin`, enables TCP BBR when supported, and resets and enables ufw with only the SSH port and manifest `ports` allowed. It verifies SSH changes with a new key login and rolls them back if verification fails. Deploy only leaves SSH configuration, firewall rules and TCP settings unchanged. Docker's published ports bypass ufw. |
 | `upload-files` | Renders every file and uploads each one to a temporary name before renaming it into place, so no file is half-written. Deletes files that an earlier deployment of this server put there and this version no longer has. Never touches anything else in `dir` (runtime data such as `certbot/`). |
 | `run` | Runs a command or a bundled script in `dir`, with a timeout (default 10 min). Exit code 0 is success. Output goes to the job log. |
-| `compose-up` | `docker compose up -d --remove-orphans`, with `pull: true` pulling images first. |
+| `compose-up` | Runs `docker compose up -d --remove-orphans --quiet-pull`. With `pull: true`, Proxier runs `docker compose pull --quiet` first. Both commands omit layer progress from the job log. Warnings and errors still appear. |
 | `compose-down` | `docker compose down`, with `volumes: true` adding `-v`. |
 | `wait-http` | Polls a URL until it answers with the expected status (default timeout 2 min). With `resolve`, the request runs on the server through `curl --resolve`. |
 

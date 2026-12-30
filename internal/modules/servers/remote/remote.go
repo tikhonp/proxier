@@ -675,11 +675,14 @@ func UploadFiles(ctx context.Context, env Env, c Conn, dir string, files []File,
 func RestartStack(ctx context.Context, env Env, c Conn, dir string) error {
 	return runOp(ctx, env, c, "Restarting the stack", "docker compose restart", cmdCompose(dir, "restart"), composeTimeout, true)
 }
+
+// Compose writes layer progress to stderr, which the job log treats as warnings.
+// Both pull and up can download images.
 func PullImages(ctx context.Context, env Env, c Conn, dir string) error {
-	return runOp(ctx, env, c, "Pulling images", "docker compose pull", cmdCompose(dir, "pull"), composeTimeout, true)
+	return runOp(ctx, env, c, "Pulling images", "docker compose pull", cmdCompose(dir, "pull", "--quiet"), composeTimeout, true)
 }
 func StartStack(ctx context.Context, env Env, c Conn, dir string) error {
-	return runOp(ctx, env, c, "Starting the stack", "docker compose up", cmdCompose(dir, "up", "-d", "--remove-orphans"), composeTimeout, true)
+	return runOp(ctx, env, c, "Starting the stack", "docker compose up", cmdCompose(dir, "up", "-d", "--remove-orphans", "--quiet-pull"), composeTimeout, true)
 }
 func ServiceLogs(ctx context.Context, env Env, c Conn, dir, svc string) error {
 	return runOp(ctx, env, c, "Last 200 lines of "+svc, "docker compose logs "+svc, cmdCompose(dir, "logs", "--no-color", "--tail", "200", svc), 2*time.Minute, true)
