@@ -21,25 +21,37 @@ func TestWithdrawTimer(t *testing.T) {
 	}
 	withdraw := func(typ, key string) {
 		t.Helper()
-		r.must(r.DB.Write(bg, func(tx *sqlx.Tx) error { return r.Sys.WithdrawTimer(bg, tx, typ, key) }))
+		var notify func()
+		r.must(r.DB.Write(bg, func(tx *sqlx.Tx) (err error) {
+			notify, err = r.Sys.WithdrawTimer(bg, tx, typ, key)
+			return err
+		}))
+		if notify != nil {
+			notify()
+		}
 	}
 
 	id := queue(timer.Name, "one", "job:1")
 	other := queue(timer.Name, "two", "job:1")
+	wake, stop := r.Sys.Watch(id)
+	defer stop()
 	aborted := errors.New("result not saved")
 	r.wantErr(r.DB.Write(bg, func(tx *sqlx.Tx) error {
-		if err := r.Sys.WithdrawTimer(bg, tx, timer.Name, "one"); err != nil {
+		if _, err := r.Sys.WithdrawTimer(bg, tx, timer.Name, "one"); err != nil {
 			return err
 		}
 		return aborted
 	}), aborted)
 	r.state(id, jobs.Queued)
-	wake, stop := r.Sys.Watch(id)
-	defer stop()
+	select {
+	case <-wake:
+		t.Fatal("rolled back withdrawal woke the watcher")
+	default:
+	}
 	withdraw(timer.Name, "one")
 	withdraw(timer.Name, "one")
 	r.check(errors.Is(errOf(r.Sys.Job(bg, id)), jobs.ErrNotFound), "timer still in history")
-	r.check(r.cnt(`SELECT count(*) FROM job_steps WHERE job_id = ?`, id) == 0 && len(r.logs(id)) == 0, "timer has history")
+	r.check(r.cnt(`SELECT count(*) FROM job_steps WHERE job_id = ?`, id) == 0, "timer left a pending step")
 	r.state(other, jobs.Queued)
 	select {
 	case <-wake:
@@ -55,6 +67,11 @@ func TestWithdrawTimer(t *testing.T) {
 	r.state(retry, jobs.Queued)
 	r.check(r.job(retry).RunAfter.Equal(r.Clock.Now()), "timer delayed the retry")
 	r.check(len(r.logs(other)) == 1, "member cancellation lost its log")
+
+	merged := queue(timer.Name, "shared", "job:1")
+	r.enq(jobs.Request{Type: timer.Name, CoalescingKey: "shared", CreatedBy: "member:1"})
+	withdraw(timer.Name, "shared")
+	r.state(merged, jobs.Queued)
 
 	for _, tc := range []struct{ typ, key, actor string }{
 		{timer.Name, "manual", "member:1"},
@@ -85,7 +102,10 @@ func TestTimerClaimedBeforeWithdrawal(t *testing.T) {
 	r.Clock.Advance(time.Millisecond)
 	r.Start(r.Sys)
 	r.WaitFor("timer running", func() bool { return g.n.Load() == 1 })
-	r.must(r.DB.Write(bg, func(tx *sqlx.Tx) error { return r.Sys.WithdrawTimer(bg, tx, timer.Name, "one") }))
+	r.must(r.DB.Write(bg, func(tx *sqlx.Tx) error {
+		_, err := r.Sys.WithdrawTimer(bg, tx, timer.Name, "one")
+		return err
+	}))
 	g.release()
 	r.drainState(id, jobs.Succeeded)
 }

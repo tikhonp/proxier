@@ -348,7 +348,12 @@
     on(es, 'steps', function (e) { swap('job-steps', e.data); });
     on(es, 'info', function (e) { var n = $('#job-log-info'); if (n) n.textContent = e.data; });
     on(es, 'state', function (e) { swap('job-head', e.data); });
-    on(es, 'done', function () { es.close(); if (fl) fl.closest('label').classList.add('hidden'); if (has(log, 'data-reload-on-done')) setTimeout(function () { window.location.reload(); }, 600); });
+    on(es, 'done', function (e) {
+      es.close();
+      if (e.data === 'removed') { window.location.replace('/jobs'); return; }
+      if (fl) fl.closest('label').classList.add('hidden');
+      if (has(log, 'data-reload-on-done')) setTimeout(function () { window.location.reload(); }, 600);
+    });
   })();
 
   (function () {

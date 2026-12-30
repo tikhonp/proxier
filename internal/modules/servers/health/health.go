@@ -865,7 +865,7 @@ func (s *Service) Evaluate(ctx context.Context, id int64, actor string) error {
 			// The check may have finished or the wait may have expired while
 			// we were loading results. In either case evaluate again.
 			cur, err := store.GetHealth(ctx, tx, id)
-			if err != nil || !ParseDetail(cur.Detail).awaitingExternal().Equal(in.AwaitingExternal) {
+			if err != nil || !unpaused(cur) || !ParseDetail(cur.Detail).awaitingExternal().Equal(in.AwaitingExternal) {
 				return err
 			}
 			deadline := in.AwaitingExternal.Add(WaitForExternal)
@@ -1421,12 +1421,6 @@ func (s *Service) MarkAwaiting(ctx context.Context, tx *sqlx.Tx, id int64, at ti
 	}
 	d := ParseDetail(h.Detail)
 	if at.IsZero() {
-		if d.Awaiting == "" {
-			return nil
-		}
-		if err := s.Jobs.WithdrawTimer(ctx, tx, JobEvaluate, evaluateKey(id)); err != nil {
-			return err
-		}
 		d.Awaiting = ""
 	} else {
 		// Another failed proxy test can request the same pending check.
@@ -1458,7 +1452,7 @@ func (s *Service) budget(ctx context.Context, q sqlx.QueryerContext, id int64, k
 	return true, "", nil
 }
 
-func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) error {
+func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) (err error) {
 	srv, err := store.GetServer(ctx, s.DB.R, p.ServerID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -1479,8 +1473,27 @@ func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) erro
 		return err
 	}
 	now, actor := s.Now(), r.Info().Actor()
+	var notify func()
+	defer func() {
+		if err == nil && notify != nil {
+			notify()
+		}
+	}()
 	answered := func(tx *sqlx.Tx) error {
-		return s.MarkAwaiting(ctx, tx, srv.ID, time.Time{})
+		cur, err := store.GetHealth(ctx, tx, srv.ID)
+		if err != nil {
+			return err
+		}
+		d := ParseDetail(cur.Detail)
+		if d.Awaiting == "" {
+			return nil
+		}
+		notify, err = s.Jobs.WithdrawTimer(ctx, tx, JobEvaluate, evaluateKey(srv.ID))
+		if err != nil {
+			return err
+		}
+		d.Awaiting = ""
+		return store.SetDetail(ctx, tx, srv.ID, d.String())
 	}
 	storeOne := func(class, reason string) error {
 		return s.DB.Write(ctx, func(tx *sqlx.Tx) error {

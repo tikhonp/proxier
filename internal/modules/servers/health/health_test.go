@@ -552,7 +552,7 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		ok(t, fp.waitJob(health.JobResume).State == jobs.Succeeded && fp.Health().Health == health.Paused, "stale resume")
 	})
 
-	t.Run("external, budget, route around, previous IPs", func(t *testing.T) {
+	t.Run("external answer withdraws the fallback", func(t *testing.T) {
 		f := newFixture(t)
 		f.setNodes()
 		f.Healthy()
@@ -580,7 +580,9 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		h := f.Health()
 		ok(t, len(f.CH.Checks()) == 1 && health.ParseDetail(h.Detail).Awaiting == "" && h.Candidate.String == health.Blocked && h.CandidateCount == 1, "on-demand")
 		ok(t, f.jobs(health.JobEvaluate) == 0, "answered check left a fallback job in history")
+	})
 
+	t.Run("external fallback deadline", func(t *testing.T) {
 		fw := newFixture(t)
 		fw.Healthy()
 		fw.Tick(5 * time.Minute)
@@ -604,7 +606,10 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		fw.App.Jobs.Kick()
 		fw.Drain()
 		ok(t, fw.Health().Candidate.String == health.Blocked && fw.jobs(health.JobEvaluate) == 1, "fallback missed its deadline")
-		fw.reset()
+	})
+
+	t.Run("external, budget, route around, previous IPs", func(t *testing.T) {
+		fw := newFixture(t)
 		fw.setNodes()
 		fw.Healthy()
 		fw.CH.Fail(503)

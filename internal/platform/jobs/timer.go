@@ -9,19 +9,20 @@ import (
 
 // WithdrawTimer removes an unused fallback queued by another job. Only quiet
 // timers without cancellation hooks qualify. A member's cancellation, a retry
-// or a timer that has already started keeps its normal history.
-func (s *System) WithdrawTimer(ctx context.Context, tx *sqlx.Tx, typ, key string) error {
+// or a timer that has already started keeps its normal history. Call the
+// returned function, if any, after the transaction commits to wake watchers.
+func (s *System) WithdrawTimer(ctx context.Context, tx *sqlx.Tx, typ, key string) (func(), error) {
 	t, ok := s.TypeInfo(typ)
 	if !ok || !t.Quiet || t.OnCancelled != nil {
-		return nil
+		return nil, nil
 	}
 	id, found, err := db.GetOpt[int64](ctx, tx, `DELETE FROM jobs
 		WHERE type = ? AND coalescing_key = ? AND coalescing_key != ''
 		AND quiet = 1 AND state = 'queued' AND attempt = 0 AND started_at IS NULL
-		AND created_by GLOB 'job:*' AND retry_of IS NULL AND log_lines = 0
+		AND created_by GLOB 'job:*' AND retry_of IS NULL AND log_lines = 0 AND merged = 0
 		RETURNING id`, typ, key)
-	if found {
-		s.notify(id)
+	if !found {
+		return nil, err
 	}
-	return err
+	return func() { s.notify(id) }, nil
 }
