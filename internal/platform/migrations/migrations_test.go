@@ -52,6 +52,23 @@ func (m mig) counts(checks map[string]int) {
 
 func TestPlatformMigrationsRoundTrip(t *testing.T) { dbtest.RoundTrip(t, dbtest.Platform, "", 19) }
 
+func TestJobDeletionUsesRetryIndex(t *testing.T) {
+	m := openMig(t)
+	var plan []struct {
+		ID, Parent, NotUsed int
+		Detail              string
+	}
+	if err := m.d.W.Select(&plan, `EXPLAIN QUERY PLAN DELETE FROM jobs WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range plan {
+		if strings.HasPrefix(row.Detail, "SEARCH ") && strings.Contains(row.Detail, "jobs_retry_of") {
+			return
+		}
+	}
+	t.Fatalf("DELETE did not use the index for ON DELETE SET NULL: %+v", plan)
+}
+
 func TestSchemaConstraintsAndCascades(t *testing.T) {
 	m := openMig(t)
 	m.ok(member, "alex", "en", now, now)
@@ -219,7 +236,7 @@ func TestUpgradeAndDowngradeDataPreservation(t *testing.T) {
 		m.ok(`INSERT INTO notification_rules (member_id, event_type, enabled, updated_at) VALUES (3, 'auth.locked', 1, ?)`, now)
 		m.ok(`INSERT INTO notifications (event_id, channel, member_id, lang, message, state, created_at) VALUES (9, 'telegram', 1, 'en', '{}', 'queued', ?), (9, 'telegram', 3, 'en', '{}', 'queued', ?)`, now, now)
 		m.counts(map[string]int{`SELECT id FROM members WHERE username = 'anna'`: 3, `SELECT max(id) FROM notifications`: 43})
-		m.stepDown()
+		m.down(9)
 		m.fail("telegram_chats dropped", `SELECT 1 FROM telegram_chats`)
 		m.stepDown()
 		m.counts(map[string]int{

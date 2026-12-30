@@ -154,7 +154,7 @@ Lists, routers, Shadowrocket configs, Mihomo templates, Mihomo configs, imports 
 | Data | Kept |
 |---|---|
 | Events | forever (they are small; a prune setting exists) |
-| Jobs and logs | 30 days; failed jobs 90 days |
+| Jobs and logs | 24 hours for quiet jobs that succeeded on their first attempt, 90 days for failed jobs, 30 days for other finished jobs |
 | Check results and previous IP results | 30 days |
 | Metric samples | raw 7 days, hourly 90 days |
 | Link fetches | `subscriptions.fetch_retention` (default 90 days), pruned by the expiry scan every 15 minutes |
