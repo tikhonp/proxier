@@ -17,6 +17,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/modules/servers"
+	"github.com/tikhonp/proxier/internal/modules/servers/checkhost"
 	"github.com/tikhonp/proxier/internal/modules/servers/checkhost/checkhosttest"
 	"github.com/tikhonp/proxier/internal/modules/servers/endpoint"
 	"github.com/tikhonp/proxier/internal/modules/servers/health"
@@ -166,7 +167,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	h, id := serverstest.NewActive(t)
 	f := &fixture{Harness: h, ID: id, Clock: dbtest.NewClock(time.Now().UTC().Truncate(time.Millisecond)), Svc: h.Mod.Health, refOK: map[string]bool{"/dom": true, "/for": true}}
-	f.Svc.Now, f.Svc.EvalDelay, f.Svc.ProxyDelay = f.Clock.Now, 2*time.Minute, 0
+	f.Svc.Now, f.Svc.ProxyDelay = f.Clock.Now, 0
 	ref := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.refMu.Lock()
 		good := f.refOK[r.URL.Path]
@@ -567,22 +568,42 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		f.Tick(25 * time.Minute)
 		f.Self(health.SelfOK)
 		f.StallSmoke(true)
-		f.runSrv(health.JobProxytest)
+		// Hold the answer until the proxy test has queued its fallback.
+		answer := make(chan struct{})
+		release := sync.OnceFunc(func() { close(answer) })
+		t.Cleanup(release)
+		f.Svc.CheckHost = func() *checkhost.Client { <-answer; return f.CH.Client() }
+		f.enqueue(health.JobProxytest, map[string]any{"server_id": f.ID})
+		f.WaitFor("fallback timer", func() bool { return f.jobs(health.JobEvaluate) == 1 })
+		release()
+		f.Drain()
 		h := f.Health()
-		ok(t, len(f.CH.Checks()) == 1 && health.ParseDetail(h.Detail).Awaiting == "" && h.Candidate.String == health.Blocked && h.CandidateCount == 1 &&
-			f.Count(`SELECT count(*) FROM jobs WHERE type = ? AND state = 'queued'`, health.JobEvaluate) == 0, "on-demand")
+		ok(t, len(f.CH.Checks()) == 1 && health.ParseDetail(h.Detail).Awaiting == "" && h.Candidate.String == health.Blocked && h.CandidateCount == 1, "on-demand")
+		ok(t, f.jobs(health.JobEvaluate) == 0, "answered check left a fallback job in history")
 
 		fw := newFixture(t)
 		fw.Healthy()
-		_ = fw.App.DB.Write(bg, func(tx *sqlx.Tx) error { return fw.Svc.MarkAwaiting(bg, tx, fw.ID, fw.Clock.Now().Add(5*time.Minute)) })
+		fw.Tick(5 * time.Minute)
+		mark := func() {
+			t.Helper()
+			if err := fw.App.DB.Write(bg, func(tx *sqlx.Tx) error { return fw.Svc.MarkAwaiting(bg, tx, fw.ID, fw.Clock.Now()) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mark()
 		before := fw.Health()
-		fw.round(5*time.Minute, func() { fw.Self(health.SelfOK); fw.Proxy("main", false, "stalled", "x", 0, 0) })
+		fw.round(30*time.Second, func() { fw.Self(health.SelfOK); fw.Proxy("main", false, "stalled", "x", 0, 0) })
 		after := fw.Health()
 		ok(t, after.CandidateCount == before.CandidateCount && after.Candidate == before.Candidate && fw.jobs(health.JobEvaluate) == 1, "waiting")
-		fw.Tick(3 * time.Minute)
+		fw.Tick(time.Minute)
+		mark()
+		fw.Eval()
+		fw.Drain()
+		ok(t, fw.Health().Candidate == before.Candidate && fw.jobs(health.JobEvaluate) == 1, "fallback ran early")
+		fw.Tick(30 * time.Second)
 		fw.App.Jobs.Kick()
 		fw.Drain()
-		ok(t, fw.Health().Candidate.String == health.Blocked, "wait expired")
+		ok(t, fw.Health().Candidate.String == health.Blocked && fw.jobs(health.JobEvaluate) == 1, "fallback missed its deadline")
 		fw.reset()
 		fw.setNodes()
 		fw.Healthy()

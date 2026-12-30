@@ -8,6 +8,7 @@ Proxier runs long or remote operations as stored jobs, including provisioning, c
 
 1. A module enqueues a job: type, queue, payload, resource key, optional coalescing key, optional delay, created by (a member / schedule / event).
    - If the coalescing key matches a **queued** job, the new request merges into it: the payload is merged and the later of the two run-after times is kept. No new job is created.
+   - A fallback timer has a fixed deadline. If a job is already queued under its key, the timer leaves that job unchanged. When an [external check](../servers/server-health.md#verdict) finishes, it can withdraw its unused timer without recording a cancellation.
    - If it matches a **running** job, or one that already started and waits for a retry, one follow-up is queued (or merged into the existing follow-up). Only a job that has never started is merged into.
    - A module may ask to skip instead (`SkipIfBusy`): when the resource key has a running, queued or interrupted job, nothing is queued and the caller records the skip.
 2. When its run-after time has passed, a worker of its queue with free capacity claims it, provided no other job with the same resource key is running. The job becomes `running` with a lease, and its attempt count goes up.

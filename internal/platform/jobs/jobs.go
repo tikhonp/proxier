@@ -120,6 +120,9 @@ type Request struct {
 	Delay                                       time.Duration
 	Subject                                     events.Subject
 	SkipIfBusy                                  bool
+	// TimerAt sets an absolute deadline instead of a delay. A timer leaves
+	// any job already queued under the same key untouched, including retries.
+	TimerAt time.Time
 }
 type Enqueued struct {
 	ID     int64
@@ -488,7 +491,13 @@ func (s *System) Enqueue(ctx context.Context, tx *sqlx.Tx, r Request) (Enqueued,
 			return Enqueued{}, cmp.Or(err, ErrSkipped)
 		}
 	}
-	runAfter := db.At(s.Now().Add(r.Delay))
+	var runAfter db.Time
+	if r.TimerAt.IsZero() {
+		runAfter = db.At(s.Now().Add(r.Delay))
+	} else {
+		// SQLite stores milliseconds. A timer must not fire just before its deadline.
+		runAfter = db.At(r.TimerAt.Add(time.Millisecond - time.Nanosecond))
+	}
 	if r.CoalescingKey != "" {
 		if e, merged, err := s.coalesce(ctx, tx, r, t, payload, runAfter); merged || err != nil {
 			return e, err
@@ -511,9 +520,13 @@ func (s *System) Enqueue(ctx context.Context, tx *sqlx.Tx, r Request) (Enqueued,
 	return Enqueued{ID: id}, nil
 }
 func (s *System) coalesce(ctx context.Context, tx *sqlx.Tx, r Request, t Type, payload json.RawMessage, runAfter db.Time) (Enqueued, bool, error) {
-	q, ok, err := db.GetOpt[jobRow](ctx, tx, `SELECT id, payload, secrets, run_after FROM jobs WHERE type = ? AND coalescing_key = ? AND state = 'queued' AND attempt = 0`, r.Type, r.CoalescingKey)
+	q, ok, err := db.GetOpt[jobRow](ctx, tx, `SELECT id, payload, secrets, run_after FROM jobs
+		WHERE type = ? AND coalescing_key = ? AND coalescing_key != '' AND state = 'queued' AND attempt = 0`, r.Type, r.CoalescingKey)
 	if !ok || err != nil {
 		return Enqueued{}, false, err
+	}
+	if !r.TimerAt.IsZero() {
+		return Enqueued{ID: q.ID, Merged: true}, true, nil
 	}
 	merged, err := mergePayload(t.Merge, json.RawMessage(q.PayloadText), payload)
 	if err != nil {
