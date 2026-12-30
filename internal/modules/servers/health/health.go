@@ -622,6 +622,10 @@ func (s *Service) JobTypes() []jobs.Type {
 		typ(JobProxytest, jobs.Checks, step("test", s.proxytestStep), evalStep),
 		typ(JobExternal, jobs.Checks, step("check", s.externalStep), evalStep),
 		typ(JobExternalRound, jobs.Checks, round(store.CheckableServerIDs, "external checks", func(ctx context.Context, tx *sqlx.Tx, i int, id int64, actor string) (bool, error) {
+			// Coalescing would replace the on-demand kind and could delay the check.
+			if pending, err := s.onDemandPending(ctx, id); err != nil || pending {
+				return pending, err
+			}
 			return s.enqueue(ctx, tx, JobExternal, id, "external", ExternalScheduled, time.Duration(i)*10*time.Second, actor, false)
 		})),
 		typ(JobEvaluate, jobs.Checks, evalStep),
@@ -1076,7 +1080,7 @@ func (s *Service) RunNow(ctx context.Context, id int64, actor string) (res RunRe
 		if res.Busy, err = s.enqueueRound(ctx, tx, id, actor, 0); err != nil || res.Busy {
 			return err
 		}
-		if ok, _, err := s.budget(ctx, tx, id, ExternalOnDemand, cfg, s.Now()); err != nil || !ok {
+		if limit, err := s.budget(ctx, tx, id, ExternalOnDemand, cfg, s.Now()); err != nil || limit != nil {
 			res.OverBudget = err == nil
 			return err
 		}
@@ -1435,24 +1439,38 @@ func (s *Service) MarkAwaiting(ctx context.Context, tx *sqlx.Tx, id int64, at ti
 	return store.SetDetail(ctx, tx, id, d.String())
 }
 
-func (s *Service) budget(ctx context.Context, q sqlx.QueryerContext, id int64, kind string, cfg Config, now time.Time) (bool, string, error) {
+type externalLimit struct {
+	reason string
+	recent bool
+}
+
+func (s *Service) budget(ctx context.Context, q sqlx.QueryerContext, id int64, kind string, cfg Config, now time.Time) (*externalLimit, error) {
 	if last, ok, err := store.LastExternal(ctx, q, id); err != nil {
-		return false, "", err
+		return nil, err
 	} else if ok {
 		window := cfg.OnDemandAfter
 		if kind == ExternalScheduled {
 			window = cfg.ExternalEvery * 8 / 10
 		}
 		if now.Sub(last.Time) < window {
-			return false, "one was made less than " + window.Round(time.Second).String() + " ago", nil
+			return &externalLimit{recent: true, reason: "one was made less than " + window.Round(time.Second).String() + " ago"}, nil
 		}
 	}
 	if n, err := store.ExternalChecksSince(ctx, q, db.At(now.Add(-time.Hour))); err != nil {
-		return false, "", err
+		return nil, err
 	} else if n >= cfg.HourlyCap {
-		return false, "the hourly cap of " + strconv.Itoa(cfg.HourlyCap) + " checks is reached", nil
+		return &externalLimit{reason: "the hourly cap of " + strconv.Itoa(cfg.HourlyCap) + " checks is reached"}, nil
 	}
-	return true, "", nil
+	return nil, nil
+}
+
+func (s *Service) onDemandPending(ctx context.Context, id int64) (bool, error) {
+	active, err := s.Jobs.List(ctx, jobs.Filter{
+		Type: JobExternal, Subject: store.ServerSubject(id), States: []jobs.State{jobs.Queued, jobs.Running, jobs.Interrupted},
+	})
+	return slices.ContainsFunc(active, func(j jobs.Job) bool {
+		return unmarshal[payload](string(j.Payload)).Kind == ExternalOnDemand
+	}), err
 }
 
 func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) (err error) {
@@ -1502,11 +1520,31 @@ func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) (err
 			return answered(tx)
 		})
 	}
-	if ok, why, err := s.budget(ctx, s.DB.R, srv.ID, p.Kind, cfg, now); err != nil {
+	if limit, err := s.budget(ctx, s.DB.R, srv.ID, p.Kind, cfg, now); err != nil {
 		return err
-	} else if !ok {
-		r.Log().Info("Skipped: %s", why)
-		return storeOne("skipped", why)
+	} else if limit != nil {
+		r.Log().Info("Skipped: %s", limit.reason)
+		if !limit.recent || p.Kind != ExternalScheduled {
+			return storeOne("skipped", limit.reason)
+		}
+		// A newer "skipped" row would hide the recent node answers.
+		// Keep the write lock between checking for another job and
+		// clearing the wait so a proxy test cannot start a new wait here.
+		err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
+			pending, err := s.onDemandPending(ctx, srv.ID)
+			if err != nil {
+				return err
+			}
+			if pending {
+				p.Skipped = limit.reason
+				return nil
+			}
+			return answered(tx)
+		})
+		if err != nil || p.Skipped == "" {
+			return err
+		}
+		return r.SavePayload(ctx, p)
 	}
 	ch := s.checkhostClient(srv.ID)
 	defer func() { _ = ch.Close() }()
@@ -1642,7 +1680,7 @@ func (s *Service) QueueAfterIPChange(ctx context.Context, tx *sqlx.Tx, id int64,
 	if err != nil {
 		return err
 	}
-	if ok, _, err := s.budget(ctx, tx, id, ExternalOnDemand, cfg, s.Now()); err != nil || !ok {
+	if limit, err := s.budget(ctx, tx, id, ExternalOnDemand, cfg, s.Now()); err != nil || limit != nil {
 		return err
 	}
 	_, err = s.enqueue(ctx, tx, JobExternal, id, "external", ExternalOnDemand, delay, actor, false)
