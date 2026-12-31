@@ -650,8 +650,28 @@ func InsertCheckResult(ctx context.Context, tx ex, r CheckResult) error {
 		r.ServerID, r.Kind, r.EndpointKey, r.Vantage, r.At, r.OK, r.Class, r.Inconclusive, cmp.Or(r.Detail, "{}"))
 }
 func LatestResults(ctx context.Context, q qr, id int64, kind string) ([]CheckResult, error) {
-	return db.Select[CheckResult](ctx, q, `SELECT `+resultColumns+` FROM servers_check_results r
-		WHERE server_id = ? AND kind = ? AND at = (SELECT max(at) FROM servers_check_results r2 WHERE r2.server_id = r.server_id AND r2.kind = r.kind AND r2.endpoint_key = r.endpoint_key AND r2.vantage = r.vantage)
+	// Walk servers_check_results_latest backwards. SQLite only seeks by
+	// endpoint for a tuple comparison here, so try the previous vantage
+	// separately. Fetch by time to keep all ties.
+	return db.Select[CheckResult](ctx, q, `WITH RECURSIVE latest AS (
+			SELECT * FROM (
+				SELECT endpoint_key, vantage, at FROM servers_check_results
+				WHERE server_id = ?1 AND kind = ?2
+				ORDER BY endpoint_key DESC, vantage DESC, at DESC LIMIT 1
+			)
+			UNION ALL
+			SELECT r.endpoint_key, r.vantage, r.at
+			FROM latest l JOIN servers_check_results r ON r.id = coalesce(
+				(SELECT id FROM servers_check_results
+				 WHERE server_id = ?1 AND kind = ?2 AND endpoint_key = l.endpoint_key AND vantage < l.vantage
+				 ORDER BY vantage DESC, at DESC LIMIT 1),
+				(SELECT id FROM servers_check_results
+				 WHERE server_id = ?1 AND kind = ?2 AND endpoint_key < l.endpoint_key
+				 ORDER BY endpoint_key DESC, vantage DESC, at DESC LIMIT 1)
+			)
+		)
+		SELECT `+resultColumns+` FROM servers_check_results
+		WHERE (server_id, kind, endpoint_key, vantage, at) IN (SELECT ?1, ?2, endpoint_key, vantage, at FROM latest)
 		ORDER BY endpoint_key, vantage, id`, id, kind)
 }
 func ResultsSince(ctx context.Context, q qr, id int64, kind string, since db.Time) ([]CheckResult, error) {
@@ -661,7 +681,8 @@ func LastExternal(ctx context.Context, q qr, id int64) (db.Time, bool, error) {
 	return db.GetOpt[db.Time](ctx, q, `SELECT at FROM servers_check_results WHERE server_id = ? AND kind = 'external' AND class <> 'skipped' ORDER BY at DESC LIMIT 1`, id)
 }
 func ExternalChecksSince(ctx context.Context, q qr, since db.Time) (int, error) {
-	return db.Count(ctx, q, `SELECT count(*) FROM (SELECT DISTINCT server_id, at FROM servers_check_results WHERE kind = 'external' AND class <> 'skipped' AND at >= ?)`, since)
+	// Put time first so SQLite can start at the hourly cutoff in servers_check_results_at.
+	return db.Count(ctx, q, `SELECT count(*) FROM (SELECT DISTINCT at, server_id FROM servers_check_results WHERE kind = 'external' AND class <> 'skipped' AND at >= ?)`, since)
 }
 func PruneResults(ctx context.Context, tx ex, before db.Time) error {
 	for _, tbl := range []string{"servers_check_results", "servers_previous_ip_results", "servers_reference_results"} {
@@ -735,7 +756,12 @@ func PruneHourly(ctx context.Context, tx ex, before db.Time) error {
 	return db.Exec(ctx, tx, `DELETE FROM servers_metric_hourly WHERE hour < ?`, before)
 }
 func LatestSamples(ctx context.Context, q qr) ([]Sample, error) {
-	return db.Select[Sample](ctx, q, `SELECT `+sampleColumns+` FROM servers_metric_samples s WHERE at = (SELECT max(at) FROM servers_metric_samples s2 WHERE s2.server_id = s.server_id)`)
+	// The dashboard keeps the order of samples with equal disk use.
+	return db.Select[Sample](ctx, q, `SELECT `+sampleColumns+` FROM servers_metric_samples
+		WHERE rowid IN (
+			SELECT (SELECT rowid FROM servers_metric_samples WHERE server_id = s.id ORDER BY at DESC LIMIT 1)
+			FROM servers_servers s
+		) ORDER BY rowid`)
 }
 func TrafficSince(ctx context.Context, q qr, id int64, from db.Time) (Traffic, error) {
 	return db.Get[Traffic](ctx, q, `SELECT
