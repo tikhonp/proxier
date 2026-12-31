@@ -168,11 +168,11 @@ type (
 	}
 	Service struct {
 		Deps
-		Now                                func() time.Time
-		ProxyDelay, EvalDelay, ChangeDelay time.Duration
-		CheckHost                          func() *checkhost.Client
-		Dial                               func(ctx context.Context, e endpoint.Endpoint) (proxy.DialFunc, io.Closer, error)
-		HTTP                               *http.Client
+		Now                     func() time.Time
+		ProxyDelay, ChangeDelay time.Duration
+		CheckHost               func() *checkhost.Client
+		Dial                    func(ctx context.Context, e endpoint.Endpoint) (proxy.DialFunc, io.Closer, error)
+		HTTP                    *http.Client
 	}
 	Config struct {
 		Thresholds                                             Thresholds
@@ -237,7 +237,7 @@ type (
 )
 
 func New(d Deps) *Service {
-	return &Service{Deps: d, Now: time.Now, ProxyDelay: 150 * time.Second, EvalDelay: WaitForExternal}
+	return &Service{Deps: d, Now: time.Now, ProxyDelay: 150 * time.Second}
 }
 
 func mustJSON(v any) string                         { b, _ := json.Marshal(v); return string(b) }
@@ -755,6 +755,14 @@ func (s *Service) routeAround(ctx context.Context, checked int64) (checkhost.Rou
 
 // --- Load, Evaluate, Apply
 
+func (d Detail) awaitingExternal() time.Time {
+	if d.Awaiting == "" {
+		return time.Time{}
+	}
+	at, _ := time.Parse(time.RFC3339Nano, d.Awaiting)
+	return at
+}
+
 func (s *Service) Load(ctx context.Context, id int64, now time.Time) (in CheckState, err error) {
 	cfg, err := s.Config(ctx)
 	if err != nil {
@@ -771,9 +779,7 @@ func (s *Service) Load(ctx context.Context, id int64, now time.Time) (in CheckSt
 	if in.Paused && h.PausedUntil.Before(store.PausedForever.Time) {
 		in.PausedUntil = h.PausedUntil.Time
 	}
-	if aw := ParseDetail(h.Detail).Awaiting; aw != "" {
-		in.AwaitingExternal, _ = time.Parse(time.RFC3339Nano, aw)
-	}
+	in.AwaitingExternal = ParseDetail(h.Detail).awaitingExternal()
 	rows, err := store.Endpoints(ctx, s.DB.R, id)
 	if err != nil {
 		return in, err
@@ -836,6 +842,8 @@ func (s *Service) Load(ctx context.Context, id int64, now time.Time) (in CheckSt
 	return in, nil
 }
 
+func evaluateKey(id int64) string { return "evaluate:" + strconv.FormatInt(id, 10) }
+
 func (s *Service) Evaluate(ctx context.Context, id int64, actor string) error {
 	h, err := store.GetHealth(ctx, s.DB.R, id)
 	if err != nil || !checkable(h) {
@@ -854,11 +862,21 @@ func (s *Service) Evaluate(ctx context.Context, id int64, actor string) error {
 	if o.Wait {
 		waiting := false
 		if err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-			if cur, err := store.GetHealth(ctx, tx, id); err != nil || ParseDetail(cur.Detail).Awaiting == "" {
+			// The check may have finished or the wait may have expired while
+			// we were loading results. In either case evaluate again.
+			cur, err := store.GetHealth(ctx, tx, id)
+			if err != nil || !unpaused(cur) || !ParseDetail(cur.Detail).awaitingExternal().Equal(in.AwaitingExternal) {
 				return err
 			}
+			deadline := in.AwaitingExternal.Add(WaitForExternal)
+			if !s.Now().Before(deadline) {
+				return nil
+			}
 			waiting = true
-			_, err := s.enqueue(ctx, tx, JobEvaluate, id, "evaluate", "", s.EvalDelay, actor, false)
+			_, err = s.Jobs.Enqueue(ctx, tx, jobs.Request{
+				Type: JobEvaluate, CoalescingKey: evaluateKey(id), TimerAt: deadline,
+				Subject: store.ServerSubject(id), Payload: payload{ServerID: id}, CreatedBy: actor,
+			})
 			return err
 		}); err != nil {
 			return err
@@ -1402,8 +1420,16 @@ func (s *Service) MarkAwaiting(ctx context.Context, tx *sqlx.Tx, id int64, at ti
 		return err
 	}
 	d := ParseDetail(h.Detail)
-	d.Awaiting = ""
-	if !at.IsZero() {
+	if at.IsZero() {
+		if d.Awaiting == "" {
+			return nil
+		}
+		d.Awaiting = ""
+	} else {
+		// Another failed proxy test can request the same pending check.
+		if since := d.awaitingExternal(); !since.IsZero() && at.Before(since.Add(WaitForExternal)) {
+			return nil
+		}
 		d.Awaiting = at.UTC().Format(time.RFC3339Nano)
 	}
 	return store.SetDetail(ctx, tx, id, d.String())
@@ -1429,7 +1455,7 @@ func (s *Service) budget(ctx context.Context, q sqlx.QueryerContext, id int64, k
 	return true, "", nil
 }
 
-func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) error {
+func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) (err error) {
 	srv, err := store.GetServer(ctx, s.DB.R, p.ServerID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -1450,12 +1476,20 @@ func (s *Service) externalStep(ctx context.Context, r *jobs.Run, p payload) erro
 		return err
 	}
 	now, actor := s.Now(), r.Info().Actor()
+	var notify func()
+	defer func() {
+		if err == nil && notify != nil {
+			notify()
+		}
+	}()
 	answered := func(tx *sqlx.Tx) error {
-		if err := s.MarkAwaiting(ctx, tx, srv.ID, time.Time{}); err != nil {
+		// Retirement can clear the wait while this check is in flight.
+		var err error
+		notify, err = s.Jobs.WithdrawTimer(ctx, tx, JobEvaluate, evaluateKey(srv.ID))
+		if err != nil {
 			return err
 		}
-		_, err := s.Jobs.CancelQueued(ctx, tx, JobEvaluate, store.ServerSubject(srv.ID), actor)
-		return err
+		return s.MarkAwaiting(ctx, tx, srv.ID, time.Time{})
 	}
 	storeOne := func(class, reason string) error {
 		return s.DB.Write(ctx, func(tx *sqlx.Tx) error {

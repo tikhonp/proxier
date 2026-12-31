@@ -42,7 +42,9 @@ After each new result, Proxier evaluates the server using, for each check, the l
 
 Every combination of inputs matches exactly one rule. Rule 5 requires a passing endpoint, so rule 6's case (all fail, stack failed) reaches rule 6.
 
-When a proxy test fails and no external result newer than 10 minutes exists, an external check is started at once and the server is marked as awaiting it. A verdict that leans on external data (rules 7, 8, 8a, 9, 10, 11) **waits** while the mark is younger than 2 minutes and no external result newer than the mark exists: it stores nothing and a delayed `servers.evaluate` looks again after 2 minutes. The external check's own evaluation, which clears the mark and cancels the delayed one, decides otherwise.
+When a proxy test fails and the last external result is missing or at least 10 minutes old, Proxier requests an external check. It records when the wait began. If the verdict needs external data (rules 7, 8, 8a, 9, 10, 11), Proxier defers the verdict and queues a fallback `servers.evaluate` for 2 minutes after that time. Further evaluations and requests during the wait keep the original deadline.
+
+When the external check finishes, Proxier saves the result, clears the wait and withdraws any unused fallback in one transaction. The check then evaluates the server. Withdrawing the timer leaves no cancellation or warning in job history. A member's cancellation, a retry or a timer that already started keeps its history.
 
 The server changes health state after the same candidate appears in 2 consecutive counted evaluations, unless the setting specifies another count. An evaluation counts only when it sees a proxy-test round newer than the last counted one. Self-checks, scheduled external checks and repeated evaluations of the same round update details without increasing the count.
 

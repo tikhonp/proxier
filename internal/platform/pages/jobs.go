@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -396,6 +397,11 @@ func (h *handler) jobStream(c *echo.Context, j jobs.Job) error {
 	for {
 		var err error
 		if j, err = h.Jobs.Job(ctx, j.ID); err != nil {
+			// A withdrawn timer has no final row to render.
+			if errors.Is(err, jobs.ErrNotFound) {
+				send("", "done", "removed")
+				_ = flush()
+			}
 			return nil
 		}
 		for {
