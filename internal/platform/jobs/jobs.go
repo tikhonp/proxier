@@ -905,7 +905,20 @@ func (s *System) PlatformTypes() ([]Type, []Schedule) {
 }
 func (s *System) PruneJobs(ctx context.Context) (int64, error) {
 	now := s.Now()
-	return s.execAffected(ctx, `DELETE FROM jobs WHERE (state = 'failed' AND finished_at < ?) OR (state IN ('succeeded', 'cancelled') AND finished_at < ?) OR (quiet = 1 AND state = 'succeeded' AND attempt <= 1 AND finished_at < ?)`,
+	// Each job can have 10,000 log lines. Release the writer between small
+	// batches so workers can renew leases even when the logs are full.
+	// Query jobs_quiet separately to skip retained non-quiet jobs. The time
+	// ranges must not overlap. Duplicate IDs would make PruneBatches see a
+	// short delete and stop early.
+	return db.PruneBatches(ctx, s.d, 10, `DELETE FROM jobs WHERE id IN (
+		SELECT id FROM jobs WHERE state = 'failed' AND finished_at < ?1
+		UNION ALL
+		SELECT id FROM jobs WHERE state IN ('succeeded', 'cancelled') AND finished_at < ?2
+		UNION ALL
+		SELECT id FROM jobs INDEXED BY jobs_quiet
+		WHERE quiet = 1 AND state = 'succeeded' AND attempt <= 1
+		  AND finished_at >= ?2 AND finished_at < ?3
+		LIMIT ?4)`,
 		db.At(now.Add(-FailedJobRetention)), db.At(now.Add(-JobRetention)), db.At(now.Add(-QuietRetention)))
 }
 func (s *System) PruneNotifications(ctx context.Context) (int64, error) {

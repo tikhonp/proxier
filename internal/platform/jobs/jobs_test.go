@@ -298,13 +298,15 @@ func TestQueriesDemoSchedulesRetentionAndLogging(t *testing.T) {
 			id   int64
 			keep bool
 		}{
-			{fin("test.sync", "failed", 31*day, 1), true}, {ok31, false}, {fin("test.sync", "failed", 91*day, 1), false},
-			{fin("test.sync", "succeeded", 29*day, 1), true}, {fin("test.check", "succeeded", 25*time.Hour, 1), false},
-			{fin("test.check", "succeeded", 23*time.Hour, 1), true}, {fin("test.check", "failed", 25*time.Hour, 1), true},
+			{fin("test.sync", "failed", 31*day, 1), true}, {ok31, false},
+			{fin("test.sync", "failed", 90*day, 1), true}, {fin("test.sync", "failed", 90*day+time.Millisecond, 1), false},
+			{fin("test.sync", "cancelled", 30*day, 0), true}, {fin("test.sync", "cancelled", 30*day+time.Millisecond, 0), false},
+			{fin("test.check", "succeeded", day, 1), true}, {fin("test.check", "succeeded", day+time.Millisecond, 1), false},
+			{fin("test.check", "succeeded", 30*day, 1), false}, {fin("test.check", "failed", 25*time.Hour, 1), true},
 			{fin("test.check", "succeeded", 25*time.Hour, 2), true}, {fin("test.check", "cancelled", 25*time.Hour, 0), true},
-			{fin("test.sync", "succeeded", 25*time.Hour, 1), true},
+			{fin("test.sync", "succeeded", 25*time.Hour, 1), true}, {fin("test.sync", "succeeded", 30*day, 1), true},
 		}
-		r.check(must1(r.Sys.PruneJobs(bg))(t) == 3, "PruneJobs count")
+		r.check(must1(r.Sys.PruneJobs(bg))(t) == 5, "PruneJobs count")
 		for i, tc := range cases {
 			r.check((r.jobsCnt(`id = ?`, tc.id) == 1) == tc.keep, "case %d keep=%v", i, tc.keep)
 		}
@@ -341,6 +343,25 @@ func TestQueriesDemoSchedulesRetentionAndLogging(t *testing.T) {
 		r.check(r.cnt(`SELECT count(*) FROM notifications`) == 3 && r.cnt(`SELECT count(*) FROM notifications WHERE event_id < 4`) == 0, "retention should keep recent and pending notifications")
 		r.must(r.Sys.Cancel(bg, delivery, "admin"))
 		r.check(must1(r.Sys.PruneNotifications(bg))(t) == 1 && r.cnt(`SELECT count(*) FROM notifications WHERE event_id = 6`) == 0, "expired notification kept after cancellation")
+	})
+
+	t.Run("Retention resumes after an interrupted batch", func(t *testing.T) {
+		r := newRig(t)
+		old := db.At(r.Clock.Now().Add(-31 * day))
+		recent := db.At(r.Clock.Now().Add(-25 * time.Hour))
+		// Five jobs qualify under both retention rules. Each must count only once.
+		r.exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 23)
+			INSERT INTO jobs (queue, type, state, quiet, attempt, max_attempts, run_after, created_by, created_at, finished_at)
+			SELECT 'checks', 'test.check', 'succeeded', 1, 1, 1, ?, 'system', ?, CASE WHEN i <= 5 THEN ? ELSE ? END
+			FROM seq`, old, old, old, recent)
+		r.exec(`CREATE TRIGGER stop_prune BEFORE DELETE ON jobs WHEN (SELECT count(*) FROM jobs) = 10
+			BEGIN SELECT RAISE(ABORT, 'stop pruning'); END`)
+		n, err := r.Sys.PruneJobs(bg)
+		r.check(err != nil && strings.Contains(err.Error(), "stop pruning"), "unexpected error: %v", err)
+		r.check(n == 10 && r.jobsCnt("") == 13, "committed %d deletions", n)
+		r.exec(`DROP TRIGGER stop_prune`)
+		m := must1(r.Sys.PruneJobs(bg))(t)
+		r.check(m == 13 && r.jobsCnt("") == 0, "removed %d jobs after restart", m)
 	})
 
 	t.Run("Logging redaction, truncation, Writer, head/tail marker", func(t *testing.T) {
