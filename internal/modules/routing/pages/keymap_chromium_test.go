@@ -71,7 +71,23 @@ func TestKeymapInRealChromium(t *testing.T) {
 
 	// e and x on a row go to the row's thing: its edit page, its delete page
 	b.open(lists)
-	b.press("j", "j", "e")
+	b.press("j", "j")
+	// Force two refreshes without waiting for the timer. The visible swap
+	// must leave the second row selected for the edit shortcut.
+	b.do(chromedp.Evaluate[chromedp.Void](`(async () => {
+		const app = document.getElementById('app');
+		const cell = document.getElementById('jobs-cell');
+		const refresh = () => htmx.ajax('GET', cell.getAttribute('hx-get'), { source: cell });
+		let sent = false;
+		cell.addEventListener('htmx:beforeSend', () => { sent = true; });
+		app.classList.add('code-full');
+		await refresh();
+		if (sent) throw new Error('htmx polled the hidden jobs cell');
+		app.classList.remove('code-full');
+		await refresh();
+		if (cell.isConnected) throw new Error('htmx did not replace the visible jobs cell');
+	})()`, chromedp.EvalAwaitPromise))
+	b.press("e")
 	b.at(list + "/edit")
 	b.open(lists)
 	b.press("j", "j", "x")
