@@ -319,15 +319,6 @@ func (r *txRun) setStep(jobID int64, name, state, msg string) {
 func (s *System) exec(ctx context.Context, q string, args ...any) error {
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error { return db.Exec(ctx, tx, q, args...) })
 }
-func (s *System) execAffected(ctx context.Context, q string, args ...any) (int64, error) {
-	var n int64
-	err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		var err error
-		n, err = db.ExecAffected(ctx, tx, q, args...)
-		return err
-	})
-	return n, err
-}
 func sendNonBlock(c chan struct{}) {
 	select {
 	case c <- struct{}{}:

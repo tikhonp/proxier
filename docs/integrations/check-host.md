@@ -24,9 +24,10 @@ An HTTP error or an unreadable answer shows that the direct way works, so the cl
 
 - **Nodes**: 3 in Russia and 3 abroad by default (Settings → Servers, filled on the first daily refresh when empty): the first three Russian nodes by name, and abroad the first node by name of Germany, the Netherlands and Finland, then of Sweden, Poland, France… while fewer than three have one. One request asks all six.
 - **When**: every 30 minutes per active server, and on demand when a proxy test fails and the latest external result is older than 10 minutes.
-- **Budget**: a scheduled check is refused when the server's last real one is newer than 80 % of the interval, an on-demand one when it is newer than 10 minutes, plus a global cap of 60 checks per rolling hour (settings). A refused check is skipped and stored as one `skipped` row; it never counts toward the next budget.
+- Proxier skips a **scheduled check** if less than 80% of the interval has passed since the server's last real check. With the default interval of 30 minutes, that means a gap of at least 24 minutes. The job logs the skip and leaves the latest result and its timestamp unchanged.
+- **On-demand checks** require a gap of 10 minutes. The default cap is 60 checks across all servers per rolling hour. An on-demand job that runs too soon or a job that hits the cap stores one `skipped` row. The verdict treats it as missing data. Skips never count toward either limit.
 - **Interpretation**: a node is `ok` if it connected. The verdict uses "at least one node abroad connected" and "how many Russian nodes connected" ([health](../processes/servers/server-health.md#verdict)).
-- **Unavailable** (errors, timeouts on the direct way and the route around it, the cap): there is no external data, and verdict reasons say "unconfirmed". An HTTP error, an unreadable answer or no way to the service stores one `unavailable` row.
+- If both routes fail or the service returns an HTTP error or an unreadable answer, Proxier stores one `unavailable` row. The verdict has no external data and the reason says "unconfirmed".
 
 ## Limits of what it tells
 

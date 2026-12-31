@@ -335,6 +335,112 @@ func (f *fixture) setNodes() {
 	})
 }
 
+func TestScheduledCheckKeepsRecentNodeAnswersUntilTheyExpire(t *testing.T) {
+	f := newFixture(t)
+	f.setNodes()
+	f.StallSmoke(true)
+	failRound := func() {
+		f.Self(health.SelfUnreachable)
+		f.runSrv(health.JobProxytest)
+	}
+	first := f.Clock.Now()
+	failRound()
+	ok(t, f.Health().Health == health.Blocked && len(f.CH.Checks()) == 1, "initial on-demand check")
+
+	f.Tick(time.Minute)
+	f.run(health.JobExternalRound, nil)
+	job := f.waitJob(health.JobExternal)
+	ok(t, job.State == jobs.Succeeded && strings.Contains(f.Log(job.ID), "Skipped:"), "expected a scheduled skip")
+	for range 2 {
+		f.Tick(4 * time.Minute)
+		failRound()
+	}
+	ok(t, f.Health().Health == health.Blocked && len(f.Changes()) == 1, "after duplicate: %s (%s)", f.Health().Health, f.Reason())
+	ok(t, len(f.CH.Checks()) == 1 && f.extN("skipped") == 0, "scheduled job requested or stored another check")
+
+	expiry := first.Add(time.Hour)
+	state, err := f.Svc.Load(bg, f.ID, expiry)
+	ok(t, err == nil && state.External != nil && state.External.At.Equal(first), "lost or refreshed the original answer")
+	state, err = f.Svc.Load(bg, f.ID, expiry.Add(time.Millisecond))
+	ok(t, err == nil && state.External == nil, "answer outlived its original expiry")
+}
+
+func TestScheduledRoundLeavesTheNewIPCheckQueued(t *testing.T) {
+	f := newFixture(t)
+	f.setNodes()
+	f.External(nil, []bool{true})
+	f.Tick(15 * time.Minute)
+	f.Svc.ChangeDelay = health.AfterChangeDelay
+	const newIP = "192.0.2.10"
+	err := f.App.DB.Write(bg, func(tx *sqlx.Tx) error {
+		if err := store.SetServerIP(bg, tx, f.ID, newIP, f.at()); err != nil {
+			return err
+		}
+		return f.Svc.QueueAfterIPChange(bg, tx, f.ID, "test")
+	})
+	ok(t, err == nil, "change IP: %v", err)
+	f.run(health.JobExternalRound, nil)
+	state, err := f.Svc.Load(bg, f.ID, f.Clock.Now())
+	ok(t, err == nil && state.External == nil && len(f.CH.Checks()) == 0, "reused an old IP answer or checked too early")
+
+	f.Tick(health.AfterChangeDelay)
+	f.App.Jobs.Kick()
+	f.Drain()
+	checks := f.CH.Checks()
+	ok(t, f.jobs(health.JobExternal) == 1 && len(checks) == 1 && checks[0].HostPort == newIP+":443", "lost or duplicated the new IP check")
+}
+
+func TestScheduledSkipCompletesAPendingEvaluation(t *testing.T) {
+	f := newFixture(t)
+	f.External(nil, []bool{true})
+	f.Tick(15 * time.Minute)
+	f.Self(health.SelfUnreachable)
+	f.Proxy("main", false, "stalled", "timeout", 0, 0)
+	err := f.App.DB.Write(bg, func(tx *sqlx.Tx) error { return f.Svc.MarkAwaiting(bg, tx, f.ID, f.Clock.Now()) })
+	ok(t, err == nil, "mark awaiting: %v", err)
+	f.runSrv(health.JobEvaluate)
+	timer := f.LastJob(health.JobEvaluate)
+	f.MustJobState(timer, jobs.Queued)
+	ok(t, f.Health().Health == health.Unknown, "expected a delayed evaluation")
+
+	f.runExt(health.ExternalScheduled)
+	h := f.Health()
+	ok(t, h.Health == health.Blocked && health.ParseDetail(h.Detail).Awaiting == "", "did not evaluate the last answer")
+	ok(t, f.Count(`SELECT count(*) FROM jobs WHERE id = ?`, timer) == 0, "unused evaluation timer still present")
+}
+
+func TestScheduledSkipWaitsForAnOverlappingOnDemandCheck(t *testing.T) {
+	f := newFixture(t)
+	f.setNodes()
+	f.External(nil, []bool{false})
+	f.Tick(15 * time.Minute)
+	f.Self(health.SelfUnreachable)
+	f.StallSmoke(true)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	f.Svc.CheckHost = func() *checkhost.Client {
+		<-gate
+		return f.CH.Client()
+	}
+	f.enqueue(health.JobProxytest, map[string]any{"server_id": f.ID})
+	ok(t, f.waitJob(health.JobProxytest).State == jobs.Succeeded, "proxy test failed")
+	f.WaitFor("running on-demand check", func() bool {
+		return f.Count(`SELECT count(*) FROM jobs WHERE type = ? AND state = 'running'`, health.JobExternal) == 1
+	})
+	deadline := db.At(f.Clock.Now().Add(health.WaitForExternal))
+
+	f.Tick(time.Minute)
+	// A scheduled job already claimed by a worker cannot coalesce with the new check.
+	f.enqueue(health.JobExternal, map[string]any{"server_id": f.ID, "kind": health.ExternalScheduled})
+	ok(t, f.waitJob(health.JobExternal).State == jobs.Succeeded, "scheduled job failed")
+	ok(t, f.Health().Health == health.Unknown && health.ParseDetail(f.Health().Detail).Awaiting != "", "scheduled job decided before the on-demand answer")
+	ok(t, f.Count(`SELECT count(*) FROM jobs WHERE type = ? AND state = 'queued' AND run_after = ?`, health.JobEvaluate, deadline) == 1, "scheduled job changed the deadline")
+	release()
+	f.Drain()
+	ok(t, f.Health().Health == health.Blocked && len(f.CH.Checks()) == 1, "on-demand answer did not decide the verdict")
+}
+
 func TestTransitionsOutageAndCrossings(t *testing.T) {
 	f := newFixture(t)
 	ok(t, f.Health().Health == health.Unknown, "initial")
@@ -645,17 +751,23 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		fb.Tick(5 * time.Minute)
 		fb.runExt(health.ExternalOnDemand)
 		ok(t, fb.extN("skipped") == 1 && len(fb.CH.Checks()) == 1, "10m")
-		fb.Tick(24*time.Minute + 50*time.Second)
+		fb.Tick(19*time.Minute - time.Millisecond)
 		fb.runExt(health.ExternalScheduled)
-		ok(t, len(fb.CH.Checks()) == 2, "29m50s")
+		st, err := fb.Svc.Load(bg, fb.ID, fb.Clock.Now())
+		ok(t, err == nil && st.External == nil && fb.extN("skipped") == 1 && len(fb.CH.Checks()) == 1, "scheduled skip after an on-demand refusal")
+		fb.Tick(time.Millisecond)
+		fb.runExt(health.ExternalScheduled)
+		ok(t, len(fb.CH.Checks()) == 2, "scheduled check at 24m")
 		_ = fb.App.Settings.Set(bg, "admin", "servers", map[string]string{"servers.external_hourly_cap": "2"})
 		fb.Tick(30 * time.Minute)
 		fb.runExt(health.ExternalScheduled)
-		st, err := fb.Svc.Load(bg, fb.ID, fb.Clock.Now())
+		st, err = fb.Svc.Load(bg, fb.ID, fb.Clock.Now())
 		ok(t, err == nil && len(fb.CH.Checks()) == 2 && fb.extN("skipped") == 2 && st.External == nil, "cap")
 
 		fr := newFixture(t)
 		fr.setNodes()
+		fr.External(nil, []bool{true})
+		fr.Tick(25 * time.Minute)
 		fr.CH.Block(true)
 		var through []string
 		var mu sync.Mutex
@@ -671,12 +783,16 @@ func TestSelfCheckRoundsPauseExternalAndPrevious(t *testing.T) {
 		var detail string
 		ok(t, fr.App.DB.R.Get(&detail, `SELECT detail FROM servers_check_results WHERE kind = 'external' AND class = 'unavailable'`) == nil &&
 			strings.Contains(detail, "no server is healthy to go through") && len(through) == 0 && len(fr.CH.Checks()) == 0, "no peer")
+		fr.Tick(time.Minute)
+		fr.runExt(health.ExternalScheduled)
+		st, err = fr.Svc.Load(bg, fr.ID, fr.Clock.Now())
+		ok(t, err == nil && st.External == nil && fr.resN("external") == 2, "scheduled skip revived answers before an unavailable check")
 		fr.Healthy()
 		other := fr.AddServer("10.77.0.2")
 		fr.Exec(`UPDATE servers_servers SET health = 'healthy' WHERE id = ?`, other)
 		fr.Tick(30 * time.Minute)
 		fr.runExt(health.ExternalScheduled)
-		ok(t, len(fr.CH.Checks()) == 1 && fr.Count(`SELECT count(*) FROM servers_check_results WHERE kind = 'external' AND server_id = ? AND ok = 1`, fr.ID) == 6 &&
+		ok(t, len(fr.CH.Checks()) == 1 && fr.Count(`SELECT count(*) FROM servers_check_results WHERE kind = 'external' AND server_id = ? AND at = ? AND ok = 1`, fr.ID, fr.at()) == 6 &&
 			len(through) == 1 && through[0] == fr.Server(other).ProxyHostname && strings.Contains(fr.Log(fr.LastJob(health.JobExternal)), "asked through "+fr.Server(other).Name), "route around")
 
 		keep := func(fx *fixture) {

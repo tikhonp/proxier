@@ -21,7 +21,7 @@ The test URL is **configurable**. The global default is in Settings → Servers.
 
 ## Verdict
 
-After each new result, Proxier evaluates the server using, for each check, the latest result that is no older than two of its intervals (self-check and proxy test 10 min, external 60 min), not marked *inconclusive*, and not from before the server's last IP change ([IP change](./ip-change.md)). An older result counts as missing. The first matching rule gives the **candidate** state. "Pass" means within the thresholds unless it says "any speed". The self-check is `ok`, `stack-failed`, `unreachable`, or **missing** (no fresh result). External data is **none** (no fresh result, check-host.net unavailable, over its budget, or no node abroad configured) or the number of nodes abroad that connected.
+After each new result, Proxier evaluates the server using, for each check, the latest result that is no older than two of its intervals (self-check and proxy test 10 min, external 60 min), not marked *inconclusive*, and not from before the server's last IP change ([IP change](./ip-change.md)). An older result counts as missing. The first matching rule gives the **candidate** state. "Pass" means within the thresholds unless it says "any speed". The self-check is `ok`, `stack-failed`, `unreachable`, or **missing** (no fresh result). External data is the number of nodes abroad that connected. It is **none** if there is no fresh result, the latest result is `unavailable` or `skipped`, or no node abroad took part.
 
 | # | Condition | Candidate | Reason shown |
 |---|---|---|---|
@@ -84,7 +84,8 @@ The server changes health state after the same candidate appears in 2 consecutiv
 - An IP change makes the state `unknown` ("The IP changed: waiting for its first checks") and queues the new IP's checks; its previous IPs get proxy tests of their own, which never touch the verdict ([IP change](./ip-change.md#steps-previous-ips)).
 - Health never changes a subscription's configuration. A subscription with **hide unhealthy** only leaves the server out of its output, and only after its grace period.
 - A changed host key makes the self-check fail with `host-key-changed`, not `unreachable`. The verdict becomes `unknown` with the reason "Host key changed: accept it or investigate", and the security notification is sent ([ADR 0007](../../adr/0007-agentless-ssh-with-pinned-host-keys.md)).
-- External checks respect check-host.net's limits: per server a scheduled check is refused when the last real one is newer than 80 % of the interval (24 min of 30), an on-demand one when it is newer than 10 min, and a global cap per rolling hour (setting) applies. A refused check stores one `skipped` row. When check-host is unavailable (or skipped), there is no external data, rules 8 and 10 apply and the reasons say "unconfirmed".
+- The scheduler leaves queued and running on-demand checks alone. Proxier skips a scheduled external check if less than 80% of the interval has passed since the server's last real check. The default is 24 min out of 30. The job logs the skip and leaves the latest result and its expiry unchanged.
+- An on-demand external check requires a gap of 10 min. A cap applies across all servers per rolling hour. An on-demand job that runs too soon or a job that hits the cap records one `skipped` row. As with an `unavailable` result, the verdict has no external data and rules 8 and 10 say "unconfirmed".
 - Every threshold and interval named here is a setting.
 
 ## Edge cases (each is a test)
@@ -110,6 +111,9 @@ The server changes health state after the same candidate appears in 2 consecutiv
 - **Pause checks** for 1 h → `paused` at once, no checks for an hour, then `unknown`, then a verdict from new results.
 - The proxy test fails, and the last external result is 25 min old → an on-demand external check starts, and the evaluation waits for it (at most 2 min).
 - check-host answers with an error → treated as "no external data", and the reason says "unconfirmed".
+- A node abroad connects, then a scheduled check runs too soon. The job makes no request. If SSH and the proxy still fail, the verdict stays `blocked` while the answer counts.
+- A scheduled check runs too soon while a failed proxy test awaits an on-demand check. The scheduled job leaves the wait and its deadline in place.
+- A scheduled round starts while the new IP's external check is queued. Proxier ignores answers for the previous IP and checks the new IP once at the original time.
 - check-host's addresses get no answer from home → the check asks it through a healthy server, the checked server only when no other is healthy, and stores the nodes' answers as usual ([reaching it](../../integrations/check-host.md#reaching-it)).
 - check-host gets no answer from home and no server is healthy → one `unavailable` row that says so, and the reason says "unconfirmed".
 - A host key changed on the server → `unknown` with "host key changed", plus the security notification. No `down`.
