@@ -527,10 +527,13 @@ func (s *Service) fetchIplist(ctx context.Context, p sources.Portal, cur sourceR
 	}
 	sum := sha256.Sum256(body)
 	rev := hex.EncodeToString(sum[:])
-	if rev == cur.Revision && cur.Generation > 0 {
+	if rev == cur.Revision && cur.Generation > 0 && cur.Entries > 0 {
 		return generation{}, errUnchanged
 	}
 	g := parseExport("iplist:"+p.Name, string(body))
+	if len(g.entries) == 0 {
+		return generation{}, errors.New("iplist export: no valid domains")
+	}
 	g.revision = rev
 	return g, nil
 }

@@ -8,7 +8,7 @@ The catalog lets a member find services without knowing selectors by heart. It i
 
 1. **v2fly commit**: one GitHub API request (`repos/v2fly/domain-list-community/commits/master`, `Accept: application/vnd.github.sha`) gives master's commit. When it is the commit of the catalog in force, nothing is downloaded.
 2. **v2fly names and reverse index**: download the repository archive at that commit (at `master` when the API failed). Every file under `data/` is a selector `v2fly:<name>`, the names come from the archive (the trees API isn't needed); every list is parsed and its includes resolved in memory with their filters, for its name count. Each direct suffix and exact entry is recorded with its list and attributes, and each include with its filter, so a lookup can follow them. The commit is recorded.
-3. **iplist**: for each portal (main, beta, russia), request the custom export with the template `{group}|{site}|{data}`: one line per domain, so each gives a (portal, group, site) triple and a domain of that site for the reverse index. Groups get their site and domain counts. An export equal to the last one (SHA-256) is not written again.
+3. Request a custom export from each **iplist** portal (main, beta, russia) with the template `{group}|{site}|{data}`. Each row gives the group, site and domain for the reverse index. Proxier skips invalid rows and counts sites and domains per group. If no valid rows remain, the portal's refresh fails. When the portal's catalog has entries and the export's SHA-256 matches the stored revision, Proxier updates the refresh time without rewriting the catalog.
 4. Write each source's new catalog as a new generation in short batches. Switch to it in one short transaction, then delete the old generation. Searches use the old generation until the switch.
 
    If a source fails, keep its previous catalog and show its age. Other sources still refresh. Record `routing.catalog_refreshed{v2fly, iplist_main, iplist_beta, iplist_russia}` only when a source changes or fails. Each field holds an entry count, or −1 for a failed source.
@@ -47,6 +47,7 @@ The catalog lets a member find services without knowing selectors by heart. It i
 - A result already in "Main" → marked "in lists: Main", and **Add** offers the remaining lists.
 - **Preview** of `v2fly:openai` → counts, domains, and skipped `regexp:` lines listed with "not supported on RouterOS".
 - GitHub unreachable during refresh → the v2fly catalog is kept, with "3 days old" shown on its results.
+- An iplist portal returns HTTP 200 with no valid rows → the portal keeps its previous results and refresh time. The other portals still refresh.
 - One iplist portal unreachable → that portal's entries are kept from the last refresh. The other portals refresh.
 - No results for "kinopoisk" → the Discover suggestion with `kinopoisk.com` prefilled; for "kinopoisk.ru", `kinopoisk.ru` as typed.
 - A refresh while a search is open → the search keeps working, and results update on the next query.

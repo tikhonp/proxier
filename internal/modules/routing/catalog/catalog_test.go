@@ -2,6 +2,9 @@ package catalog_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"testing"
@@ -11,6 +14,7 @@ import (
 	"github.com/tikhonp/proxier/internal/modules/routing/routingtest"
 	"github.com/tikhonp/proxier/internal/modules/routing/store"
 	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/sitetest"
 )
@@ -127,6 +131,49 @@ func TestSearchAndSpelling(t *testing.T) {
 		body := h.Login.MustGet("/routing/search?q=music&kind=group")
 		sitetest.MustContain(t, body, "a site of this name is found first")
 		sitetest.MustNotContain(t, body, "add?selector=iplist%3Amusic")
+	})
+}
+
+func TestIplistExportValidation(t *testing.T) {
+	const noDomains = "iplist export: no valid domains"
+
+	t.Run("invalid export followed by the last valid revision", func(t *testing.T) {
+		h := routingtest.New(t)
+		fixture(h)
+		h.RefreshCatalog()
+
+		h.Up.Fail("/iplist/beta/", http.StatusOK) // The response body is just "OK".
+		h.Up.Site("russia", "news", "news.example", "malformed", "news.example")
+		h.Advance(24 * time.Hour)
+		h.RefreshCatalog()
+		beta := routingtest.Must(h.Mod.Catalog.Status(bg))(t)[2]
+		rows := search(t, h, catalog.Query{Q: "apple-dns.net"})
+		h.Check(beta.Failures == 1 && beta.LastError == noDomains && beta.FailingSince.Equal(h.Clock()), "beta failure: %+v", beta)
+		h.Check(len(rows) == 1 && rows[0].Age == 24*time.Hour, "previous results: %+v", rows)
+		rows = search(t, h, catalog.Query{Q: "news.example"})
+		h.Check(len(rows) == 1 && rows[0].Domains == 1 && rows[0].Age == 0, "next portal: %+v", rows)
+		ev := h.Events("routing.catalog_refreshed")
+		h.Check(len(ev) == 2 && events.Int(ev[1].Payload, "iplist_beta") == -1, "refresh events: %+v", ev)
+
+		h.Up.Fail("/iplist/beta/", 0)
+		h.Advance(24 * time.Hour)
+		h.RefreshCatalog()
+		beta = routingtest.Must(h.Mod.Catalog.Status(bg))(t)[2]
+		h.Check(beta.Failures == 0 && beta.LastError == "" && beta.FailingSince.IsZero() && beta.RefreshedAt.Equal(h.Clock()), "beta recovery: %+v", beta)
+		h.Check(len(h.Events("routing.catalog_refreshed")) == 2, "unchanged export was rewritten")
+	})
+
+	t.Run("an empty export matches a stored empty generation", func(t *testing.T) {
+		h := routingtest.New(t)
+		fixture(h)
+		h.Up.Site("beta", "apple", "apple-dns.net")
+		last := h.Clock()
+		h.Exec(`UPDATE routing_catalog_sources SET generation = 1, revision = ?, refreshed_at = ? WHERE source = 'iplist:beta'`,
+			fmt.Sprintf("%x", sha256.Sum256(nil)), db.At(last))
+		h.Advance(24 * time.Hour)
+		h.RefreshCatalog()
+		beta := routingtest.Must(h.Mod.Catalog.Status(bg))(t)[2]
+		h.Check(beta.Failures == 1 && beta.LastError == noDomains && beta.RefreshedAt.Equal(last), "empty revision: %+v", beta)
 	})
 }
 
