@@ -138,10 +138,20 @@ func TestStepsAndUpload(t *testing.T) {
 	if _, err := remote.UploadFiles(ctx, env, c, "/opt/../etc", nil, nil); err == nil {
 		t.Error("accepted unclean directory")
 	}
-	if err := remote.RunStep(ctx, env, c, stackDir, manifest.Step{Kind: "compose-up", Args: map[string]any{"pull": true}}); err != nil {
+	up := manifest.Step{Kind: "compose-up", Args: map[string]any{"pull": true}}
+	var ee *remote.ExitError
+	v.Fail(remote.OpComposePull, "registry denied the pull", 1)
+	if err := remote.RunStep(ctx, env, c, stackDir, up); !errors.As(err, &ee) || ee.Code != 1 || ee.Tail != "registry denied the pull" || v.HasOp(remote.OpComposeUp) {
+		t.Fatalf("failed pull: %v, commands: %v", err, v.Commands())
+	}
+	before := len(v.Commands())
+	if err := remote.RunStep(ctx, env, c, stackDir, up); err != nil {
 		t.Fatal(err)
 	}
-	if svcs := v.Services(); svcs["xray"] != "running" || svcs["nginx"] != "running" || !slices.ContainsFunc(v.Commands(), func(cmd string) bool { return strings.Contains(cmd, " pull") }) {
+	if cmds := v.Commands()[before:]; len(cmds) != 2 || !strings.HasSuffix(cmds[0], " pull --quiet") || !strings.HasSuffix(cmds[1], " up -d --remove-orphans --quiet-pull") {
+		t.Fatalf("expected quiet image pulls: %v", cmds)
+	}
+	if svcs := v.Services(); svcs["xray"] != "running" || svcs["nginx"] != "running" {
 		t.Fatalf("compose-up: %v", svcs)
 	}
 	step := manifest.Step{Kind: "wait-http", Args: map[string]any{"url": "https://h.example:8443/", "resolve": "127.0.0.1", "status": 200}}
@@ -165,7 +175,6 @@ func TestStepsAndUpload(t *testing.T) {
 		t.Fatalf("down: %v %v", err, v.Services())
 	}
 	v.ComposeUpFails = "Error response from daemon: port is already allocated"
-	var ee *remote.ExitError
 	if err := remote.RunStep(ctx, env, c, stackDir, manifest.Step{Kind: "compose-up"}); err == nil || !strings.Contains(err.Error(), "port is already allocated") || !errors.As(err, &ee) || ee.Code != 1 {
 		t.Fatalf("up: %v", err)
 	}

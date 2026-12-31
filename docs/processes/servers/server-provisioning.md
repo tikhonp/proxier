@@ -68,7 +68,7 @@ Each step is resumable. A retried job starts at the step that didn't finish.
    - A record made by hand: Proxier writes nothing. The log says the record is made by hand, and the step waits for it the same way, with the zone found from the name's parents. When it doesn't show, the step fails and names the record to create. With **Skip DNS check**, the step logs that it is skipped and goes on.
 5. **Generated values.** Create every generated value the version declares (encrypted).
 6. **Render and upload.** Render the version for this server, with `.Addresses` including every additional address, and upload the files to the manifest's `dir` (`upload-files`). Record the deployment and its rendered files.
-7. **Template install steps**, in order (in the seed template: issue the certificate, `compose up --pull`, wait for the decoy site to answer locally).
+7. **Template install steps**, in order. The seed template issues the certificate, runs `compose-up` with `pull: true` and waits for the decoy site to answer locally.
 8. **Endpoints.** Render and store the endpoints and their display names. An endpoint bound to an address the server lacks is left out; one bound to an additional address gets that address's hostname.
 9. **Self-check.** Run the template's checks once. All must pass.
 10. **Smoke test.** Run the proxy test from home through every endpoint (up to 3 attempts, 20 s apart). Every endpoint must pass.
