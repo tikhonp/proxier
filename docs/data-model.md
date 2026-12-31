@@ -22,7 +22,7 @@ The logical model: entities, their important fields and relations. The exact col
 | **Subscriber cursor** | subscriber name, last delivered event id | At-least-once delivery. |
 | **Notification rule** | member, event type, enabled | Each member's own. Defaults come from [events.md](./events.md). A row exists only where the member's choice differs from the default; setting it back deletes the row. The rules from before members are member 1's. |
 | **Telegram chat** | chat ID, type (private / group / supergroup / channel), title, @name, heard at | The chats the bot heard from, the newest 100, for **Detect chat**: the bot confirms every update it reads, so Telegram no longer holds them. Bookkeeping, no events. |
-| **Notification** | event, channel, member (the recipient), language, message (JSON: emoji, title, body, link, button), state (queued / sent / failed), attempts, last error, job, sent at | One per event, channel and recipient. The message is rendered when queued, in the recipient's language. Neither the event nor the member has a foreign key: events can be pruned, and the notification keeps its own text. Kept 90 days. |
+| **Notification** | event, channel, member (the recipient), language, message (JSON: emoji, title, body, link, button), state (queued / sent / failed), attempts, last error, job, created at, sent at | Proxier queues one message per event, channel and recipient in the recipient's language. Neither the event nor the member has a foreign key. The notification keeps its text if Proxier deletes the event. See [retention](#retention). |
 | **Schedule** | name, enabled, next run, last run, last job, skips | Run-time state only. The interval or time of day is declared in code (a setting may override it), so it isn't stored. |
 
 ## Servers
@@ -157,6 +157,7 @@ Lists, routers, Shadowrocket configs, Mihomo templates, Mihomo configs, imports 
 | Jobs and logs | 30 days; failed jobs 90 days |
 | Check results and previous IP results | 30 days |
 | Metric samples | raw 7 days, hourly 90 days |
+| Notifications | 90 days after creation. Pending deliveries keep their messages. A failed group expires 90 days after its newest notification. |
 | Link fetches | `subscriptions.fetch_retention` (default 90 days), pruned by the expiry scan every 15 minutes |
 | Network countries (of fetching networks) | 30 days; an unknown one (lookup off or failed) 1 day, so it is looked up again |
 | Deleted links (tombstones) | the row forever; the token is erased once `subscriptions.tombstone` (default 30 days) has passed |

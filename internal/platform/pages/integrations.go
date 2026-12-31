@@ -15,6 +15,7 @@ import (
 	"github.com/tikhonp/proxier/internal/platform/backup"
 	"github.com/tikhonp/proxier/internal/platform/bot"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
+	"github.com/tikhonp/proxier/internal/platform/jobs"
 	"github.com/tikhonp/proxier/internal/platform/notify"
 	"github.com/tikhonp/proxier/internal/platform/notify/telegram"
 	"github.com/tikhonp/proxier/internal/platform/settings"
@@ -252,7 +253,11 @@ func (h *handler) notificationsTest(c *echo.Context) error {
 
 func (h *handler) notificationRetry(c *echo.Context, id int64) error {
 	ctx := c.Request().Context()
-	return redirectErr(c, "/", ignore(h.Notify.Retry(ctx, web.FromContext(ctx).Member.ID, id), notify.ErrNotFailed))
+	err := h.Notify.Retry(ctx, web.FromContext(ctx).Member.ID, id)
+	if errors.Is(err, jobs.ErrNotRetryable) {
+		return web.Redirect(c, "/?retry_blocked="+i64(id)+"#failed-notifications")
+	}
+	return redirectErr(c, "/", ignore(err, notify.ErrNotFailed))
 }
 
 // ---- SSH & Backups ---------------------------------------------------------

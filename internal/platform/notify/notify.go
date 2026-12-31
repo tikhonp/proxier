@@ -237,21 +237,60 @@ func (s *Service) LatestFailed(ctx context.Context, member int64) (bool, error) 
 	return ok && state == Failed, err
 }
 
+// A legacy retry could grow before delivery. Only compare groups that
+// cover all outstanding messages, then prefer the largest and most recent.
+const (
+	deliveryIDs     = `COALESCE(j.payload -> 'notification_ids', j.payload -> 'notification_id')`
+	deliveryMembers = `FROM jobs j, json_each(` + deliveryIDs + `) n
+		WHERE j.queue = 'notify' AND json_valid(j.payload) AND n.type = 'integer'`
+	deliverySize     = `COALESCE(json_array_length(j.payload, '$.notification_ids'), 1)`
+	completeDelivery = `(SELECT count(*) > 0 AND count(*) = count(msg.id)
+		FROM json_each(` + deliveryIDs + `) m
+		LEFT JOIN notifications msg ON m.type = 'integer' AND msg.id = m.value)`
+	// A stale job_id can point to a deleted job or a group that lost
+	// messages during cleanup. Neither can claim another delivery's messages.
+	reservesGroup = `EXISTS (
+		SELECT 1 FROM jobs j WHERE j.id = notifications.job_id AND j.queue = 'notify'
+		AND (j.state IN ('queued', 'running', 'interrupted') OR
+			(j.state IN ('failed', 'cancelled') AND json_valid(j.payload) AND ` + completeDelivery + `))
+	)`
+)
+
 func (s *Service) Retry(ctx context.Context, member, id int64) error {
-	n, err := s.Get(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (n.State != Failed || n.JobID == 0 || n.MemberID != member)) {
-		return ErrNotFailed
-	}
+	const selected = `SELECT id FROM notifications WHERE id = ? AND member_id = ? AND state = 'failed' AND sent_at IS NULL`
+	candidates, err := db.Select[int64](ctx, s.d.R, `SELECT j.id `+deliveryMembers+`
+		AND j.state IN ('failed', 'cancelled') AND n.value = (`+selected+`)
+		GROUP BY j.id HAVING `+completeDelivery+`
+		ORDER BY `+deliverySize+` DESC, j.id DESC`, id, member)
 	if err != nil {
 		return err
 	}
-	newID, err := s.j.Retry(ctx, n.JobID, events.MemberActor(member))
-	if err != nil {
-		return err
+	// A retry can finish while we try overlapping groups. Recheck the
+	// selected message before each attempt so we never retry a sibling alone.
+	result := ErrNotFailed
+	for _, jobID := range candidates {
+		err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+			failed, err := db.Exists(ctx, tx, `SELECT EXISTS (`+selected+`)`, id, member)
+			if err != nil {
+				return err
+			}
+			if !failed {
+				return ErrNotFailed
+			}
+			_, err = s.j.RetryWithTx(ctx, tx, jobID, events.MemberActor(member), jobs.RetryOptions{})
+			return err
+		})
+		if err == nil {
+			s.j.Kick()
+			return nil
+		}
+		if errors.Is(err, jobs.ErrNotRetryable) {
+			result = err
+		} else if !errors.Is(err, jobs.ErrNotFound) {
+			return err
+		}
 	}
-	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		return db.Exec(ctx, tx, `UPDATE notifications SET state = 'queued', job_id = ?, last_error = '' WHERE job_id IN (?, ?) AND state = 'failed'`, newID, newID, n.JobID)
-	})
+	return result
 }
 
 func (s *Service) Subscriber() events.Subscriber {
@@ -523,6 +562,7 @@ func (s *Service) JobType() jobs.Type {
 		Backoff:  []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute},
 		Steps:    []jobs.Step{{Name: "send", Run: s.send}},
 		Merge:    mergeGroup,
+		OnRetry:  requeue,
 		OnFailed: s.giveUp,
 		OnCancelled: func(ctx context.Context, tx *sqlx.Tx, j jobs.Info, by string) error {
 			return s.giveUp(ctx, tx, j, errors.New("cancelled by "+by))
@@ -543,6 +583,59 @@ func (p deliverPayload) ids() []int64 {
 	}
 	return []int64{p.ID}
 }
+
+// Older retries could pick up more messages before their first send. Use the
+// payload because the original messages can still point to an earlier job.
+func retryIDs(ctx context.Context, q sqlx.QueryerContext, sourceID int64, j jobs.Info) ([]int64, error) {
+	var p deliverPayload
+	if j.DecodePayload(&p) != nil {
+		return nil, nil
+	}
+	ids := p.ids()
+	// An older retry could mark messages queued after its job had failed.
+	// Check for a live delivery before reclaiming any unsent messages.
+	return db.SelectIn[int64](ctx, q, `WITH members AS (
+			SELECT id, state, sent_at, job_id FROM notifications WHERE id IN (?)
+		), unsent AS (
+			SELECT id, job_id FROM members WHERE state != 'sent' AND sent_at IS NULL
+		), reserved AS (
+			SELECT j.id `+deliveryMembers+`
+			AND j.id != ? AND j.state IN ('queued', 'running', 'interrupted', 'failed', 'cancelled')
+			AND n.value IN (SELECT id FROM unsent)
+			GROUP BY j.id HAVING j.state IN ('queued', 'running', 'interrupted') OR
+				(count(*) = (SELECT count(*) FROM unsent) AND (`+deliverySize+`, j.id) > (?, ?) AND `+completeDelivery+`)
+		)
+		SELECT id FROM unsent
+		WHERE (SELECT count(*) FROM members) = ? AND NOT EXISTS (SELECT 1 FROM reserved)
+		AND NOT EXISTS (
+			SELECT 1 FROM jobs WHERE id IN (SELECT job_id FROM unsent)
+			AND queue = 'notify' AND state IN ('queued', 'running', 'interrupted')
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM notifications WHERE state IN ('failed', 'queued') AND sent_at IS NULL
+			AND job_id != ? AND job_id IN (SELECT job_id FROM unsent) AND id NOT IN (SELECT id FROM members)
+			AND `+reservesGroup+`
+		)`, ids, j.ID, len(ids), sourceID, len(ids), sourceID)
+}
+
+func (s *Service) CanRetry(ctx context.Context, j jobs.Info) (bool, error) {
+	ids, err := retryIDs(ctx, s.d.R, j.ID, j)
+	return len(ids) > 0, err
+}
+
+// Both retry actions must claim the messages in the same transaction that
+// queues the job, before cleanup or a worker can run.
+func requeue(ctx context.Context, tx *sqlx.Tx, j jobs.Info) error {
+	ids, err := retryIDs(ctx, tx, j.RetryOf, j)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return jobs.ErrNotRetryable
+	}
+	return db.ExecIn(ctx, tx, `UPDATE notifications SET state = 'queued', job_id = ?, last_error = '' WHERE id IN (?)`, j.ID, ids)
+}
+
 func mergeGroup(queued, incoming json.RawMessage) (json.RawMessage, error) {
 	var q, in deliverPayload
 	if err := errors.Join(json.Unmarshal(queued, &q), json.Unmarshal(incoming, &in)); err != nil {
@@ -565,7 +658,12 @@ func (s *Service) send(ctx context.Context, r *jobs.Run) error {
 		return jobs.Permanent(err)
 	}
 	ids := p.ids()
-	if err := s.execIn(ctx, `UPDATE notifications SET job_id = ? WHERE id IN (?)`, r.Info().ID, ids); err != nil {
+	// Before an upgrade a cancelled job could mark a sent message failed
+	// and queue a retry. The saved send time still proves it was delivered.
+	if err := s.execIn(ctx, `UPDATE notifications SET job_id = ?,
+		state = CASE WHEN sent_at IS NULL THEN state ELSE 'sent' END,
+		last_error = CASE WHEN sent_at IS NULL THEN last_error ELSE '' END
+		WHERE id IN (?) AND state != 'sent'`, r.Info().ID, ids); err != nil {
 		return err
 	}
 	var todo []Notification
@@ -650,9 +748,21 @@ func (s *Service) groupMessage(ctx context.Context, p deliverPayload, ns []Notif
 }
 
 func (s *Service) giveUp(ctx context.Context, tx *sqlx.Tx, j jobs.Info, cause error) error {
-	n, err := db.Get[Notification](ctx, tx, `UPDATE notifications SET state = 'failed', last_error = ? WHERE job_id = ? RETURNING id, event_id, channel, member_id`, cut(cause.Error(), 500), j.ID)
+	// Older retries claimed their messages only when sending started.
+	// On cancellation, reclaim the group only if no newer job took a member.
+	n, ok, err := db.GetOpt[Notification](ctx, tx, `WITH unsent AS (
+			SELECT id, job_id FROM notifications WHERE state != 'sent' AND sent_at IS NULL
+			AND id IN (SELECT n.value `+deliveryMembers+` AND j.id = ?)
+		)
+		UPDATE notifications SET state = 'failed', last_error = ?, job_id = ?
+		WHERE id IN (
+			SELECT id FROM unsent WHERE job_id = ? OR NOT EXISTS (SELECT 1 FROM unsent WHERE job_id > ?)
+		) RETURNING id, event_id, channel, member_id`, j.ID, cut(cause.Error(), 500), j.ID, j.ID, j.ID)
 	if err != nil {
 		s.log.Error("notify: giving up", "job", j.ID, "error", err)
+		return nil
+	}
+	if !ok {
 		return nil
 	}
 	to := events.MemberActor(n.MemberID)

@@ -318,16 +318,29 @@ func TestQueriesDemoSchedulesRetentionAndLogging(t *testing.T) {
 			old60, old60, future, old31, old60, old60, future, ago(2*day), old60, old60, old31, old60, old60, future)
 		a, s, err := r.Sys.PruneSignIn(bg)
 		r.check(err == nil && a == 1 && s == 2 && r.cnt(`SELECT count(*) FROM sessions`) == 2, "PruneSignIn: %d %d %v", a, s, err)
-		old91 := ago(91 * day)
+		old := ago(90*day + time.Millisecond)
 		r.exec(`INSERT INTO notifications (event_id, channel, member_id, lang, message, state, created_at) VALUES
 			(1,'telegram',1,'en','{}','sent',?), (2,'telegram',1,'en','{}','failed',?), (3,'telegram',1,'en','{}','queued',?),
-			(4,'telegram',1,'en','{}','sent',?), (5,'telegram',1,'en','{}','failed',?)`, old91, old91, old91, ago(89*day), ago(2*day))
-		r.check(must1(r.Sys.PruneNotifications(bg))(t) == 3 && r.cnt(`SELECT count(*) FROM notifications`) == 2, "PruneNotifications")
+			(4,'telegram',1,'en','{}','sent',?), (5,'telegram',1,'en','{}','failed',?)`, old, old, old, ago(90*day), ago(2*day))
+		r.reg(mkType("test.send", jobs.Notify, nop))
+		delivery := r.enq(jobs.Request{Type: "test.send", Delay: day}).ID
+		r.exec(`INSERT INTO notifications (event_id, channel, member_id, lang, message, state, created_at, job_id)
+			VALUES (6,'telegram',1,'en','{}','queued',?,?)`, old, delivery)
+
 		types, schedules := r.Sys.PlatformTypes()
 		r.must(r.Sys.Register("platform", types...))
 		r.must(r.Sys.RegisterSchedules("platform", schedules...))
+		// The old worker finished both original steps before it stopped.
+		id := r.enq(jobs.Request{Type: "platform.retention"}).ID
+		r.exec(`DELETE FROM job_steps WHERE job_id = ? AND name = 'notifications'`, id)
+		r.exec(`UPDATE job_steps SET state = 'succeeded', attempt = 1 WHERE job_id = ?`, id)
+		r.exec(`UPDATE jobs SET state = 'interrupted', attempt = 1 WHERE id = ?`, id)
 		r.Start(r.Sys)
-		r.drainState(r.enq(jobs.Request{Type: "platform.retention"}).ID, jobs.Succeeded)
+		r.drainState(id, jobs.Succeeded)
+		r.check(r.cnt(`SELECT count(*) FROM job_steps WHERE job_id = ? AND name = 'notifications' AND state = 'succeeded'`, id) == 1, "missing notifications step on resume")
+		r.check(r.cnt(`SELECT count(*) FROM notifications`) == 3 && r.cnt(`SELECT count(*) FROM notifications WHERE event_id < 4`) == 0, "retention should keep recent and pending notifications")
+		r.must(r.Sys.Cancel(bg, delivery, "admin"))
+		r.check(must1(r.Sys.PruneNotifications(bg))(t) == 1 && r.cnt(`SELECT count(*) FROM notifications WHERE event_id = 6`) == 0, "expired notification kept after cancellation")
 	})
 
 	t.Run("Logging redaction, truncation, Writer, head/tail marker", func(t *testing.T) {

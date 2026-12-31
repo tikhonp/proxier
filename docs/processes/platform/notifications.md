@@ -40,6 +40,7 @@ Settings → Notifications lists only the types the member can be in the audienc
 - A type may group its notifications (`events.Type.Group`): a recipient's notifications with the same key wait `notify.GroupWindow` (2 min) from the first and go out as one message, titled with their count (`notify.<type>.group.<key>`, else "{n} notifications") and listing each one's text on its own line; its button opens `GroupHref`. A lone one goes out unchanged after the window. Each recipient's group is their own. `server.health_changed` groups by the state reached (blocked, down, healthy again), so a hosting network blocked at once is one "3 servers are blocked", not three messages; its button opens the server list. Retrying a failed group resends the whole group.
 - Messages go out one at a time, at most one per second, which keeps within Telegram's per-chat limits. A burst queues; it is never dropped.
 - Telegram being unreachable never blocks anything else. Notifications wait in their queue.
+- Daily cleanup removes notifications more than 90 days old. It keeps messages while their delivery job is queued, running or interrupted. A failed group stays together until every notification in it has expired.
 - Messages never contain secrets: no tokens, no connection URIs, no IPs of link holders beyond what the event needs (the shared-link alert shows counts, not IPs).
 - Texts are rendered when queued, so they describe that moment even if a name changes before delivery. The chat is read when sending, so a chat changed meanwhile applies.
 - With no bot, events are still recorded but nothing is queued, and the dashboard tells members with `settings: manage` "Notifications are not configured". A member with no chat gets nothing, and their dashboard says "Your notifications have nowhere to go". Setting either up later does not send the events of the meantime: a backlog of stale alarms would be noise.
@@ -62,6 +63,11 @@ Settings → Notifications lists only the types the member can be in the audienc
 - A grouped message that failed → Retry resends the whole group (`TestFailedGroupIsRetriedWhole`).
 - 30 events in one second → 30 messages over about 30 seconds, in order.
 - Telegram answers `429 retry_after=20` → the message waits 20 s, then is sent. The attempt isn't counted.
+- A delivery is still queued after 90 days → cleanup keeps its message. After cancellation the next cleanup removes it.
+- Only part of a failed group is over 90 days old → Retry sends the whole group. Once cleanup removes the group, the job page hides Retry and rejects a retry from an older page.
+- When two older groups share a message, the dashboard explains if one delivery must finish before the other can retry.
+- If another group is waiting, Retry sends the failed group at once. The new group keeps its own delivery time.
+- If a worker stops after sending a message, cancelling the interrupted job leaves the message marked as sent. Retry cannot send it again.
 - Telegram down for 10 minutes → the message fails after its last retry. It shows as failed on the dashboard, and later messages still try.
 - A notification about a member's link → that member's chat and the chats of the `subscriptions: manage_all` members with the type on, and nobody else: not `view_all`, not `servers: manage`, not a `manage_all` member who turned the type off (`TestLinkNotificationGoesToItsOwnerAndManageAll`, and through the app `TestNotificationReachesTheOwnerAndManageAll`).
 - Another member's link → nothing to a member at `own` (`TestOwnLevelHearsNothingOfOthersThings`).

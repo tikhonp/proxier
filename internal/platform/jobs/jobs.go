@@ -90,6 +90,7 @@ type Type struct {
 	Backoff     []time.Duration
 	Steps       []Step
 	Merge       func(queued, incoming json.RawMessage) (json.RawMessage, error)
+	OnRetry     func(ctx context.Context, tx *sqlx.Tx, j Info) error
 	OnFailed    func(ctx context.Context, tx *sqlx.Tx, j Info, err error) error
 	OnSucceeded func(ctx context.Context, tx *sqlx.Tx, j Info) error
 	OnCancelled func(ctx context.Context, tx *sqlx.Tx, j Info, by string) error
@@ -837,6 +838,11 @@ func (s *System) PlatformTypes() ([]Type, []Schedule) {
 				r.Log().Info("Removed %d sign-in attempts and %d old sessions", a, b)
 				return err
 			}},
+			{Name: "notifications", Run: func(ctx context.Context, r *Run) error {
+				n, err := s.PruneNotifications(ctx)
+				r.Log().Info("Removed %d old notifications", n)
+				return err
+			}},
 		}},
 		{Name: "platform.demo", Queue: Maintenance, MaxAttempts: 1, Steps: []Step{
 			{Name: "prepare", Run: func(_ context.Context, r *Run) error {
@@ -890,7 +896,29 @@ func (s *System) PruneJobs(ctx context.Context) (int64, error) {
 		db.At(now.Add(-FailedJobRetention)), db.At(now.Add(-JobRetention)), db.At(now.Add(-QuietRetention)))
 }
 func (s *System) PruneNotifications(ctx context.Context) (int64, error) {
-	return s.execAffected(ctx, `DELETE FROM notifications WHERE created_at < ?`, db.At(s.Now().Add(-NotificationRetention)))
+	// A failed group expires with its newest member. Older retries only set
+	// job_id when sending started, so also keep every ID in the job payload.
+	cutoff := db.At(s.Now().Add(-NotificationRetention))
+	return db.PruneBatches(ctx, s.d, 5000, `WITH recent_messages AS (
+			SELECT id, job_id FROM notifications WHERE state IN ('failed', 'queued') AND created_at >= ?
+		), keep_jobs AS (
+			SELECT id FROM jobs WHERE queue = 'notify' AND state IN ('queued', 'running', 'interrupted')
+			UNION
+			SELECT job_id FROM recent_messages WHERE job_id IS NOT NULL
+			UNION
+			SELECT j.id FROM jobs j, json_each(j.payload, '$.notification_ids') n
+			WHERE j.queue = 'notify' AND j.state IN ('failed', 'cancelled') AND json_valid(j.payload)
+			AND n.value IN (SELECT id FROM recent_messages)
+		)
+		DELETE FROM notifications WHERE id IN (
+			SELECT id FROM notifications WHERE created_at < ?
+			AND (job_id IS NULL OR job_id NOT IN (SELECT id FROM keep_jobs))
+			AND id NOT IN (
+				SELECT n.value FROM jobs j, json_each(COALESCE(j.payload -> 'notification_ids', j.payload -> 'notification_id')) n
+				WHERE j.id IN (SELECT id FROM keep_jobs) AND json_valid(j.payload) AND n.type = 'integer'
+			)
+			LIMIT ?
+		)`, cutoff, cutoff)
 }
 func (s *System) PruneSignIn(ctx context.Context) (int64, int64, error) {
 	cutoff := db.At(s.Now().Add(-SignInRetention))
@@ -1270,7 +1298,7 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 			return
 		}
 		if !s.ownedTx(bg, run, "start step", false, func(tr *txRun) {
-			tr.exec(`UPDATE job_steps SET state = 'running', attempt = ?, started_at = ?, finished_at = NULL, error = '' WHERE job_id = ? AND name = ?`, run.info.Attempt, s.now(), id, st.Name)
+			tr.exec(`UPDATE job_steps SET state = 'running', carried_from = NULL, attempt = ?, started_at = ?, finished_at = NULL, error = '' WHERE job_id = ? AND name = ?`, run.info.Attempt, s.now(), id, st.Name)
 		}) {
 			return
 		}
@@ -1302,7 +1330,11 @@ func (s *System) runStep(ctx context.Context, run *Run, st Step) (err error) {
 	return st.Run(ctx, run)
 }
 func (s *System) ensureSteps(ctx context.Context, id int64, t Type) (map[string]string, error) {
-	have, err := db.SelectMap[string, string](ctx, s.d.R, `SELECT name AS k, state AS v FROM job_steps WHERE job_id = ?`, id)
+	// Older notification retries could gain messages after inheriting a
+	// successful send. Let send check which messages still need delivery.
+	have, err := db.SelectMap[string, string](ctx, s.d.R, `SELECT name AS k,
+		CASE WHEN ? AND carried_from IS NOT NULL THEN 'pending' ELSE state END AS v
+		FROM job_steps WHERE job_id = ?`, t.Queue == Notify, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1506,10 +1538,20 @@ func (s *System) RetryWithTx(ctx context.Context, tx *sqlx.Tx, id int64, by stri
 		return 0, err
 	}
 	r.PayloadText, r.MaxAttempts, r.RunAfter, r.CreatedBy, r.RetryOf = string(payload), t.MaxAttempts, s.now(), by, id
+	// Retry the original messages now. Later events have their own group window.
+	if r.Queue == Notify {
+		r.CoalescingKey, carried = "", nil
+	}
 	tr := txRun{s, ctx, tx, nil}
 	newID := s.insertJob(&tr, r, secrets, t.Steps, carried)
 	if tr.err != nil {
 		return 0, fmt.Errorf("jobs: retry: %w", tr.err)
+	}
+	if t.OnRetry != nil {
+		r.ID, r.Attempt = newID, 0
+		if err := t.OnRetry(ctx, tx, r.job().Info); err != nil {
+			return 0, err
+		}
 	}
 	return newID, s.logSystem(ctx, tx, newID, "info", "", 0, fmt.Sprintf("Retry of job #%d, started by %s", id, by))
 }
