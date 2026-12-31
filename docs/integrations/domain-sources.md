@@ -36,6 +36,14 @@ The tag is computed without the network:
 
 A tag is never empty: an empty tag is what untagged router entries carry. It never equals `telegram-cidr` and never starts with `mtvpn:`. Tags are `[a-z0-9][a-z0-9._!-]{0,62}` (RouterOS comments are written in double quotes, where `$`, `\` and `"` are special); a URL whose tag fails that is refused: name it, like `mine=https://…`. The URL tag is lowercased and not unescaped.
 
+## Downloads
+
+Proxier sends `User-Agent: proxier/<version>` on each GET. The timeout is 15 s for interactive requests and 30 s for jobs.
+
+If the connection drops before a response arrives or partway through a `200` response, Proxier discards any partial data and retries the GET up to twice. The same rule applies when an HTTP/2 server resets the stream with `INTERNAL_ERROR` or `CANCEL`. Proxier skips retries for HTTP errors and oversized responses.
+
+Proxier waits 250 ms before the first retry and 500 ms before the second. All attempts and waits share the original timeout. Cancelling the request also cancels any pending retry.
+
 ## v2fly
 
 - Lists: `https://raw.githubusercontent.com/v2fly/domain-list-community/refs/heads/master/data/<name>`. A `404` means the list doesn't exist.
@@ -69,7 +77,7 @@ A tag is never empty: an empty tag is what untagged router entries carry. It nev
 ## URL
 
 - Any `http`/`https` URL whose body is in v2fly format (plain lines are suffix domains). That includes your own lists anywhere.
-- Fetched with a 30 s timeout and the user agent `proxier/<version>`. HTTP errors fail the resolve.
+- Proxier rejects the list if the server returns an HTTP error.
 - `include:` inside a URL list resolves relative to the URL's directory, with the same filters and limits as v2fly. Redirects are followed up to 5 times; a body over 8 MiB is refused.
 
 ## Custom

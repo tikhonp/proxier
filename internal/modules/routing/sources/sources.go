@@ -12,12 +12,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tikhonp/proxier/internal/modules/routing/domain"
 	"github.com/tikhonp/proxier/internal/modules/routing/selector"
 	"github.com/tikhonp/proxier/internal/modules/routing/snapshot"
 	"github.com/tikhonp/proxier/internal/platform/obs"
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -214,6 +216,39 @@ func (f *Fetcher) GetWith(ctx context.Context, rawURL string, max int64, header 
 		ctx, cancel = context.WithTimeout(ctx, f.Timeout)
 		defer cancel()
 	}
+	// A reset would otherwise delay a scheduled refresh until the next day.
+	// Both retries and their waits count toward the original deadline.
+	delays := [...]time.Duration{250 * time.Millisecond, 500 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		status, body, err := f.getOnce(ctx, rawURL, max, header)
+		if err == nil || attempt == len(delays) || !retryableInterruption(status, err) {
+			return status, body, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-time.After(delays[attempt]):
+		}
+	}
+}
+
+func retryableInterruption(status int, err error) bool {
+	if status != 0 && status != http.StatusOK {
+		return false
+	}
+	// net/http retries REFUSED_STREAM itself. A peer can also reset just
+	// this stream without closing the connection.
+	if se, ok := errors.AsType[http2.StreamError](err); ok {
+		return se.Code == http2.ErrCodeInternal || se.Code == http2.ErrCodeCancel
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (f *Fetcher) getOnce(ctx context.Context, rawURL string, max int64, header http.Header) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, nil, err
@@ -228,11 +263,12 @@ func (f *Fetcher) GetWith(ctx context.Context, rawURL string, max int64, header 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
+	// A read can exceed the limit and report an interruption at the same time.
 	if int64(len(body)) > max {
 		return resp.StatusCode, nil, fmt.Errorf("%w: %s is over %d bytes", ErrTooBig, rawURL, max)
+	}
+	if err != nil {
+		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, body, nil
 }
