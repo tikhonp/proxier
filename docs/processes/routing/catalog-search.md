@@ -49,5 +49,6 @@ The catalog lets a member find services without knowing selectors by heart. It i
 - GitHub unreachable during refresh → the v2fly catalog is kept, with "3 days old" shown on its results.
 - An iplist portal returns HTTP 200 with no valid rows → the portal keeps its previous results and refresh time. The other portals still refresh.
 - One iplist portal unreachable → that portal's entries are kept from the last refresh. The other portals refresh.
+- A member cancels a catalog refresh during a download → Proxier stops the request. The source keeps its previous entries and failure count. Updates to earlier sources stay in effect.
 - No results for "kinopoisk" → the Discover suggestion with `kinopoisk.com` prefilled; for "kinopoisk.ru", `kinopoisk.ru` as typed.
 - A refresh while a search is open → the search keeps working, and results update on the next query.

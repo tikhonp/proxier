@@ -24,7 +24,7 @@ type Upstream struct {
 	v2fly, files           map[string]string
 	sites, groups          map[string]map[string][]string
 	down, hang, exportDown map[string]bool
-	fail                   map[string]int
+	fail, waiting          map[string]int
 	requests, agents       []string
 	commit, auth           string
 	githubDown             bool
@@ -35,7 +35,7 @@ func New(t *testing.T) *Upstream {
 	u := &Upstream{
 		v2fly: map[string]string{}, files: map[string]string{}, sites: map[string]map[string][]string{},
 		groups: map[string]map[string][]string{}, down: map[string]bool{}, fail: map[string]int{},
-		hang: map[string]bool{}, exportDown: map[string]bool{}, commit: DefaultCommit,
+		hang: map[string]bool{}, waiting: map[string]int{}, exportDown: map[string]bool{}, commit: DefaultCommit,
 	}
 	u.srv = httptest.NewServer(http.HandlerFunc(u.serve))
 	t.Cleanup(u.srv.Close)
@@ -60,6 +60,11 @@ func (u *Upstream) ExportDown(p string, d bool) { u.lock(func() { u.exportDown[p
 func (u *Upstream) Hang(path string, on bool)   { u.lock(func() { u.hang[path] = on }) }
 func (u *Upstream) Auth() (a string)            { u.lock(func() { a = u.auth }); return }
 func (u *Upstream) Agents() (out []string)      { u.lock(func() { out = slices.Clone(u.agents) }); return }
+
+func (u *Upstream) Waiting(path string) (waiting bool) {
+	u.lock(func() { waiting = u.waiting[path] > 0 })
+	return
+}
 
 func (u *Upstream) Site(portal, group, site string, names ...string) {
 	u.lock(func() {
@@ -99,14 +104,16 @@ func (u *Upstream) Requests(prefix string) (n int) {
 
 func (u *Upstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
-	if u.hang[r.URL.Path] {
+	p := r.URL.Path
+	u.requests, u.agents = append(u.requests, p), append(u.agents, r.UserAgent())
+	if u.hang[p] {
+		u.waiting[p]++
 		u.mu.Unlock()
 		<-r.Context().Done()
+		u.lock(func() { u.waiting[p]-- })
 		return
 	}
 	defer u.mu.Unlock()
-	p := r.URL.Path
-	u.requests, u.agents = append(u.requests, p), append(u.agents, r.UserAgent())
 	if st, ok := u.fail[p]; ok {
 		http.Error(w, http.StatusText(st), st)
 		return
