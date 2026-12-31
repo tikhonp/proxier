@@ -294,6 +294,13 @@ func (h *handler) dashboard(c *echo.Context) error {
 	if failed, err := h.Notify.Failed(ctx, q.Member.ID, time.Now().Add(-failedWindow), 20); err != nil {
 		h.Log.Error("pages: failed notifications", "error", err)
 	} else {
+		if blocked := c.QueryParam("retry_blocked"); blocked != "" {
+			for i, n := range failed {
+				if i64(n.ID) == blocked {
+					failed[i].LastError = strings.TrimSpace(i18n.T(ctx, "dash.retry_blocked") + " " + n.LastError)
+				}
+			}
+		}
 		v.Failed = failed
 	}
 	for _, d := range h.Dashboards {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/proxier/internal/platform/access"
+	"github.com/tikhonp/proxier/internal/platform/db"
 	"github.com/tikhonp/proxier/internal/platform/events"
 	"github.com/tikhonp/proxier/internal/platform/i18n"
 	"github.com/tikhonp/proxier/internal/platform/jobs"
@@ -106,6 +107,65 @@ func TestJobStreamAndPages(t *testing.T) {
 		"job.routing.agent_expire": {EN: "Close expired agent sessions", RU: "Закрыть истёкшие сеансы агентов"},
 	}))
 	has(t, l.MustGet("/jobs"), "Servers · Close expired agent sessions", "Routing · Close expired agent sessions")
+}
+
+func TestExpiredNotificationGroupCannotBeRetried(t *testing.T) {
+	s := sitetest.New(t, sitetest.Options{})
+	l := s.SignIn("")
+	req := jobs.Request{
+		Type: "platform.notify", CreatedBy: "system", CoalescingKey: "group:telegram:1:test:down",
+		Payload: map[string]any{"notification_ids": []int64{1, 2}},
+	}
+	j, err := s.App.Jobs.EnqueueNow(t.Context(), req)
+	must(t, err)
+	old := db.At(s.App.Jobs.Now().Add(-jobs.NotificationRetention - time.Millisecond))
+	s.Exec(`UPDATE jobs SET state = 'failed', finished_at = ? WHERE id = ?`, db.Now(), j.ID)
+	s.Exec(`INSERT INTO notifications (id, event_id, channel, member_id, lang, message, state, created_at, job_id) VALUES
+		(1,1,'telegram',1,'en','{}','failed',?,?), (2,2,'telegram',1,'en','{}','failed',?,?)`, old, j.ID, old, j.ID)
+	path := "/jobs/" + i64s(j.ID)
+	has(t, l.MustGet(path), path+"/retry")
+	n, err := s.App.Jobs.PruneNotifications(t.Context())
+	must(t, err)
+	eq(t, n, int64(2), "expired notifications")
+	lacks(t, l.MustGet(path), path+"/retry")
+	l.MustRedirect(path+"/retry", nil, path)
+	// A stale page may also submit while the next group is waiting.
+	req.Payload = map[string]any{"notification_ids": []int64{3}}
+	next, err := s.App.Jobs.EnqueueNow(t.Context(), req)
+	must(t, err)
+	l.MustRedirect(path+"/retry", nil, path)
+	eq(t, s.Count(`SELECT count(*) FROM jobs WHERE retry_of = ?`, j.ID), 0, "queued an expired group")
+	eq(t, s.Count(`SELECT count(*) FROM jobs WHERE id = ? AND state = 'queued' AND merged = 0`, next.ID), 1, "changed the next group")
+}
+
+func TestDashboardExplainsBlockedRetry(t *testing.T) {
+	s := sitetest.New(t, sitetest.Options{})
+	l := s.SignIn("")
+	// Only the third message is recent enough to appear on the dashboard.
+	old := db.At(time.Now().Add(-8 * 24 * time.Hour))
+	previous, err := s.App.Jobs.EnqueueNow(t.Context(), jobs.Request{
+		Type: "platform.notify", CreatedBy: "system", Payload: map[string]any{"notification_ids": []int64{1, 2}},
+	})
+	must(t, err)
+	s.Exec(`UPDATE jobs SET state = 'failed', finished_at = ? WHERE id = ?`, old, previous.ID)
+	next, err := s.App.Jobs.EnqueueNow(t.Context(), jobs.Request{
+		Type: "platform.notify", CreatedBy: "system", Payload: map[string]any{"notification_ids": []int64{1, 3}},
+	})
+	must(t, err)
+	s.Exec(`UPDATE jobs SET state = 'cancelled', finished_at = ? WHERE id = ?`, db.Now(), next.ID)
+	s.Exec(`INSERT INTO notifications (id, event_id, channel, member_id, lang, message, state, created_at, job_id) VALUES
+		(1,1,'telegram',1,'en','{}','failed',?,?), (2,2,'telegram',1,'en','{}','failed',?,?),
+		(3,3,'telegram',1,'en','{}','failed',?,?)`, old, previous.ID, old, previous.ID, db.Now(), next.ID)
+	hl(t, l.MustGet("/"), ss{"/notifications/3/retry"}, ss{"/notifications/1/retry", "/notifications/2/retry"})
+	l.MustRedirect("/notifications/3/retry", nil, "/?retry_blocked=3#failed-notifications")
+	has(t, l.MustGet("/?retry_blocked=3"), "Another delivery must finish first")
+	eq(t, s.Count(`SELECT count(*) FROM jobs WHERE retry_of IS NOT NULL`), 0, "split another group")
+
+	l.MustRedirect("/jobs/"+i64s(previous.ID)+"/retry", nil, "/jobs/*")
+	s.Exec(`UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE retry_of = ?`, db.Now(), previous.ID)
+	s.Exec(`UPDATE notifications SET state = 'sent', sent_at = ? WHERE id IN (1, 2)`, db.Now())
+	l.MustRedirect("/notifications/3/retry", nil, "/")
+	eq(t, s.Count(`SELECT count(*) FROM notifications WHERE state = 'queued' AND id = 3`), 1, "later retry")
 }
 
 func TestActivityAndOwnScope(t *testing.T) {

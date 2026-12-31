@@ -260,6 +260,11 @@ func (h *handler) buildJob(ctx context.Context, j jobs.Job) (jobView, error) {
 	}
 	if a := jobArea(j.Type); !web.Can(ctx, a, a.ManageLevel()) {
 		v.CanStop, v.CanRetry, v.Retried = false, false, false
+	} else if v.CanRetry && j.Queue == jobs.Notify {
+		v.CanRetry, err = h.Notify.CanRetry(ctx, j.Info)
+		if err != nil {
+			return jobView{}, err
+		}
 	}
 	return v, nil
 }

@@ -554,6 +554,7 @@ var messages = i18n.Messages{
 	"dash.choose_chat":                       {EN: "Choose chat", RU: "Выбрать чат"},
 	"dash.failed_notifications":              {EN: "Failed notifications", RU: "Недоставленные уведомления"},
 	"dash.failed_notifications.note":         {EN: "last 7 days", RU: "за 7 дней"},
+	"dash.retry_blocked":                     {EN: "Another delivery must finish first. Check Jobs or ask a member who manages Settings.", RU: "Сначала нужно завершить другую доставку. Откройте раздел «Задачи» или обратитесь к участнику, управляющему настройками."},
 	"dash.failed":                            {EN: "failed", RU: "не доставлено"},
 	"ui.warn.telegram_failing":               {EN: "Telegram failing", RU: "Telegram не работает"},
 

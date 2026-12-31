@@ -333,6 +333,122 @@ func TestNotifierBehavior(t *testing.T) {
 	})
 }
 
+// Older retries kept their group key and left job_id unchanged until send.
+func (e *env) legacyRetry(id int64) int64 {
+	e.t.Helper()
+	sys, delivery := e.h.NewSystem(), e.svc.JobType()
+	delivery.OnRetry = nil
+	e.must(sys.Register("platform", delivery))
+	retry := must1(sys.Retry(bg, id, "admin"))(e.t)
+	dbtest.MustExec(e.t, e.h.DB, `UPDATE jobs SET coalescing_key = (SELECT coalescing_key FROM jobs WHERE id = ?) WHERE id = ?`, id, retry)
+	return retry
+}
+
+func TestRetentionWhileRetryingAGroup(t *testing.T) {
+	e := newEnv(t, Options{NoJobs: true})
+	e.tg.SetDown(true)
+	e.health("12", "blocked")
+	e.health("13", "blocked")
+	e.settle()
+	e.h.Clock.Advance(notify.GroupWindow)
+	stop := e.h.Start(e.h.Sys)
+	e.exhaust()
+	stop()
+	failed := e.failed(1, time.Hour)
+	e.check(len(failed) == 2, "expected two failed notifications")
+
+	original := failed[0].JobID
+	first := e.legacyRetry(original)
+	_, err := e.h.Sys.Retry(bg, original, "admin")
+	e.check(errors.Is(err, jobs.ErrNotRetryable), "competing retry: %v", err)
+	e.must(e.h.Sys.Cancel(bg, first, "admin"))
+
+	// The next retry grew before it was cancelled.
+	legacy := e.legacyRetry(first)
+	e.health("14", "blocked")
+	e.settle()
+	e.h.Clock.Advance(jobs.NotificationRetention)
+	e.must(e.h.Sys.Cancel(bg, legacy, "admin"))
+	e.check(e.count(`SELECT count(*) FROM notifications WHERE job_id = ? AND state = 'failed'`, legacy) == 3, "cancellation split a group")
+
+	// Before the upgrade the two oldest messages still pointed to the original job.
+	dbtest.MustExec(t, e.h.DB, `UPDATE notifications SET job_id = ? WHERE id IN (?, ?)`, original, failed[0].ID, failed[1].ID)
+	e.check(must1(e.h.Sys.PruneNotifications(bg))(t) == 0, "cleanup split a failed group")
+	_, err = e.h.Sys.Retry(bg, original, "admin")
+	e.check(errors.Is(err, jobs.ErrNotRetryable), "original job reclaimed part of the group: %v", err)
+
+	// A new group with the same key must wait in its own window.
+	e.health("15", "blocked")
+	e.settle()
+	e.must(e.svc.Retry(bg, 1, failed[0].ID))
+	retry := must1(db.Get[int64](bg, e.h.DB.R, `SELECT id FROM jobs WHERE retry_of = ?`, legacy))(t)
+	e.check(e.count(`SELECT count(*) FROM notifications WHERE job_id = ? AND state = 'queued'`, retry) == 3, "retry left failed messages behind")
+	e.h.Clock.Advance(time.Millisecond)
+	e.check(must1(e.h.Sys.PruneNotifications(bg))(t) == 0, "cleanup removed a queued retry")
+
+	e.tg.SetDown(false)
+	e.h.Start(e.h.Sys)
+	e.h.Drain()
+	sent := e.tg.Sent()
+	e.check(e.h.State(retry) == jobs.Succeeded && len(sent) == 1 && strings.Contains(sent[0].Text, "3 servers are blocked"), "retry sent %v", sent)
+	e.check(must1(e.h.Sys.PruneNotifications(bg))(t) == 3 && e.count(`SELECT count(*) FROM notifications WHERE state = 'queued'`) == 1, "cleanup should leave only the new group")
+}
+
+func TestRetentionBeforeRetryStarts(t *testing.T) {
+	e := newEnv(t, Options{NoJobs: true})
+	e.down("12")
+	e.health("13", "blocked")
+	e.health("14", "blocked")
+	e.settle()
+	for _, id := range must1(db.Select[int64](bg, e.h.DB.R, `SELECT DISTINCT job_id FROM notifications`))(t) {
+		e.must(e.h.Sys.Cancel(bg, id, "admin"))
+		e.legacyRetry(id)
+	}
+	e.h.Clock.Advance(jobs.NotificationRetention + time.Hour)
+	e.check(must1(e.h.Sys.PruneJobs(bg))(t) == 2, "original delivery jobs still present")
+	for _, state := range []jobs.State{jobs.Queued, jobs.Running, jobs.Interrupted} {
+		dbtest.MustExec(t, e.h.DB, `UPDATE jobs SET state = ? WHERE queue = 'notify'`, state)
+		e.check(must1(e.h.Sys.PruneNotifications(bg))(t) == 0, "cleanup removed a %s retry", state)
+	}
+	e.h.Start(e.h.Sys)
+	e.h.Drain()
+	e.check(len(e.tg.Sent()) == 2 && e.count(`SELECT count(*) FROM notifications WHERE state = 'sent'`) == 3, "retries did not resume")
+}
+
+func TestCancelAfterSendKeepsNotificationSent(t *testing.T) {
+	e := newEnv(t, Options{NoJobs: true})
+	e.health("12", "blocked")
+	e.settle()
+	e.h.Clock.Advance(notify.GroupWindow)
+	stop := e.h.Start(e.h.Sys)
+	e.h.Drain()
+	stop()
+	// The worker stopped after saving the send step but before finishing the job.
+	id := must1(db.Get[int64](bg, e.h.DB.R, `SELECT job_id FROM notifications`))(t)
+	dbtest.MustExec(t, e.h.DB, `UPDATE jobs SET state = 'interrupted', finished_at = NULL WHERE id = ?`, id)
+	e.must(e.h.Sys.Cancel(bg, id, "admin"))
+	e.check(e.count(`SELECT count(*) FROM notifications WHERE state = 'sent'`) == 1 &&
+		e.count(`SELECT count(*) FROM events WHERE type = 'notification.failed'`) == 0, "cancellation reported a delivered message as failed")
+	_, err := e.h.Sys.Retry(bg, id, "admin")
+	e.check(errors.Is(err, jobs.ErrNotRetryable), "retried a sent message: %v", err)
+
+	// Older workers marked the delivery failed but left its send time intact.
+	dbtest.MustExec(t, e.h.DB, `UPDATE notifications SET state = 'failed'`)
+	_, err = e.h.Sys.Retry(bg, id, "admin")
+	e.check(errors.Is(err, jobs.ErrNotRetryable), "retried a completed send: %v", err)
+
+	// A retry could inherit the completed send and then gain a new member.
+	retry := e.legacyRetry(id)
+	dbtest.MustExec(t, e.h.DB, `UPDATE job_steps SET state = 'succeeded', carried_from = ? WHERE job_id = ?`, id, retry)
+	e.health("13", "blocked")
+	e.settle()
+	e.h.Clock.Advance(notify.GroupWindow)
+	e.h.Start(e.h.Sys)
+	e.h.Drain()
+	e.check(e.h.State(retry) == jobs.Succeeded && len(e.tg.Sent()) == 2 &&
+		e.count(`SELECT count(*) FROM notifications WHERE state = 'sent' AND attempts = 1`) == 2, "legacy retry skipped or repeated a send")
+}
+
 func TestDeliveryGroupingRecipientsAndRules(t *testing.T) {
 	t.Run("pacing, 429 defer, outage, recovery, retry, and grouping", func(t *testing.T) {
 		e := newEnv(t, Options{})
